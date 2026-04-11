@@ -9,7 +9,10 @@ interface ParticlesProps {
   speed?: number
   particleBaseSize?: number
   moveParticlesOnHover?: boolean
+  particleHoverFactor?: number
   alphaParticles?: boolean
+  sizeRandomness?: number
+  cameraDistance?: number
   disableRotation?: boolean
   pixelRatio?: number
   className?: string

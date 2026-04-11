@@ -1,11 +1,15 @@
 import cv2
 import numpy as np
-import base64
 import time
 import logging
 import os
 import json
 from app.config import Config
+from app.paths import project_root, backend_dir
+from app.vision.camera_read import decode_base64_bgr
+from app.vision.geometry import iou, stabilize_face_boxes
+from app.vision.head_pose import analyze_attention_state
+from app.vision.head_angles import estimate_head_pose_degrees
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger('FaceService')
@@ -25,8 +29,8 @@ _state_tracker = {
     'tracks': {},
 }
 _classroom_stats_window = {
-    'samples': [],  # [{'ts': float, 'head_down_rate': float, 'head_up_rate': float, 'eyes_closed_rate': float}]
-    'window_sec': 5.0,
+    'samples': [],
+    'window_sec': float(getattr(Config, 'VISION_CLASSROOM_STATS_WINDOW_SEC', 5.0)),
 }
 _yolo_model = None
 _yolo_ready = False
@@ -37,10 +41,6 @@ _student_reid_bank = {}
 _student_spatial_anchor = {}
 _dnn_face_net = None
 _dnn_ready = False
-_debug_log_path = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__)))),
-    'debug-24509c.log'
-)
 _calibration = {
     'min_face_area_ratio': 0.0045,
     'min_face_blur': 65.0,
@@ -116,22 +116,6 @@ _calibration_profiles = {
 }
 
 
-def _debug_log(run_id, hypothesis_id, location, message, data):
-    try:
-        payload = {
-            'sessionId': '24509c',
-            'runId': run_id,
-            'hypothesisId': hypothesis_id,
-            'location': location,
-            'message': message,
-            'data': data,
-            'timestamp': int(time.time() * 1000),
-        }
-        with open(_debug_log_path, 'a', encoding='utf-8') as f:
-            f.write(json.dumps(payload, ensure_ascii=False) + '\n')
-    except Exception:
-        pass
-
 def _normalize_vector(vec):
     arr = np.array(vec, dtype=np.float32)
     norm = float(np.linalg.norm(arr))
@@ -198,124 +182,6 @@ def _evaluate_face_roi_quality(face_gray, image_shape, face_bbox):
     ok = blur_val >= 55.0 and area_ratio >= 0.004 and (45.0 <= mean_light <= 225.0)
     reason = 'ok' if ok else f'blur={blur_val:.1f},light={mean_light:.1f},area={area_ratio:.4f}'
     return {'ok': ok, 'score': round(float(quality), 4), 'reason': reason}
-
-def _iou(a, b):
-    ax1, ay1, aw, ah = a
-    bx1, by1, bw, bh = b
-    ax2, ay2 = ax1 + aw, ay1 + ah
-    bx2, by2 = bx1 + bw, by1 + bh
-
-    inter_x1 = max(ax1, bx1)
-    inter_y1 = max(ay1, by1)
-    inter_x2 = min(ax2, bx2)
-    inter_y2 = min(ay2, by2)
-
-    inter_w = max(0, inter_x2 - inter_x1)
-    inter_h = max(0, inter_y2 - inter_y1)
-    inter_area = inter_w * inter_h
-    if inter_area == 0:
-        return 0.0
-
-    area_a = aw * ah
-    area_b = bw * bh
-    union = area_a + area_b - inter_area
-    if union <= 0:
-        return 0.0
-    return inter_area / union
-
-
-def _deduplicate_boxes(raw_boxes, iou_threshold=0.35):
-    """
-    对级联检测结果做简单 NMS 去重，避免单人多框。
-    """
-    if raw_boxes is None or len(raw_boxes) == 0:
-        return []
-
-    boxes = [tuple(map(int, b)) for b in raw_boxes]
-    boxes.sort(key=lambda x: x[2] * x[3], reverse=True)
-
-    kept = []
-    for box in boxes:
-        if all(_iou(box, k) < iou_threshold for k in kept):
-            kept.append(box)
-    return kept
-
-
-def _merge_nearby_boxes(boxes, center_dist_ratio=0.35):
-    """
-    合并中心点非常接近的框，减少同一人被拆分成多个框。
-    """
-    if not boxes:
-        return []
-
-    remaining = [tuple(map(int, b)) for b in boxes]
-    merged = []
-
-    while remaining:
-        bx = remaining.pop(0)
-        cx = bx[0] + bx[2] / 2.0
-        cy = bx[1] + bx[3] / 2.0
-        base_size = max(bx[2], bx[3])
-
-        group = [bx]
-        rest = []
-        for other in remaining:
-            ocx = other[0] + other[2] / 2.0
-            ocy = other[1] + other[3] / 2.0
-            dist = ((cx - ocx) ** 2 + (cy - ocy) ** 2) ** 0.5
-            threshold = center_dist_ratio * max(base_size, max(other[2], other[3]))
-            if dist <= threshold:
-                group.append(other)
-            else:
-                rest.append(other)
-        remaining = rest
-
-        if len(group) == 1:
-            merged.append(group[0])
-            continue
-
-        x1 = min(g[0] for g in group)
-        y1 = min(g[1] for g in group)
-        x2 = max(g[0] + g[2] for g in group)
-        y2 = max(g[1] + g[3] for g in group)
-        merged.append((int(x1), int(y1), int(x2 - x1), int(y2 - y1)))
-
-    return merged
-
-
-def _filter_boxes_by_geometry(boxes, image_shape):
-    """
-    过滤异常框（过小、过扁/过高），提升人数统计稳定性。
-    """
-    if not boxes:
-        return []
-
-    img_h, img_w = image_shape[:2]
-    img_area = img_h * img_w
-    min_area = max(900, int(img_area * 0.002))
-    max_area = int(img_area * 0.7)
-
-    filtered = []
-    for x, y, w, h in boxes:
-        if w <= 0 or h <= 0:
-            continue
-        area = w * h
-        if area < min_area or area > max_area:
-            continue
-        ratio = w / float(h)
-        if ratio < 0.55 or ratio > 1.75:
-            continue
-        filtered.append((x, y, w, h))
-    return filtered
-
-
-def _stabilize_face_boxes(raw_boxes, image_shape):
-    boxes = _deduplicate_boxes(raw_boxes, iou_threshold=0.35)
-    boxes = _merge_nearby_boxes(boxes, center_dist_ratio=0.35)
-    boxes = _deduplicate_boxes(boxes, iou_threshold=0.4)
-    boxes = _filter_boxes_by_geometry(boxes, image_shape)
-    boxes.sort(key=lambda b: b[2] * b[3], reverse=True)
-    return boxes
 
 
 def _apply_temporal_single_person_stabilization(boxes):
@@ -413,7 +279,7 @@ def _match_track_id(bbox, now_ts):
         tb = tr.get('bbox')
         if not tb:
             continue
-        iou_v = _iou(bx, tb)
+        iou_v = iou(bx, tb)
         tcx, tcy = _center(tb)
         center_dist = ((bcx - tcx) ** 2 + (bcy - tcy) ** 2) ** 0.5
         norm = max(1.0, max(tb[2], tb[3], bx[2], bx[3]))
@@ -458,14 +324,16 @@ def _stabilize_face_state(bbox, raw_state, raw_score, raw_eye_status, now_ts):
 
     history = track.get('history', [])
     history.append(raw_state)
-    if len(history) > 7:
-        history = history[-7:]
+    hist_max = int(getattr(Config, 'VISION_TRACK_STATE_HISTORY', 7))
+    if len(history) > hist_max:
+        history = history[-hist_max:]
     track['history'] = history
 
     eye_history = track.get('eye_history', [])
     eye_history.append(raw_eye_status)
-    if len(eye_history) > 5:
-        eye_history = eye_history[-5:]
+    eye_max = int(getattr(Config, 'VISION_TRACK_EYE_HISTORY', 5))
+    if len(eye_history) > eye_max:
+        eye_history = eye_history[-eye_max:]
     track['eye_history'] = eye_history
 
     stable_state = track.get('stable_state')
@@ -551,7 +419,8 @@ def _compute_frame_classroom_rates(results):
 
 def _update_classroom_stats_window(frame_rates, now_ts):
     samples = _classroom_stats_window['samples']
-    window_sec = _classroom_stats_window.get('window_sec', 5.0)
+    window_sec = float(getattr(Config, 'VISION_CLASSROOM_STATS_WINDOW_SEC', 5.0))
+    _classroom_stats_window['window_sec'] = window_sec
 
     samples.append({
         'ts': now_ts,
@@ -597,11 +466,11 @@ def _init_yolov10():
         _yolo_ready = False
         return False
 
-    backend_dir = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
-    project_dir = os.path.dirname(backend_dir)
+    root = project_root()
+    back = backend_dir()
     candidates = [
-        os.path.join(project_dir, 'models', 'yolov10n.pt'),
-        os.path.join(backend_dir, 'models', 'yolov10n.pt'),
+        os.path.join(root, 'models', 'yolov10n.pt'),
+        os.path.join(back, 'models', 'yolov10n.pt'),
         'yolov10n.pt',
     ]
     for weight in candidates:
@@ -630,13 +499,21 @@ def _analyze_scene_with_yolo(image_bgr):
     if not _init_yolov10():
         return {'ready': False, 'persons': [], 'objects': []}
     try:
-        preds = _yolo_model.predict(
+        common_kw = dict(
             source=image_bgr,
-            imgsz=960,
-            conf=0.25,
-            iou=0.45,
-            verbose=False
+            imgsz=int(Config.VISION_YOLO_IMGSZ),
+            conf=float(Config.VISION_YOLO_CONF),
+            iou=float(Config.VISION_YOLO_IOU),
+            verbose=False,
         )
+        preds = None
+        if bool(getattr(Config, 'VISION_YOLO_USE_TRACK', True)):
+            try:
+                preds = _yolo_model.track(persist=True, **common_kw)
+            except Exception as e:
+                logger.debug('[YOLO] track() fallback to predict(): %s', e)
+        if preds is None:
+            preds = _yolo_model.predict(**common_kw)
         if not preds:
             return {'ready': True, 'persons': [], 'objects': []}
         result = preds[0]
@@ -649,6 +526,12 @@ def _analyze_scene_with_yolo(image_bgr):
         xyxy = boxes.xyxy.cpu().numpy()
         confs = boxes.conf.cpu().numpy()
         clses = boxes.cls.cpu().numpy().astype(int)
+        track_ids = None
+        try:
+            if hasattr(boxes, 'id') and boxes.id is not None:
+                track_ids = boxes.id.cpu().numpy().astype(int)
+        except Exception:
+            track_ids = None
         for i in range(len(xyxy)):
             x1, y1, x2, y2 = xyxy[i]
             conf = float(confs[i])
@@ -660,6 +543,10 @@ def _analyze_scene_with_yolo(image_bgr):
                 continue
             box = [int(x1), int(y1), w, h]
             item = {'bbox': box, 'confidence': conf, 'class': name}
+            if track_ids is not None and i < len(track_ids):
+                tid = int(track_ids[i])
+                if tid >= 0:
+                    item['person_track_id'] = tid
             if name == 'person':
                 persons.append(item)
             else:
@@ -692,9 +579,9 @@ def _analyze_pose_keypoints(image_bgr):
     try:
         preds = _pose_model.predict(
             source=image_bgr,
-            imgsz=960,
-            conf=0.25,
-            iou=0.45,
+            imgsz=int(Config.VISION_POSE_IMGSZ),
+            conf=float(Config.VISION_POSE_CONF),
+            iou=float(Config.VISION_POSE_IOU),
             verbose=False
         )
         if not preds:
@@ -730,7 +617,7 @@ def _merge_person_pose(persons, pose_persons):
         best_pose = None
         best_iou = 0.0
         for pp in pose_persons:
-            ov = _iou(tuple(p['bbox']), tuple(pp['bbox']))
+            ov = iou(tuple(p['bbox']), tuple(pp['bbox']))
             if ov > best_iou:
                 best_iou = ov
                 best_pose = pp
@@ -786,7 +673,7 @@ def _find_person_for_face(face_bbox, persons):
         contains = (px <= fc[0] <= px + pw) and (py <= fc[1] <= py + ph)
         if not contains:
             continue
-        overlap = _iou(face_bbox, p['bbox'])
+        overlap = iou(face_bbox, p['bbox'])
         if overlap > best_score:
             best_score = overlap
             best = p
@@ -978,22 +865,6 @@ def _stabilize_identity_for_track(track_id, candidate_student, candidate_confide
         float(_calibration.get('live_face_conf_gate', 0.18))
     )
     candidate_confident = bool(candidate_student) and float(candidate_confidence) >= vote_conf_gate
-    # region agent log
-    _debug_log(
-        'pre-fix',
-        'H2',
-        'face_service.py:_stabilize_identity_for_track:vote_gate',
-        'identity vote gate evaluated',
-        {
-            'trackId': int(track_id) if track_id is not None else None,
-            'hasCandidate': bool(candidate_student),
-            'candidateConfidence': round(float(candidate_confidence or 0.0), 4),
-            'voteConfGate': round(float(vote_conf_gate), 4),
-            'candidateConfident': bool(candidate_confident),
-            'state': str(current_state or ''),
-        }
-    )
-    # endregion
 
     if candidate_student:
         sid = str(candidate_student.get('id', ''))
@@ -1056,20 +927,6 @@ def _stabilize_identity_for_track(track_id, candidate_student, candidate_confide
         else:
             _student_spatial_anchor[sid] = (old[0] * 0.86 + cx * 0.14, old[1] * 0.86 + cy * 0.14)
     out_student = confirmed if confirmed is not None else candidate_student
-    # region agent log
-    _debug_log(
-        'pre-fix',
-        'H3',
-        'face_service.py:_stabilize_identity_for_track:return',
-        'identity stabilization result',
-        {
-            'trackId': int(track_id) if track_id is not None else None,
-            'confirmedExists': bool(confirmed),
-            'votesSize': len(votes),
-            'returnedStudentId': str(out_student.get('id')) if isinstance(out_student, dict) and out_student.get('id') is not None else None,
-        }
-    )
-    # endregion
     return out_student
 
 
@@ -1232,16 +1089,15 @@ def _init_dnn_face_detector():
     if _dnn_ready and _dnn_face_net is not None:
         return True
 
-    backend_dir = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
-    project_dir = os.path.dirname(backend_dir)
+    root = project_root()
     candidates = [
         (
-            os.path.join(project_dir, 'open-cv-learning-code', 'model', 'opencv_face_detector.pbtxt'),
-            os.path.join(project_dir, 'open-cv-learning-code', 'model', 'opencv_face_detector_uint8.pb'),
+            os.path.join(root, 'open-cv-learning-code', 'model', 'opencv_face_detector.pbtxt'),
+            os.path.join(root, 'open-cv-learning-code', 'model', 'opencv_face_detector_uint8.pb'),
         ),
         (
-            os.path.join(project_dir, 'open-cv-learning-code', '源代码', 'opencv', '机器学习', 'model', 'opencv_face_detector.pbtxt'),
-            os.path.join(project_dir, 'open-cv-learning-code', '源代码', 'opencv', '机器学习', 'model', 'opencv_face_detector_uint8.pb'),
+            os.path.join(root, 'open-cv-learning-code', '源代码', 'opencv', '机器学习', 'model', 'opencv_face_detector.pbtxt'),
+            os.path.join(root, 'open-cv-learning-code', '源代码', 'opencv', '机器学习', 'model', 'opencv_face_detector_uint8.pb'),
         ),
     ]
 
@@ -1266,7 +1122,9 @@ def _init_dnn_face_detector():
     return False
 
 
-def _detect_faces_dnn(image_bgr, conf_threshold=0.55):
+def _detect_faces_dnn(image_bgr, conf_threshold=None):
+    if conf_threshold is None:
+        conf_threshold = float(Config.VISION_DNN_FACE_CONF)
     if not _dnn_ready or _dnn_face_net is None:
         return []
 
@@ -1302,9 +1160,11 @@ def _detect_faces_robust(image_bgr):
 
     h, w = enhanced.shape[:2]
     detect_scale = 1.0
-    if w > 960:
+    wide_px = int(Config.VISION_FACE_DETECT_WIDE_PX)
+    med_px = int(Config.VISION_FACE_DETECT_MED_PX)
+    if w > wide_px:
         detect_scale = 0.65
-    elif w > 640:
+    elif w > med_px:
         detect_scale = 0.8
 
     work = enhanced
@@ -1324,10 +1184,10 @@ def _detect_faces_robust(image_bgr):
         inv = 1.0 / detect_scale
         boxes = [(int(x * inv), int(y * inv), int(wb * inv), int(hb * inv)) for (x, y, wb, hb) in boxes]
 
-    boxes = _stabilize_face_boxes(boxes, image_bgr.shape)
+    boxes = stabilize_face_boxes(boxes, image_bgr.shape)
     if len(boxes) == 0 or len(boxes) >= 4:
-        dnn_boxes = _detect_faces_dnn(image_bgr, conf_threshold=0.55)
-        dnn_boxes = _stabilize_face_boxes(dnn_boxes, image_bgr.shape)
+        dnn_boxes = _detect_faces_dnn(image_bgr)
+        dnn_boxes = stabilize_face_boxes(dnn_boxes, image_bgr.shape)
         if dnn_boxes:
             boxes = dnn_boxes
     return boxes
@@ -1373,27 +1233,10 @@ def _init_cascades():
     return _init_status
 
 
-def _decode_image(base64_str: str):
-    try:
-        if ',' in base64_str:
-            base64_str = base64_str.split(',')[1]
-        img_bytes = base64.b64decode(base64_str)
-        nparr = np.frombuffer(img_bytes, np.uint8)
-        image = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-        
-        if image is None or image.size == 0:
-            return None
-        
-        return image
-    except Exception as e:
-        logger.error(f"[Decode] 异常: {e}")
-        return None
-
-
 def detect_faces(image_data: str) -> list:
     """检测图像中的人脸"""
     
-    image = _decode_image(image_data)
+    image = decode_base64_bgr(image_data)
     if image is None:
         return []
     
@@ -1419,7 +1262,7 @@ def detect_faces(image_data: str) -> list:
 def extract_face_features(image_data: str) -> list:
     """提取人脸特征（用于录入）"""
     
-    image = _decode_image(image_data)
+    image = decode_base64_bgr(image_data)
     if image is None:
         return None
     
@@ -1491,7 +1334,7 @@ def extract_face_features(image_data: str) -> list:
 
 
 def extract_face_features_with_meta(image_data: str) -> dict:
-    image = _decode_image(image_data)
+    image = decode_base64_bgr(image_data)
     if image is None:
         return {'ok': False, 'error': 'decode_failed'}
     if not _init_cascades():
@@ -1617,114 +1460,6 @@ def recognize_face(image_data: str, known_features_list: list) -> dict:
     return recognize_face_from_features(current_features, known_features_list)
 
 
-def analyze_attention_state(face_region, full_image=None, face_box=None) -> dict:
-    """
-    分析人物的专注状态
-    返回: 状态类型、专注度分数、详细分析
-    """
-    
-    if len(face_region.shape) == 3:
-        gray = cv2.cvtColor(face_region, cv2.COLOR_BGR2GRAY)
-    else:
-        gray = face_region.copy()
-    
-    h, w = gray.shape[:2]
-    
-    blur_val = cv2.Laplacian(gray, cv2.CV_64F).var()
-    mean_intensity = np.mean(gray)
-    
-    aspect_ratio = w / float(h) if h > 0 else 1.0
-    eye_count = 0
-    if _cascade_eye is not None and h > 30 and w > 30:
-        upper = gray[0:int(h * 0.6), :]
-        eyes = _cascade_eye.detectMultiScale(
-            upper,
-            scaleFactor=1.12,
-            minNeighbors=4,
-            minSize=(10, 10)
-        )
-        eye_count = len(eyes)
-    
-    state_type = 'looking_forward'
-    attention_score = 8.5
-    details = {}
-    
-    if eye_count == 0 and blur_val < 180:
-        state_type = 'eyes_closed_both'
-        attention_score = 1.5
-        details['reason'] = '双眼闭合'
-    elif eye_count == 1 and blur_val < 220:
-        state_type = 'eyes_closed_single'
-        attention_score = 3.5
-        details['reason'] = '单眼闭合'
-    elif blur_val > 300:
-        state_type = 'frowning'
-        attention_score = 4.0
-        details['reason'] = '皱眉'
-    elif aspect_ratio > 1.35:
-        state_type = 'mouth_open'
-        attention_score = 6.0
-        details['reason'] = '张嘴'
-    elif aspect_ratio < 0.70:
-        state_type = 'head_down'
-        attention_score = 1.5
-        details['reason'] = '低头'
-    elif mean_intensity < 80:
-        state_type = 'low_light'
-        attention_score = 5.0
-        details['reason'] = '光线不足'
-    else:
-        if full_image is not None and face_box is not None:
-            img_h, img_w = full_image.shape[:2]
-            face_x = face_box.get('x', 0)
-            face_y = face_box.get('y', 0)
-            face_w = face_box.get('width', 0)
-            face_h = face_box.get('height', 0)
-            
-            vertical_ratio = (face_y + face_h / 2) / img_h if img_h > 0 else 0.5
-            
-            horizontal_center = face_x + face_w / 2
-            img_center_x = img_w / 2
-            horizontal_offset = abs(horizontal_center - img_center_x) / (img_w / 2) if img_w > 0 else 0
-            
-            if vertical_ratio > 0.72:
-                state_type = 'head_down'
-                attention_score = 2.0
-                details['reason'] = '低头严重'
-            elif vertical_ratio < 0.28:
-                state_type = 'head_up'
-                attention_score = 6.0
-                details['reason'] = '抬头偏高'
-            elif horizontal_offset > 0.30:
-                if horizontal_center < img_center_x:
-                    state_type = 'looking_left'
-                    attention_score = 5.5
-                    details['reason'] = '向左看'
-                else:
-                    state_type = 'looking_right'
-                    attention_score = 5.5
-                    details['reason'] = '向右看'
-            else:
-                state_type = 'looking_forward'
-                attention_score = 9.0
-                details['reason'] = '正常注视前方'
-        else:
-            state_type = 'looking_forward'
-            attention_score = 9.0
-            details['reason'] = '正常'
-    
-    return {
-        'state': state_type,
-        'attentionScore': round(attention_score, 2),
-        'details': details,
-        'blurValue': round(blur_val, 2),
-        'aspectRatio': round(aspect_ratio, 3),
-        'intensity': round(mean_intensity, 1),
-        'eyeCount': int(eye_count),
-        'eyeStatus': 'both_closed' if state_type == 'eyes_closed_both' else ('single_closed' if state_type == 'eyes_closed_single' else 'open'),
-    }
-
-
 def process_frame_for_monitoring(image_base64: str, students_data: list = None) -> dict:
     """
     处理监控帧 - 完整的人物识别与状态分析
@@ -1748,7 +1483,7 @@ def process_frame_for_monitoring(image_base64: str, students_data: list = None) 
         },
     }
 
-    image = _decode_image(image_base64)
+    image = decode_base64_bgr(image_base64)
     if image is None:
         return {
             'faces': [],
@@ -1812,19 +1547,6 @@ def process_frame_for_monitoring(image_base64: str, students_data: list = None) 
                     'name': stu.get('real_name', ''),
                     'student_number': stu.get('student_number', '')
                 })
-        # region agent log
-        _debug_log(
-            'pre-fix',
-            'H1',
-            'face_service.py:process_frame_for_monitoring:known_students',
-            'known student features prepared',
-            {
-                'studentsDataCount': len(students_data),
-                'knownFeaturesCount': len(known_features_list),
-                'knownStudentsCount': len(known_students_info),
-            }
-        )
-        # endregion
         # Prevent stale cross-class identity contamination.
         if len(valid_ids) > 0:
             for sid in list(_student_reid_bank.keys()):
@@ -1860,7 +1582,9 @@ def process_frame_for_monitoring(image_base64: str, students_data: list = None) 
             face_area_ratio >= float(_calibration.get('min_face_area_ratio', 0.0045))
         )
         
-        attention_result = analyze_attention_state(face_region, image, face_box)
+        attention_result = analyze_attention_state(
+            face_region, image, face_box, cascade_eye=_cascade_eye
+        )
         attention_score = attention_result['attentionScore']
         state = attention_result['state']
         stable = _stabilize_face_state(
@@ -1931,22 +1655,6 @@ def process_frame_for_monitoring(image_base64: str, students_data: list = None) 
                     candidate_student = known_students_info[mi]
                     candidate_conf = float(recog_result.get('confidence', 0.0))
                     face_recog_id = str(candidate_student.get('id', ''))
-                    # region agent log
-                    _debug_log(
-                        'pre-fix',
-                        'H1',
-                        'face_service.py:process_frame_for_monitoring:face_recog_hit',
-                        'face recognition matched candidate',
-                        {
-                            'trackId': int(track_id) if track_id is not None else None,
-                            'matchIndex': int(mi),
-                            'knownStudentsCount': len(known_students_info),
-                            'confidence': round(candidate_conf, 4),
-                            'distance': float(recog_result.get('distance') or 0.0),
-                            'distanceMargin': float(recog_result.get('distanceMargin') or 0.0),
-                        }
-                    )
-                    # endregion
                     tr = _state_tracker['tracks'].get(track_id) if track_id is not None else None
                     if tr is not None and candidate_conf >= float(_calibration.get('live_face_conf_gate', 0.18)):
                         tr['identity_cache'] = {
@@ -1977,20 +1685,6 @@ def process_frame_for_monitoring(image_base64: str, students_data: list = None) 
                             candidate_student = info
                             candidate_conf = max(candidate_conf, float(reid_hit.get('similarity', 0.0)) * 0.6)
                             break
-                    # region agent log
-                    _debug_log(
-                        'pre-fix',
-                        'H4',
-                        'face_service.py:process_frame_for_monitoring:reid_hit',
-                        'reid matched candidate',
-                        {
-                            'trackId': int(track_id) if track_id is not None else None,
-                            'reidSimilarity': float(reid_hit.get('similarity') or 0.0),
-                            'reidMargin': float(reid_hit.get('margin') or 0.0),
-                            'candidateConfidenceAfterReid': round(float(candidate_conf or 0.0), 4),
-                        }
-                    )
-                    # endregion
                     if candidate_student is not None and tr is not None:
                         tr['identity_cache'] = {
                             'student': candidate_student,
@@ -2004,19 +1698,6 @@ def process_frame_for_monitoring(image_base64: str, students_data: list = None) 
                 and reid_id is not None
                 and face_recog_id != reid_id
             ):
-                # region agent log
-                _debug_log(
-                    'pre-fix',
-                    'H4',
-                    'face_service.py:process_frame_for_monitoring:consistency_conflict',
-                    'face/reid conflict, candidate dropped',
-                    {
-                        'trackId': int(track_id) if track_id is not None else None,
-                        'faceId': face_recog_id,
-                        'reidId': reid_id,
-                    }
-                )
-                # endregion
                 candidate_student = None
                 candidate_conf = 0.0
             student_info = _stabilize_identity_for_track(
@@ -2041,21 +1722,6 @@ def process_frame_for_monitoring(image_base64: str, students_data: list = None) 
             }
         else:
             matched_student = None
-        # region agent log
-        _debug_log(
-            'pre-fix',
-            'H5',
-            'face_service.py:process_frame_for_monitoring:result_face',
-            'final matched_student per face',
-            {
-                'trackId': int(stable.get('track_id')) if stable.get('track_id') is not None else None,
-                'isRegistered': bool(is_registered),
-                'matchedStudentId': str(matched_student.get('id')) if isinstance(matched_student, dict) and matched_student.get('id') is not None else None,
-                'attentionLevel': str(level),
-                'allowIdentityMatch': bool(allow_identity_match),
-            }
-        )
-        # endregion
 
         expression_map = {
             'looking_forward': 'neutral',
@@ -2078,6 +1744,9 @@ def process_frame_for_monitoring(image_base64: str, students_data: list = None) 
             'talking': 'sitting_upright',
         }
 
+        _kp = person_match.get('keypoints', []) if person_match else []
+        _pitch, _yaw, _roll = estimate_head_pose_degrees(_kp)
+
         results.append({
             'bbox': [int(sx), int(sy), int(sw), int(sh)],
             'confidence': round(face_box.get('confidence', 0.85), 3),
@@ -2092,7 +1761,11 @@ def process_frame_for_monitoring(image_base64: str, students_data: list = None) 
             'matched_student': matched_student,
             'behavior': behavior_ctx,
             'person_bbox': person_match['bbox'] if person_match else None,
-            'pose_keypoints': person_match.get('keypoints', []) if person_match else [],
+            'pose_keypoints': _kp,
+            'pitch_deg': _pitch,
+            'yaw_deg': _yaw,
+            'roll_deg': _roll,
+            'person_track_id': person_match.get('person_track_id') if person_match else None,
             'identity_quality': {
                 'allow_match': bool(allow_identity_match),
                 'face_blur': round(face_blur, 2),

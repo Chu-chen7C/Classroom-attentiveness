@@ -343,6 +343,68 @@ END
 GO
 
 -- ========================================
+-- 11. 行为明细表 (BehaviorDetail) — 监控帧级数据写入 SQL Server
+-- ========================================
+IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[dbo].[BehaviorDetail]') AND type IN (N'U'))
+BEGIN
+    CREATE TABLE BehaviorDetail (
+        id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+        classroom_id INT NOT NULL,
+        student_id INT NULL,
+        session_id NVARCHAR(100) NULL,
+        track_id INT NULL,
+        recorded_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        pitch_deg DECIMAL(7,3) NULL,
+        yaw_deg DECIMAL(7,3) NULL,
+        roll_deg DECIMAL(7,3) NULL,
+        face_x INT NULL,
+        face_y INT NULL,
+        face_w INT NULL,
+        face_h INT NULL,
+        state_type NVARCHAR(50) NULL,
+        attention_score DECIMAL(5,2) NOT NULL,
+        attention_level NVARCHAR(12) NOT NULL,
+        expression_type NVARCHAR(40) NOT NULL,
+        posture_type NVARCHAR(40) NOT NULL,
+        confidence DECIMAL(6,4) NULL,
+        CONSTRAINT FK_BehaviorDetail_Classroom FOREIGN KEY (classroom_id) REFERENCES Classrooms(id),
+        CONSTRAINT FK_BehaviorDetail_Student FOREIGN KEY (student_id) REFERENCES Students(id)
+    );
+
+    CREATE INDEX idx_behavior_class_time ON BehaviorDetail(classroom_id, recorded_at);
+    CREATE INDEX idx_behavior_session ON BehaviorDetail(session_id);
+    CREATE INDEX idx_behavior_student_time ON BehaviorDetail(student_id, recorded_at);
+END
+GO
+
+-- ========================================
+-- 12. 日级专注统计 (FocusStatDaily) — 由 BehaviorDetail 汇总写入 SQL Server
+-- ========================================
+IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[dbo].[FocusStatDaily]') AND type IN (N'U'))
+BEGIN
+    CREATE TABLE FocusStatDaily (
+        id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+        classroom_id INT NOT NULL,
+        student_id INT NOT NULL,
+        stat_date DATE NOT NULL,
+        behavior_samples INT NOT NULL DEFAULT 0,
+        attention_samples INT NOT NULL DEFAULT 0,
+        avg_attention_score DECIMAL(5,2) NULL,
+        high_count INT NOT NULL DEFAULT 0,
+        medium_count INT NOT NULL DEFAULT 0,
+        low_count INT NOT NULL DEFAULT 0,
+        focus_rate DECIMAL(5,2) NULL,
+        anomaly_count INT NOT NULL DEFAULT 0,
+        updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        CONSTRAINT UX_FocusStatDaily UNIQUE (classroom_id, student_id, stat_date),
+        CONSTRAINT FK_FocusStatDaily_Classroom FOREIGN KEY (classroom_id) REFERENCES Classrooms(id),
+        CONSTRAINT FK_FocusStatDaily_Student FOREIGN KEY (student_id) REFERENCES Students(id)
+    );
+    CREATE INDEX idx_focusstat_class_date ON FocusStatDaily(classroom_id, stat_date);
+END
+GO
+
+-- ========================================
 -- 初始数据: 默认管理员账号
 -- 密码为 123456 的 SHA256 hash
 -- ========================================

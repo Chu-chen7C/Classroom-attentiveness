@@ -6,6 +6,7 @@ from app.database import execute_query, execute_one, execute_insert, execute_upd
 from app.utils.auth import token_required, teacher_required
 from app.services.attention_service import calculate_attention_score, get_class_attention_summary
 from app.services.suggestion_service import generate_suggestions
+from app.services.focus_stats import query_focus_stat_daily, rollup_focus_stat_daily
 
 attention_bp = Blueprint('attention', __name__)
 
@@ -145,6 +146,51 @@ def get_realtime_data(classroom_id):
         'records': result[::-1],
         'summary': summary
     })
+
+
+@attention_bp.route('/focus-stat/daily', methods=['GET'])
+@token_required
+def focus_stat_daily_list():
+    classroom_id = request.args.get('classroomId', type=int)
+    days = int(request.args.get('days', 14))
+    if not classroom_id:
+        return jsonify({'error': '缺少 classroomId', 'code': 400}), 400
+    rows = query_focus_stat_daily(classroom_id, days)
+    out = []
+    for r in rows:
+        out.append({
+            'id': str(r['id']),
+            'studentId': str(r['student_id']),
+            'studentName': r['real_name'],
+            'studentNumber': r['student_number'],
+            'statDate': r['stat_date'].isoformat() if hasattr(r['stat_date'], 'isoformat') else str(r['stat_date']),
+            'behaviorSamples': r['behavior_samples'],
+            'avgAttentionScore': float(r['avg_attention_score']) if r['avg_attention_score'] is not None else None,
+            'highCount': r['high_count'],
+            'mediumCount': r['medium_count'],
+            'lowCount': r['low_count'],
+            'focusRate': float(r['focus_rate']) if r['focus_rate'] is not None else None,
+            'anomalyCount': r['anomaly_count'],
+            'updatedAt': _fmt(r['updated_at']),
+        })
+    return jsonify({'records': out, 'total': len(out)})
+
+
+@attention_bp.route('/focus-stat/rollup', methods=['POST'])
+@teacher_required
+def focus_stat_rollup_run():
+    data = request.get_json() or {}
+    classroom_id = data.get('classroomId')
+    stat_date = data.get('date')
+    if not classroom_id:
+        return jsonify({'error': '缺少 classroomId', 'code': 400}), 400
+    from datetime import date as date_cls
+    d = stat_date or date_cls.today().isoformat()
+    try:
+        result = rollup_focus_stat_daily(int(classroom_id), d)
+    except Exception as e:
+        return jsonify({'error': str(e), 'code': 500}), 500
+    return jsonify({'message': '日汇总已更新', **result})
 
 
 @attention_bp.route('/history/<int:classroom_id>', methods=['GET'])

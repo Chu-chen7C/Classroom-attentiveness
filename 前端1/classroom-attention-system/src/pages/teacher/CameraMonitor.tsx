@@ -51,6 +51,7 @@ import {
   AreaChart,
   Area,
 } from 'recharts'
+import { startAttentionSession, stopAttentionSession } from '../../services/attention'
 
 const { Title, Text } = Typography
 const API_BASE = 'http://127.0.0.1:5000'
@@ -73,6 +74,10 @@ interface DetectedFace {
   handRaised?: boolean
   sleepingOnDesk?: boolean
   reidMatched?: boolean
+  pitchDeg?: number | null
+  yawDeg?: number | null
+  rollDeg?: number | null
+  personTrackId?: number | null
 }
 
 interface MonitoringResult {
@@ -102,8 +107,12 @@ interface MonitoringResult {
       }
     }
     track_id?: number
+    person_track_id?: number | null
     person_bbox?: number[] | null
     pose_keypoints?: number[][]
+    pitch_deg?: number | null
+    yaw_deg?: number | null
+    roll_deg?: number | null
     matched_student?: {
       id: string
       name: string
@@ -234,23 +243,39 @@ const CameraMonitor = () => {
   const statusStreakRef = useRef({ ok: 0, fail: 0 })
   const fpsEmaRef = useRef(0)
   const monitorSessionRef = useRef(0)
+  const attentionSessionIdRef = useRef<string | null>(null)
   const requestAbortRef = useRef<AbortController | null>(null)
   const lastStatusChangeRef = useRef(0)
   const lastTickAtRef = useRef<number | null>(null)
-  const debugTickCountRef = useRef(0)
 
   useEffect(() => {
-    // #region agent log
-    fetch('http://127.0.0.1:7687/ingest/5c8881f3-0bc5-4921-be4d-f1e8b45516c1',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'41bf64'},body:JSON.stringify({sessionId:'41bf64',runId:'pre-fix',hypothesisId:'H1',location:'CameraMonitor.tsx:241',message:'detectionInterval state changed',data:{detectionInterval},timestamp:Date.now()})}).catch(()=>{});
-    // #endregion
     isMonitoringRef.current = isMonitoring
   }, [isMonitoring])
 
   useEffect(() => {
-    // #region agent log
-    fetch('http://127.0.0.1:7687/ingest/5c8881f3-0bc5-4921-be4d-f1e8b45516c1',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'41bf64'},body:JSON.stringify({sessionId:'41bf64',runId:'pre-fix',hypothesisId:'H1',location:'CameraMonitor.tsx:248',message:'detectionInterval value observed',data:{detectionInterval},timestamp:Date.now()})}).catch(()=>{});
-    // #endregion
-  }, [detectionInterval])
+    if (!isMonitoring) return
+    const syncSqlSession = async () => {
+      if (autoRecord && selectedClassId && !attentionSessionIdRef.current) {
+        try {
+          const r = await startAttentionSession(Number(selectedClassId))
+          attentionSessionIdRef.current = r.sessionId
+        } catch (e) {
+          console.warn('[CameraMonitor] startAttentionSession failed', e)
+          message.warning('未能创建课堂 SQL 会话，监控继续但不写入数据库')
+        }
+      }
+      if (!autoRecord && attentionSessionIdRef.current) {
+        const sid = attentionSessionIdRef.current
+        attentionSessionIdRef.current = null
+        try {
+          await stopAttentionSession(sid)
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    syncSqlSession()
+  }, [autoRecord, isMonitoring, selectedClassId])
 
   useEffect(() => {
     if (!isMonitoring) return
@@ -258,10 +283,6 @@ const CameraMonitor = () => {
       clearInterval(timerRef.current)
     }
     lastTickAtRef.current = null
-    debugTickCountRef.current = 0
-    // #region agent log
-    fetch('http://127.0.0.1:7687/ingest/5c8881f3-0bc5-4921-be4d-f1e8b45516c1',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'41bf64'},body:JSON.stringify({sessionId:'41bf64',runId:'pre-fix',hypothesisId:'H4',location:'CameraMonitor.tsx:258',message:'interval timer created',data:{detectionInterval,isMonitoring},timestamp:Date.now()})}).catch(()=>{});
-    // #endregion
     timerRef.current = window.setInterval(() => {
       sendFrameToBackend()
     }, detectionInterval)
@@ -272,7 +293,7 @@ const CameraMonitor = () => {
         timerRef.current = null
       }
     }
-  }, [isMonitoring, detectionInterval])
+  }, [isMonitoring, detectionInterval, autoRecord, selectedClassId])
 
   useEffect(() => {
     const onFullscreenChange = () => {
@@ -611,6 +632,20 @@ const CameraMonitor = () => {
         ctx.fillText(behaviorHint, clampedX + 5, clampedY + 16)
       }
 
+      const poseBits: string[] = []
+      if (face.pitchDeg != null && !Number.isNaN(face.pitchDeg)) poseBits.push(`P${face.pitchDeg.toFixed(0)}°`)
+      if (face.yawDeg != null && !Number.isNaN(face.yawDeg)) poseBits.push(`Y${face.yawDeg.toFixed(0)}°`)
+      if (face.personTrackId != null) poseBits.push(`T${face.personTrackId}`)
+      if (poseBits.length > 0) {
+        const poseLine = poseBits.join(' ')
+        ctx.font = 'bold 10px -apple-system, "SF Pro", "Segoe UI", sans-serif'
+        const pw = ctx.measureText(poseLine).width + 8
+        ctx.fillStyle = 'rgba(25,45,85,0.78)'
+        ctx.fillRect(clampedX, clampedY + h - 34, pw, 15)
+        ctx.fillStyle = '#e3f2fd'
+        ctx.fillText(poseLine, clampedX + 4, clampedY + h - 22)
+      }
+
       ctx.font = 'bold 11px -apple-system, "SF Pro", "Segoe UI", sans-serif'
       const confWidth = ctx.measureText(confText).width + 8
       ctx.fillStyle = 'rgba(0,0,0,0.65)'
@@ -625,20 +660,9 @@ const CameraMonitor = () => {
     // can be outdated. Interval is cleared in `stopMonitoring`, so we only
     // need to guard against concurrent requests via `detecting`.
     const now = Date.now()
-    const last = lastTickAtRef.current
-    const deltaMs = last ? now - last : null
     lastTickAtRef.current = now
-    if (debugTickCountRef.current < 30) {
-      // #region agent log
-      fetch('http://127.0.0.1:7687/ingest/5c8881f3-0bc5-4921-be4d-f1e8b45516c1',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'41bf64'},body:JSON.stringify({sessionId:'41bf64',runId:'pre-fix',hypothesisId:'H2',location:'CameraMonitor.tsx:623',message:'sendFrameToBackend tick',data:{deltaMs,detectionInterval,isMonitoringRef:isMonitoringRef.current,detecting,requestInFlight:requestInFlightRef.current,useLocalDetection},timestamp:Date.now()})}).catch(()=>{});
-      // #endregion
-      debugTickCountRef.current += 1
-    }
     if (!isMonitoringRef.current || detecting) return
     if (requestInFlightRef.current) {
-      // #region agent log
-      fetch('http://127.0.0.1:7687/ingest/5c8881f3-0bc5-4921-be4d-f1e8b45516c1',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'41bf64'},body:JSON.stringify({sessionId:'41bf64',runId:'pre-fix',hypothesisId:'H3',location:'CameraMonitor.tsx:629',message:'tick skipped because request in flight',data:{detectionInterval,useLocalDetection},timestamp:Date.now()})}).catch(()=>{});
-      // #endregion
       pendingSendRef.current = true
       return
     }
@@ -696,6 +720,8 @@ const CameraMonitor = () => {
         body: JSON.stringify({
           image: imageData,
           classroomId: selectedClassId || undefined,
+          persist: !!(autoRecord && selectedClassId),
+          sessionId: attentionSessionIdRef.current || undefined,
         }),
       })
 
@@ -838,6 +864,10 @@ const CameraMonitor = () => {
       handRaised: !!face.behavior?.handRaised,
       sleepingOnDesk: !!face.behavior?.sleepingOnDesk,
       reidMatched: !face.matched_student && !!face.behavior,
+      pitchDeg: face.pitch_deg ?? null,
+      yawDeg: face.yaw_deg ?? null,
+      rollDeg: face.roll_deg ?? null,
+      personTrackId: face.person_track_id ?? null,
     }))
     const mappedFaces = mergeDuplicateFaces(mappedFacesRaw)
 
@@ -866,6 +896,11 @@ const CameraMonitor = () => {
     const ok = await startCamera()
     if (!ok) return
 
+    const prevSid = attentionSessionIdRef.current
+    attentionSessionIdRef.current = null
+    if (prevSid) {
+      stopAttentionSession(prevSid).catch(() => {})
+    }
     monitorSessionRef.current += 1
     setIsMonitoring(true)
     message.success('实时监控已启动')
@@ -900,6 +935,11 @@ const CameraMonitor = () => {
 
   const stopMonitoring = () => {
     monitorSessionRef.current += 1
+    const sid = attentionSessionIdRef.current
+    attentionSessionIdRef.current = null
+    if (sid) {
+      stopAttentionSession(sid).catch(() => {})
+    }
     setIsMonitoring(false)
     setDetectedFaces([])
     setDetecting(false)

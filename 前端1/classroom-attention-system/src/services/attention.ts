@@ -87,6 +87,52 @@ export async function getAttentionTimeline(
     return api.get(`/attention/timeline?classroomId=${classroomId}&${params.toString()}`)
 }
 
+export async function startAttentionSession(classroomId: number): Promise<{
+    sessionId: string
+    message?: string
+}> {
+    return api.post('/attention/session/start', { classroomId })
+}
+
+export async function stopAttentionSession(sessionId: string): Promise<{
+    message?: string
+    summary?: Record<string, unknown>
+}> {
+    return api.post(`/attention/session/${encodeURIComponent(sessionId)}/stop`, {})
+}
+
+export interface FocusStatDailyRow {
+    id: string
+    studentId: string
+    studentName: string
+    studentNumber: string
+    statDate: string
+    behaviorSamples: number
+    avgAttentionScore: number | null
+    highCount: number
+    mediumCount: number
+    lowCount: number
+    focusRate: number | null
+    anomalyCount: number
+    updatedAt: string | null
+}
+
+export async function getFocusStatDaily(
+    classroomId: number,
+    days?: number
+): Promise<{ records: FocusStatDailyRow[]; total: number }> {
+    const q = new URLSearchParams({ classroomId: String(classroomId) })
+    if (days != null) q.append('days', String(days))
+    return api.get(`/attention/focus-stat/daily?${q.toString()}`)
+}
+
+export async function rollupFocusStatDaily(
+    classroomId: number,
+    date?: string
+): Promise<{ message?: string; classroomId?: number; statDate?: string; rowCount?: number }> {
+    return api.post('/attention/focus-stat/rollup', { classroomId, date })
+}
+
 export async function saveDetectionRecord(data: {
     classroomId?: number
     sessionId?: string

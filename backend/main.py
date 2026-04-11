@@ -1,0 +1,5 @@
+"""Application entry (same as run.py). Use: python main.py"""
+from run import main
+
+if __name__ == '__main__':
+    main()

@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react'
-import { Row, Col, Card, Button, List, Progress, Space, Avatar, Badge, Empty, Spin } from 'antd'
+import { Row, Col, Card, Button, List, Progress, Space, Avatar, Badge, Empty, Spin, message } from 'antd'
 import {
   TeamOutlined,
   EyeOutlined,
@@ -16,7 +16,13 @@ import {
 import { useNavigate } from 'react-router-dom'
 import type { Classroom } from '../../types'
 import { getOverviewStats, getClassrooms } from '../../services/classroom'
-import { getHistoryReview, type OverallStats } from '../../services/attention'
+import {
+  getHistoryReview,
+  getFocusStatDaily,
+  rollupFocusStatDaily,
+  type OverallStats,
+  type FocusStatDailyRow,
+} from '../../services/attention'
 
 const Dashboard = () => {
   const navigate = useNavigate()
@@ -35,6 +41,7 @@ const Dashboard = () => {
     recordCount: number
   }>>([])
   const [overallStats, setOverallStats] = useState<OverallStats | null>(null)
+  const [focusDailyRows, setFocusDailyRows] = useState<FocusStatDailyRow[]>([])
 
   useEffect(() => {
     async function fetchData() {
@@ -67,6 +74,13 @@ const Dashboard = () => {
             setTopStudents(historyData.overallStats?.topStudents?.slice(0, 5) || [])
           } catch {
             console.warn('[Dashboard] 无法获取排名数据')
+          }
+
+          try {
+            const fd = await getFocusStatDaily(Number(latest.id), 14)
+            setFocusDailyRows(fd.records || [])
+          } catch {
+            setFocusDailyRows([])
           }
         }
       } catch (err) {
@@ -310,6 +324,52 @@ const Dashboard = () => {
           </Col>
         ))}
       </Row>
+
+      {currentClassroom && (
+        <Row gutter={16} style={{ marginBottom: 24 }}>
+          <Col span={24}>
+            <Card
+              title="日级专注汇总 (SQL Server / FocusStatDaily)"
+              extra={
+                <Button
+                  size="small"
+                  type="default"
+                  onClick={async () => {
+                    try {
+                      await rollupFocusStatDaily(Number(currentClassroom.id))
+                      message.success('已根据 BehaviorDetail 汇总今日数据')
+                      const fd = await getFocusStatDaily(Number(currentClassroom.id), 14)
+                      setFocusDailyRows(fd.records || [])
+                    } catch (e: unknown) {
+                      message.error('汇总失败（需先执行 migrations/002 并有 BehaviorDetail 数据）')
+                      console.warn(e)
+                    }
+                  }}
+                >
+                  汇总今日
+                </Button>
+              }
+            >
+              {focusDailyRows.length === 0 ? (
+                <Empty description="暂无日汇总数据（监控写入 BehaviorDetail 后可点「汇总今日」）" />
+              ) : (
+                <List
+                  size="small"
+                  dataSource={focusDailyRows.slice(0, 12)}
+                  renderItem={(r) => (
+                    <List.Item>
+                      <List.Item.Meta
+                        title={`${r.studentName} · ${r.statDate}`}
+                        description={`样本 ${r.behaviorSamples} · 均分 ${r.avgAttentionScore ?? '-'} · 高专注占比 ${r.focusRate != null ? `${r.focusRate.toFixed(1)}%` : '-'} · 异常 ${r.anomalyCount}`}
+                      />
+                    </List.Item>
+                  )}
+                />
+              )}
+            </Card>
+          </Col>
+        </Row>
+      )}
 
       <Row gutter={16}>
         <Col xs={24} lg={12}>
