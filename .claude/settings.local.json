@@ -1,0 +1,35 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(npm run:*)",
+      "Bash(curl -s http://127.0.0.1:5000/)",
+      "Bash(curl -s http://127.0.0.1:5000/api/auth/login -X POST -H \"Content-Type: application/json\" -d '{\"\"\"\"username\"\"\"\":\"\"\"\"admin\"\"\"\",\"\"\"\"password\"\"\"\":\"\"\"\"123456\"\"\"\"}')",
+      "Bash(curl -s http://127.0.0.1:5000/api/auth/health)",
+      "Bash(xargs grep:*)",
+      "Bash(curl -s -X GET \"http://127.0.0.1:5000/api/face/health\" -H \"Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyX2lkIjoxLCJ1c2VybmFtZSI6ImFkbWluIiwicm9sZSI6InRlYWNoZXIiLCJleHAiOjE3NzYwNTUwNDgsImlhdCI6MTc3NTk2ODY0OH0.QENGOugB3cmr7Iz8gC9FCAZLpfi77PN_yHLNTeaEM7U\")",
+      "Bash(python test_recog.py)",
+      "Bash(curl -s -X GET \"http://127.0.0.1:5000/api/face/stats\" -H \"Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyX2lkIjoxLCJ1c2VybmFtZSI6ImFkbWluIiwicm9sZSI6InRlYWNoZXIiLCJleHAiOjE3NzYwNTUwNDgsImlhdCI6MTc3NTk2ODY0OH0.QENGOugB3cmr7Iz8gC9FCAZLpfi77PN_yHLNTeaEM7U\")",
+      "Bash(curl -s \"http://127.0.0.1:5000/api/face/calibration\" -H \"Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyX2lkIjoxLCJ1c2VybmFtZSI6ImFkbWluIiwicm9sZSI6InRlYWNoZXIiLCJleHAiOjE3NzYwNTUwNDgsImlhdCI6MTc3NTk2ODY0OH0.QENGOugB3cmr7Iz8gC9FCAZLpfi77PN_yHLNTeaEM7U\")",
+      "Bash(python fps_optimization_test.py)",
+      "Bash(python simple_test.py)",
+      "Bash(find D:/专注度/classroom-attention-system -name *.py -type f)",
+      "Bash(find D:/专注度/classroom-attention-system/frontend/src -name *.ts -o -name *.tsx)",
+      "Bash(curl -s \"http://127.0.0.1:5000/api/face/health\")",
+      "Read(//d/专注度/**)",
+      "Bash(powershell -Command \"Remove-Item -Path '前端1' -Recurse -Force\" 2>&1)",
+      "Bash(find \"前端1/classroom-attention-system\" -type f -delete)",
+      "Bash(find \"前端1/classroom-attention-system\" -type d -delete)",
+      "Bash(powershell -Command \"Get-ChildItem -Path ''前端1/classroom-attention-system'' -Recurse | Remove-Item -Force\")",
+      "Bash(powershell -Command \"Remove-Item -Path ''前端1/classroom-attention-system'' -Force\")",
+      "Bash(powershell -Command \"Rename-Item -Path ''前端1/classroom-attention-system'' -NewName ''to_delete'' -Force\")",
+      "Bash(powershell -Command \"Remove-Item -Path ''前端1/to_delete'' -Force -Recurse\")",
+      "Bash(git rm:*)",
+      "Bash(git add:*)",
+      "Bash(powershell -Command \"Get-Process | Where-Object {$_.Path -like '*前端1*' -or $_.MainWindowTitle -like '*前端1*'} | Stop-Process -Force\" 2>&1)",
+      "Bash(powershell -Command \"Remove-Item -LiteralPath ''D:\\\\专注度\\\\前端1\\\\classroom-attention-system'' -Force -Recurse -ErrorAction SilentlyContinue\")",
+      "Bash(powershell -Command \"Remove-Item -LiteralPath ''D:\\\\专注度\\\\前端1'' -Force -Recurse -ErrorAction SilentlyContinue\")",
+      "Bash(find D:/专注度/classroom-attention-system -type f \\\\\\(-name *.ts -o -name *.tsx -o -name *.py -o -name *.json -o -name *.sql \\\\\\) ! -path */node_modules/*)",
+      "Bash(python main.py)"
+    ]
+  }
+}

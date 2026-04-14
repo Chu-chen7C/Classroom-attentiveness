@@ -1,0 +1,58 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+ENV/
+env/
+.venv/
+
+# Flask
+instance/
+.webassets-cache
+*.log
+
+# Database
+*.mdf
+*.ldf
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# AI Models (大文件)
+*.pt
+*.onnx
+*.pth
+*.pbtxt
+*.caffemodel
+*.prototxt
+*.weights
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Frontend
+node_modules/
+dist/
+dist-ssr/
+*.local
+*.log
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Temporary files
+*.tmp
+*.temp
+.cache/

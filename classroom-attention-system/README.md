@@ -1,0 +1,248 @@
+# 课堂专注度智能分析系统
+
+基于人脸识别和姿态检测的课堂学生专注度实时分析系统。
+
+## 项目简介
+
+本系统通过摄像头实时捕捉课堂画面，利用 AI 人脸识别和姿态检测技术，分析每位学生的专注度状态（高/中/低），并提供详细的数据统计和报表功能。
+
+### 核心功能
+
+- **实时人脸检测与识别**：快速检测课堂中学生的人脸，并匹配学生身份
+- **专注度分析**：基于头部姿态、眼神、表情等多维度分析学生专注度
+- **行为检测**：检测趴桌、举手、写字、转头等课堂行为
+- **实时监控面板**：教师可实时查看全班学生的专注度状态
+- **历史数据分析**：查看课堂专注度历史趋势和详细报表
+- **答题互动**：学生端专注度答题互动功能
+
+## 技术栈
+
+### 后端
+- **框架**：Flask + Flask-SocketIO
+- **数据库**：SQL Server
+- **AI 模型**：YOLOv8 + MediaPipe Pose
+- **语言**：Python 3.8+
+
+### 前端
+- **框架**：React 18 + TypeScript
+- **UI 库**：Ant Design 5
+- **构建工具**：Vite
+- **图表**：Recharts
+
+## 项目结构
+
+```
+classroom-attention-system/
+├── backend/                      # 后端服务
+│   ├── app/                      # 应用核心代码
+│   │   ├── models/               # 数据模型
+│   │   ├── routes/               # API 路由
+│   │   ├── services/             # 业务逻辑服务
+│   │   ├── utils/                # 工具函数
+│   │   ├── vision/               # 视觉算法
+│   │   ├── config.py             # 配置文件
+│   │   ├── database.py           # 数据库连接
+│   │   └── sql_server.py         # SQL Server 操作
+│   ├── migrations/               # 数据库迁移脚本
+│   ├── models/                   # AI 模型文件（YOLO）
+│   ├── scripts/                  # 辅助脚本
+│   ├── requirements.txt         # Python 依赖
+│   ├── run.py                    # 启动脚本
+│   └── schema.sql               # 数据库表结构
+│
+└── frontend/                    # 前端应用
+    ├── src/
+    │   ├── components/          # 公共组件
+    │   ├── layouts/             # 页面布局
+    │   ├── pages/               # 页面组件
+    │   │   ├── teacher/         # 教师端页面
+    │   │   └── student/         # 学生端页面
+    │   ├── services/            # API 服务
+    │   └── types/               # TypeScript 类型定义
+    ├── package.json
+    └── vite.config.ts
+```
+
+## 快速开始
+
+### 环境要求
+
+- Python 3.8+
+- Node.js 16+
+- SQL Server 2019+
+- Windows 10/11（推荐）
+
+### 1. 克隆项目
+
+```bash
+git clone <your-repo-url>
+cd classroom-attention-system
+```
+
+### 2. 后端设置
+
+#### 创建 Python 虚拟环境
+
+```bash
+cd backend
+python -m venv venv
+
+# Windows 激活
+venv\Scripts\activate
+
+# Linux/Mac
+source venv/bin/activate
+```
+
+#### 安装依赖
+
+```bash
+pip install -r requirements.txt
+```
+
+#### 配置数据库
+
+创建 `.env` 文件或设置环境变量：
+
+```env
+DB_SERVER=localhost
+DB_NAME=ClassroomAttention
+DB_USER=your_username
+DB_PASSWORD=your_password
+FLASK_ENV=development
+FLASK_HOST=127.0.0.1
+FLASK_PORT=5000
+SECRET_KEY=your-secret-key-here
+INIT_DB=true
+```
+
+#### 初始化数据库
+
+```bash
+python init_db.py
+```
+
+#### 启动后端服务
+
+```bash
+python run.py
+```
+
+后端服务将在 `http://127.0.0.1:5000` 启动。
+
+### 3. 前端设置
+
+#### 安装依赖
+
+```bash
+cd frontend
+npm install
+```
+
+#### 启动开发服务器
+
+```bash
+npm run dev
+```
+
+前端应用将在 `http://localhost:3000` 启动。
+
+### 4. 访问系统
+
+1. 打开浏览器访问 `http://localhost:3000`
+2. 使用管理员账号登录（首次使用需注册）
+3. 进入"摄像头监控"页面开始使用
+
+## 配置说明
+
+### 后端配置 (backend/.env)
+
+| 配置项 | 说明 | 默认值 |
+|--------|------|--------|
+| DB_SERVER | SQL Server 服务器地址 | localhost |
+| DB_NAME | 数据库名称 | ClassroomAttention |
+| DB_USER | 数据库用户名 | - |
+| DB_PASSWORD | 数据库密码 | - |
+| FLASK_ENV | Flask 运行环境 | development |
+| FLASK_HOST | 后端监听地址 | 127.0.0.1 |
+| FLASK_PORT | 后端监听端口 | 5000 |
+| SECRET_KEY | JWT 密钥 | - |
+| INIT_DB | 启动时初始化数据库 | false |
+
+### AI 模型配置
+
+系统使用以下预训练模型（已在 `backend/models/` 目录）：
+
+- `yolov10n.pt` - YOLOv10 目标检测模型
+- `yolov8n-pose.pt` - YOLOv8 姿态估计模型
+
+首次运行时会自动下载所需模型。
+
+## API 文档
+
+### 认证接口
+
+- `POST /api/auth/register` - 用户注册
+- `POST /api/auth/login` - 用户登录
+- `GET /api/auth/me` - 获取当前用户信息
+
+### 班级管理
+
+- `GET /api/classrooms` - 获取班级列表
+- `POST /api/classrooms` - 创建班级
+- `GET /api/classrooms/:id` - 获取班级详情
+
+### 人脸管理
+
+- `POST /api/face/register` - 注册人脸
+- `GET /api/face/students` - 获取学生列表
+- `POST /api/face/monitoring/analyze` - 分析监控画面
+
+### 专注度数据
+
+- `POST /api/attention/sessions` - 创建专注度会话
+- `PUT /api/attention/sessions/:id` - 结束专注度会话
+- `GET /api/attention/stats` - 获取专注度统计
+
+## 功能模块
+
+### 教师端
+
+1. **摄像头监控** - 实时监控课堂，查看学生专注度
+2. **人脸注册** - 注册学生人脸信息
+3. **班级管理** - 管理系统中的班级
+4. **历史回顾** - 查看历史监控数据
+5. **报表导出** - 导出专注度报表
+
+### 学生端
+
+1. **专注度答题** - 基于专注度的互动答题
+2. **结果查看** - 查看个人专注度统计
+
+## 注意事项
+
+1. **摄像头权限**：使用监控功能需授权浏览器访问摄像头
+2. **数据库连接**：确保 SQL Server 服务正常运行
+3. **模型下载**：首次运行会自动下载 AI 模型，需保持网络连接
+4. **端口占用**：确保 5000 和 3000 端口未被其他程序占用
+
+## 开发指南
+
+### 添加新的 API 路由
+
+1. 在 `backend/app/routes/` 目录创建新的路由文件
+2. 在 `backend/app/__init__.py` 中注册路由 Blueprint
+3. 在 `frontend/src/services/` 中添加对应的前端服务函数
+
+### 添加新的页面
+
+1. 在 `frontend/src/pages/` 目录创建页面组件
+2. 在 `frontend/src/App.tsx` 中添加路由配置
+
+## 许可证
+
+本项目仅供学习和研究使用。
+
+## 联系方式
+
+如有问题，请提交 Issue 或联系开发者。

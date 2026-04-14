@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python:*)",
+      "Bash(curl -s http://127.0.0.1:5000/api/attention/review/4)",
+      "Bash(curl -s \"http://127.0.0.1:5000/api/attention/focus-stat/daily?classroomId=4&days=14\")"
+    ]
+  }
+}
