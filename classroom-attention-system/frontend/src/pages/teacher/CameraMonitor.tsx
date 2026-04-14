@@ -910,6 +910,15 @@ const CameraMonitor = () => {
     updateAttentionChart(mappedFaces)
   }
 
+  const initializeFPS = () => {
+    frameCountRef.current = 0
+    lastTickAtRef.current = performance.now()
+    fpsEmaRef.current = 0
+    console.log('[CameraMonitor] FPS初始化 - 帧数:', frameCountRef.current,
+                '时间戳:', lastTickAtRef.current, 'EMA:', fpsEmaRef.current)
+    fpsTimerRef.current = requestAnimationFrame(updateFPS)
+  }
+
   const startMonitoring = async () => {
     const ok = await startCamera()
     if (!ok) return
@@ -923,11 +932,15 @@ const CameraMonitor = () => {
     setIsMonitoring(true)
     message.success('实时监控已启动')
 
-    // 初始化FPS计算
-    frameCountRef.current = 0
-    lastTickAtRef.current = performance.now()
-    fpsEmaRef.current = 0
-    fpsTimerRef.current = requestAnimationFrame(updateFPS)
+    // 初始化FPS计算 - 在视频就绪后调用
+    const video = videoRef.current
+    if (video) {
+      if (video.readyState >= 3) {
+        initializeFPS()
+      } else {
+        video.addEventListener('canplay', initializeFPS, { once: true })
+      }
+    }
 
     // 添加基于视频播放的FPS计算器
     if (videoRef.current) {
@@ -1029,16 +1042,27 @@ const CameraMonitor = () => {
 
   const updateFPS = () => {
     if (!isMonitoringRef.current) return
+
     const now = performance.now()
     const elapsed = now - (lastTickAtRef.current || now)
 
-    const instantFPS = elapsed > 0 ? (frameCountRef.current / (elapsed / 1000)) : 0
+    // 仅在时间间隔合理时计算FPS（至少100ms）
+    if (elapsed > 100) {
+      const instantFPS = elapsed > 0 ? (frameCountRef.current / (elapsed / 1000)) : 0
 
-    fpsEmaRef.current = fpsEmaRef.current === 0
-      ? instantFPS
-      : (fpsEmaRef.current * 0.7 + instantFPS * 0.3)
+      fpsEmaRef.current = fpsEmaRef.current === 0
+        ? instantFPS
+        : (fpsEmaRef.current * 0.7 + instantFPS * 0.3)
 
-    setFps(Math.round(fpsEmaRef.current))
+      setFps(Math.round(fpsEmaRef.current))
+
+      // Debug log
+      if (process.env.NODE_ENV === 'development') {
+        console.log('[CameraMonitor] FPS更新:', Math.round(fpsEmaRef.current),
+                    '帧数:', frameCountRef.current, '间隔:', Math.round(elapsed) + 'ms')
+      }
+    }
+
     frameCountRef.current = 0
     lastTickAtRef.current = now
 
@@ -1195,6 +1219,11 @@ const CameraMonitor = () => {
                     <Tag color={fps >= 15 ? 'green' : fps >= 10 ? 'orange' : 'red'}>
                       {fps >= 15 ? '流畅' : fps >= 10 ? '正常' : '卡顿'}
                     </Tag>
+                  )}
+                  {fps > 0 && process.env.NODE_ENV === 'development' && (
+                    <Tooltip title={`当前帧数: ${frameCountRef.current}, 上次更新: ${lastTickAtRef.current ? (Date.now() - lastTickAtRef.current) + 'ms' : '从未'}`}>
+                      <Tag color="purple">调试</Tag>
+                    </Tooltip>
                   )}
                   {detecting && <Tag icon={<ScanOutlined />} color="cyan">检测中...</Tag>}
                 </>
