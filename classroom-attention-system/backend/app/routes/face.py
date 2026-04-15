@@ -10,6 +10,7 @@ from app.services.face_service import (
 )
 from app.database import execute_query, execute_one
 from app.services.monitor_persist import persist_monitoring_frame
+from app.services.model_manager import model_manager
 
 face_bp = Blueprint('face', __name__)
 
@@ -166,6 +167,15 @@ def health_check():
     import app.services.face_service as _fs
     if not _fs._init_status:
         _fs._init_cascades()
+
+    # 更新模型管理器中的模型状态
+    model_manager.set_model_ready("yolo", getattr(_fs, '_yolo_ready', False))
+    model_manager.set_model_ready("pose", getattr(_fs, '_pose_ready', False))
+    model_manager.set_model_ready("dnn", getattr(_fs, '_dnn_ready', False))
+
+    # 获取详细的模型状态
+    model_status = model_manager.get_all_models_status()
+
     return jsonify({
         'status': 'ok',
         'debugSessionMarker': '24509c-face-route',
@@ -177,7 +187,8 @@ def health_check():
             'dnn_face': getattr(_fs, '_dnn_ready', False),
             'yolov10': getattr(_fs, '_yolo_ready', False),
             'pose': getattr(_fs, '_pose_ready', False),
-        }
+        },
+        'models': model_status
     })
 
 
