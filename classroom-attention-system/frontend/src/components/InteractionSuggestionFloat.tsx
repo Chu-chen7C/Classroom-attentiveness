@@ -1,5 +1,5 @@
-import { useState, useEffect } from 'react'
-import { Card, Button, Tag, Space, Typography, Badge, List } from 'antd'
+import { useState, useEffect } from 'react';
+import { Card, Button, Tag, Space, Typography, Badge, List, message } from 'antd';
 import {
   CloseOutlined,
   BellOutlined,
@@ -9,91 +9,107 @@ import {
   CoffeeOutlined,
   PlayCircleOutlined,
   ClockCircleOutlined,
-} from '@ant-design/icons'
-import type { InteractionSuggestion } from '../types'
+} from '@ant-design/icons';
+import type { InteractionSuggestion } from '../types';
+import {
+  getSuggestions,
+  generateSuggestions,
+  executeSuggestion,
+  dismissSuggestion,
+} from '../services/suggestion';
 
-const { Text, Paragraph } = Typography
+const { Text, Paragraph } = Typography;
 
 interface InteractionSuggestionFloatProps {
   visible: boolean
   onClose: () => void
+  classroomId?: string
+  sessionId?: string
 }
 
-const InteractionSuggestionFloat = ({ visible, onClose }: InteractionSuggestionFloatProps) => {
-  const [suggestions, setSuggestions] = useState<InteractionSuggestion[]>([])
-  const [activeSuggestion, setActiveSuggestion] = useState<InteractionSuggestion | null>(null)
-  const [isMinimized, setIsMinimized] = useState(false)
+const InteractionSuggestionFloat = ({
+  visible,
+  onClose,
+  classroomId,
+  sessionId,
+}: InteractionSuggestionFloatProps) => {
+  const [suggestions, setSuggestions] = useState<InteractionSuggestion[]>([]);
+  const [activeSuggestion, setActiveSuggestion] = useState<InteractionSuggestion | null>(null);
+  const [isMinimized, setIsMinimized] = useState(false);
 
   useEffect(() => {
-    // 模拟接收建议
-    const mockSuggestions: InteractionSuggestion[] = [
-      {
-        id: '1',
-        type: 'group_discussion',
-        title: '小组讨论',
-        description: '检测到连续10分钟低专注率超过30%，建议组织小组讨论提升参与度',
-        duration: 5,
-        materials: '讨论话题：TCP/IP协议的分层结构及各层功能',
-        triggerCondition: '低专注率>30%持续10分钟',
-        priority: 'high',
-        createdAt: new Date().toISOString(),
-      },
-      {
-        id: '2',
-        type: 'targeted_question',
-        title: '针对性提问',
-        description: '中专注学生答题正确率低于60%，建议针对性提问',
-        duration: 3,
-        materials: '提问知识点：IP地址的分类及子网掩码计算',
-        triggerCondition: '正确率<60%',
-        priority: 'medium',
-        createdAt: new Date(Date.now() - 5 * 60 * 1000).toISOString(),
-      },
-      {
-        id: '3',
-        type: 'thinking_question',
-        title: '拓展思考题',
-        description: '高专注且正确率超过90%，适合推送拓展思考题',
-        duration: 5,
-        materials: '思考题：IPv6相比IPv4的优势及迁移挑战',
-        triggerCondition: '高专注+正确率>90%',
-        priority: 'low',
-        createdAt: new Date(Date.now() - 10 * 60 * 1000).toISOString(),
-      },
-    ]
-    setSuggestions(mockSuggestions)
-    setActiveSuggestion(mockSuggestions[0])
-  }, [])
+    if (!visible || !classroomId) return;
+    const loadSuggestions = async () => {
+      try {
+        let list = await getSuggestions(classroomId, 'pending');
+        if (list.length === 0) {
+          list = await generateSuggestions(classroomId, sessionId);
+        }
+        setSuggestions(list);
+        setActiveSuggestion(list[0] || null);
+      } catch {
+        message.error('加载互动建议失败');
+      }
+    };
+    loadSuggestions();
+  }, [visible, classroomId, sessionId]);
+
+  const refreshSuggestions = async () => {
+    if (!classroomId) return;
+    const list = await getSuggestions(classroomId, 'pending');
+    setSuggestions(list);
+    setActiveSuggestion(list[0] || null);
+  };
+
+  const handleExecute = async (suggestionId: string) => {
+    try {
+      await executeSuggestion(suggestionId);
+      message.success('建议已执行');
+      await refreshSuggestions();
+    } catch {
+      message.error('执行建议失败');
+    }
+  };
+
+  const handleDismiss = async (suggestionId: string) => {
+    try {
+      await dismissSuggestion(suggestionId);
+      message.success('建议已忽略');
+      await refreshSuggestions();
+    } catch {
+      message.error('忽略建议失败');
+    }
+  };
 
   const getIconByType = (type: string) => {
     switch (type) {
-      case 'group_discussion':
-        return <TeamOutlined />
-      case 'targeted_question':
-        return <QuestionCircleOutlined />
-      case 'thinking_question':
-        return <MessageOutlined />
-      case 'break':
-        return <CoffeeOutlined />
-      default:
-        return <BellOutlined />
+    case 'group_discussion':
+      return <TeamOutlined />;
+    case 'targeted_question':
+      return <QuestionCircleOutlined />;
+    case 'thinking_question':
+      return <MessageOutlined />;
+    case 'break':
+      return <CoffeeOutlined />;
+    default:
+      return <BellOutlined />;
     }
-  }
+  };
 
-  const getPriorityColor = (priority: string) => {
+  const getPriorityColor = (priority?: 'high' | 'medium' | 'low' | number | string) => {
     switch (priority) {
-      case 'high':
-        return 'red'
-      case 'medium':
-        return 'orange'
-      case 'low':
-        return 'blue'
-      default:
-        return 'default'
+    case 'high':
+      return 'red';
+    case 'medium':
+      return 'orange';
+    case 'low':
+      return 'blue';
+    default:
+      return 'default';
     }
-  }
+  };
 
-  if (!visible) return null
+  if (!visible) return null;
 
   if (isMinimized) {
     return (
@@ -120,7 +136,7 @@ const InteractionSuggestionFloat = ({ visible, onClose }: InteractionSuggestionF
           />
         </Badge>
       </div>
-    )
+    );
   }
 
   return (
@@ -178,8 +194,8 @@ const InteractionSuggestionFloat = ({ visible, onClose }: InteractionSuggestionF
                   {activeSuggestion.priority === 'high'
                     ? '高优先级'
                     : activeSuggestion.priority === 'medium'
-                    ? '中优先级'
-                    : '低优先级'}
+                      ? '中优先级'
+                      : '低优先级'}
                 </Tag>
               </Space>
               <Paragraph type="secondary" style={{ marginBottom: 8 }}>
@@ -221,8 +237,12 @@ const InteractionSuggestionFloat = ({ visible, onClose }: InteractionSuggestionF
             <Space style={{ width: '100%', justifyContent: 'space-between' }}>
               <Button onClick={() => setActiveSuggestion(null)}>查看全部</Button>
               <Space>
-                <Button>忽略</Button>
-                <Button type="primary" icon={<PlayCircleOutlined />}>
+                <Button onClick={() => handleDismiss(activeSuggestion.id)}>忽略</Button>
+                <Button
+                  type="primary"
+                  icon={<PlayCircleOutlined />}
+                  onClick={() => handleExecute(activeSuggestion.id)}
+                >
                   一键启用
                 </Button>
               </Space>
@@ -279,7 +299,7 @@ const InteractionSuggestionFloat = ({ visible, onClose }: InteractionSuggestionF
         )}
       </Card>
     </div>
-  )
-}
+  );
+};
 
-export default InteractionSuggestionFloat
+export default InteractionSuggestionFloat;

@@ -2,8 +2,11 @@ from flask import Blueprint, request, jsonify, g
 from datetime import datetime, timedelta
 import uuid
 import json
+import time
 from app.database import execute_query, execute_one, execute_insert, execute_update
 from app.utils.auth import token_required, teacher_required
+from app.utils.datetime import format_datetime
+from app.utils.query_builder import TimelineQueryBuilder, SessionQueryBuilder
 from app.services.attention_service import calculate_attention_score, get_class_attention_summary
 from app.services.suggestion_service import generate_suggestions
 from app.services.focus_stats import query_focus_stat_daily, rollup_focus_stat_daily
@@ -11,6 +14,26 @@ from app.services.focus_stats import query_focus_stat_daily, rollup_focus_stat_d
 attention_bp = Blueprint('attention', __name__)
 
 _active_sessions: dict = {}
+_DEBUG_LOG_PATH = r'D:\专注度\debug-07de84.log'
+
+
+def _debug_log(message: str, data: dict, hypothesis_id: str):
+    # region agent log
+    try:
+        payload = {
+            'sessionId': '07de84',
+            'runId': 'pre-fix',
+            'hypothesisId': hypothesis_id,
+            'location': 'backend/app/routes/attention.py',
+            'message': message,
+            'data': data,
+            'timestamp': int(time.time() * 1000),
+        }
+        with open(_DEBUG_LOG_PATH, 'a', encoding='utf-8') as f:
+            f.write(json.dumps(payload, ensure_ascii=False) + '\n')
+    except Exception:
+        pass
+    # endregion
 
 
 @attention_bp.route('/session/start', methods=['POST'])
@@ -114,6 +137,7 @@ def record_attention():
 @attention_bp.route('/realtime/<int:classroom_id>', methods=['GET'])
 @token_required
 def get_realtime_data(classroom_id):
+    _debug_log('realtime_query_start', {'classroomId': int(classroom_id)}, 'H4')
     records = execute_query(
         """SELECT TOP 100 ad.id, s.student_number, s.real_name,
                   ad.expression_type, ad.posture_type,
@@ -137,10 +161,16 @@ def get_realtime_data(classroom_id):
             'score': float(r['attention_score']),
             'level': r['attention_level'],
             'confidence': float(r['confidence']) if r['confidence'] else 0,
-            'timestamp': _fmt(r['timestamp'])
+            'timestamp': format_datetime(r['timestamp'])
         })
 
     summary = _get_classroom_summary(classroom_id)
+    _debug_log('realtime_query_done', {
+        'classroomId': int(classroom_id),
+        'records': len(result),
+        'summaryTotalStudents': int(summary.get('totalStudents') or 0),
+        'summaryAvgScore': float(summary.get('avgScore') or 0),
+    }, 'H4')
 
     return jsonify({
         'records': result[::-1],
@@ -171,7 +201,7 @@ def focus_stat_daily_list():
             'lowCount': r['low_count'],
             'focusRate': float(r['focus_rate']) if r['focus_rate'] is not None else None,
             'anomalyCount': r['anomaly_count'],
-            'updatedAt': _fmt(r['updated_at']),
+            'updatedAt': format_datetime(r['updated_at']),
         })
     return jsonify({'records': out, 'total': len(out)})
 
@@ -234,7 +264,7 @@ def get_history(classroom_id):
     for row in rows:
         total = row['high_count'] + row['medium_count'] + row['low_count']
         result.append({
-            'date': _fmt(row['date_key']) if group_by == 'day' else str(row['hour_key']).zfill(2) + ':00',
+            'date': format_datetime(row['date_key']) if group_by == 'day' else str(row['hour_key']).zfill(2) + ':00',
             'recordCount': row['record_count'],
             'avgScore': round(float(row['avg_score']), 2) if row['avg_score'] else 0,
             'highCount': row['high_count'],
@@ -288,26 +318,14 @@ def get_attention_timeline():
     if not classroom_id:
         return jsonify({'error': '缺少 classroomId 参数', 'code': 400}), 400
 
-    conditions = ['classroom_id = ?']
-    params: list = [classroom_id]
-
-    if student_id:
-        conditions.append('student_id = ?')
-        params.append(student_id)
-
-    conditions.append("start_time >= DATEADD(day, -?, GETDATE())")
-    params.append(days)
-
-    where_clause = ' AND '.join(conditions)
-
-    rows = execute_query(
-        f"""SELECT id, student_id, state_type, attention_score,
-                   start_time, end_time, duration_seconds, state_details
-            FROM AttentionStateTimeline
-            WHERE {where_clause}
-            ORDER BY start_time DESC""",
-        tuple(params)
+    # 使用安全的查询构建器
+    sql, params = TimelineQueryBuilder.build_timeline_query(
+        classroom_id=classroom_id,
+        student_id=student_id,
+        days=days
     )
+
+    rows = execute_query(sql, params)
 
     result = []
     for row in rows:
@@ -328,8 +346,8 @@ def get_attention_timeline():
             'id': str(row['id']),
             'stateType': row['state_type'],
             'attentionScore': float(row['attention_score']) if row['attention_score'] else 0,
-            'startTime': _fmt(row['start_time']),
-            'endTime': _fmt(row['end_time']),
+            'startTime': format_datetime(row['start_time']),
+            'endTime': format_datetime(row['end_time']),
             'durationSeconds': row['duration_seconds'] or 0,
             'stateDetails': row['state_details'],
             'student': student_info
@@ -406,18 +424,9 @@ def save_detection_record():
 def review_history(classroom_id):
     days = int(request.args.get('days', 30))
 
-    sessions = execute_query(
-        """SELECT cs.id, cs.session_id, cs.classroom_id, c.name as classroom_name,
-                  cs.start_time, cs.end_time, cs.status,
-                  cs.total_records, cs.avg_attention_score,
-                  cs.high_attention_rate, cs.medium_attention_rate, cs.low_attention_rate
-           FROM ClassSessions cs
-           JOIN Classrooms c ON c.id = cs.classroom_id
-           WHERE cs.classroom_id = ?
-             AND cs.start_time >= DATEADD(day, -?, GETDATE())
-           ORDER BY cs.start_time DESC""",
-        (classroom_id, days)
-    )
+    # 使用安全的查询构建器
+    sessions_sql, sessions_params = SessionQueryBuilder.build_sessions_query(classroom_id, days)
+    sessions = execute_query(sessions_sql, sessions_params)
 
     session_list = []
     for s in sessions:
@@ -456,8 +465,8 @@ def review_history(classroom_id):
             'id': str(s['id']),
             'sessionId': s['session_id'],
             'classroomName': s['classroom_name'],
-            'startTime': _fmt(s['start_time']),
-            'endTime': _fmt(s['end_time']),
+            'startTime': format_datetime(s['start_time']),
+            'endTime': format_datetime(s['end_time']),
             'status': s['status'],
             'totalRecords': s['total_records'],
             'avgScore': round(float(s['avg_attention_score']), 2) if s['avg_attention_score'] else 0,
@@ -542,51 +551,22 @@ def _get_posture_score(posture):
     return _POSTURE_SCORES.get(posture, 5)
 
 
-def _fmt(dt):
-    if dt is None:
-        return None
-    try:
-        return dt.strftime('%Y-%m-%d %H:%M:%S') if hasattr(dt, 'strftime') else str(dt)
-    except:
-        return str(dt)
-
-
 def _get_timeline_summary(classroom_id: int, student_id=None, days=7):
-    conditions = ['classroom_id = ?']
-    params: list = [classroom_id]
-
-    if student_id:
-        conditions.append('student_id = ?')
-        params.append(student_id)
-
-    conditions.append("start_time >= DATEADD(day, -?, GETDATE())")
-    params.append(days)
-
-    where_clause = ' AND '.join(conditions)
-
-    stats = execute_one(
-        f"""SELECT COUNT(*) as total_records,
-                  AVG(attention_score) as avg_score,
-                  SUM(CASE WHEN attention_score >= 7 THEN 1 ELSE 0 END) * 100.0 /
-                      NULLIF(COUNT(*), 0) as high_rate,
-                  SUM(CASE WHEN attention_score >= 4 AND attention_score < 7 THEN 1 ELSE 0 END) * 100.0 /
-                      NULLIF(COUNT(*), 0) as medium_rate,
-                  SUM(CASE WHEN attention_score < 4 THEN 1 ELSE 0 END) * 100.0 /
-                      NULLIF(COUNT(*), 0) as low_rate
-           FROM AttentionStateTimeline
-           WHERE {where_clause}""",
-        tuple(params)
+    # 使用安全的查询构建器获取统计信息
+    stats_sql, stats_params = TimelineQueryBuilder.build_summary_query(
+        classroom_id=classroom_id,
+        student_id=student_id,
+        days=days
     )
+    stats = execute_one(stats_sql, stats_params)
 
-    state_distribution = execute_query(
-        f"""SELECT state_type, COUNT(*) as count,
-                  AVG(attention_score) as avg_score
-           FROM AttentionStateTimeline
-           WHERE {where_clause}
-           GROUP BY state_type
-           ORDER BY count DESC""",
-        tuple(params)
+    # 使用安全的查询构建器获取状态分布
+    dist_sql, dist_params = TimelineQueryBuilder.build_state_distribution_query(
+        classroom_id=classroom_id,
+        student_id=student_id,
+        days=days
     )
+    state_distribution = execute_query(dist_sql, dist_params)
 
     return {
         'totalRecords': stats['total_records'] if stats else 0,

@@ -35,10 +35,10 @@ interface DetectionResult {
 
 interface UseWebSocketOptions {
   url: string;
-  onMessage?: (data: DetectionResult) => void;
+  onMessage?: (_data: DetectionResult) => void;
   onConnect?: () => void;
   onDisconnect?: () => void;
-  onError?: (error: Event) => void;
+  onError?: (_error: Event) => void;
   reconnect?: boolean;
   reconnectInterval?: number;
 }
@@ -111,12 +111,12 @@ export function useWebSocket(options: UseWebSocketOptions): WebSocketState & {
         }
       };
 
-      ws.onerror = (event) => {
+      ws.onerror = (_event) => {
         setState(prev => ({
           ...prev,
           error: 'WebSocket connection error',
         }));
-        onError?.(event);
+        // onError?.(event);
       };
 
       ws.onclose = () => {

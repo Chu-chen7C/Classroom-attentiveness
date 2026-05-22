@@ -1,8 +1,7 @@
-import { api } from './api'
-import { setToken } from './api'
+import { api } from './api';
+import { clearAuth } from './api';
 
 export interface AuthResponse {
-    token: string
     user: {
         id: string
         username: string
@@ -23,10 +22,9 @@ export interface UserInfo {
 }
 
 export async function login(username: string, password: string): Promise<AuthResponse> {
-    const res = await api.post<AuthResponse>('/auth/login', { username, password })
-    setToken(res.token) 
-    localStorage.setItem('user', JSON.stringify(res.user))
-    return res              
+  const res = await api.post<AuthResponse>('/auth/login', { username, password });
+  localStorage.setItem('user', JSON.stringify(res.user));
+  return res;              
 }
 
 export async function register(data: {
@@ -37,12 +35,19 @@ export async function register(data: {
     email?: string
     studentId?: string
 }): Promise<AuthResponse> {
-    const res = await api.post<AuthResponse>('/auth/register', data)
-    setToken(res.token)
-    localStorage.setItem('user', JSON.stringify(res.user))
-    return res
+  const res = await api.post<AuthResponse>('/auth/register', data);
+  localStorage.setItem('user', JSON.stringify(res.user));
+  return res;
 }
 
 export async function getCurrentUser(): Promise<UserInfo> {
-    return api.get<UserInfo>('/auth/me')
+  return api.get<UserInfo>('/auth/me');
+}
+
+export async function logout(): Promise<void> {
+  try {
+    await api.post('/auth/logout', {});
+  } finally {
+    clearAuth();
+  }
 }

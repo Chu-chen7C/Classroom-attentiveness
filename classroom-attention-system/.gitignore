@@ -56,3 +56,16 @@ htmlcov/
 *.tmp
 *.temp
 .cache/
+
+# ML datasets & training artifacts (not needed to run the app)
+datasets/
+runs/
+uploads/**
+!uploads/.gitkeep
+
+# Local evaluation reports
+regression_report*.json
+baseline_report*.json
+
+# Standalone dev accuracy tests (optional)
+test_hand_raise_accuracy.py

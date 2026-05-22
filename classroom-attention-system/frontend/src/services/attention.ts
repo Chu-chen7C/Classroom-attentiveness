@@ -1,4 +1,10 @@
-import { api } from './api'
+import { api } from './api';
+
+const debugLog = (message: string, data: Record<string, unknown>, hypothesisId: string) => {
+  // #region agent log
+  fetch('http://127.0.0.1:7477/ingest/35d9631c-f20d-4a6f-b8f5-3cb1894ce70e',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'07de84'},body:JSON.stringify({sessionId:'07de84',runId:'pre-fix',hypothesisId: hypothesisId,location:'frontend/src/services/attention.ts',message,data,timestamp:Date.now()})}).catch(()=>{});
+  // #endregion
+};
 
 export interface AttentionTimelineRecord {
     id: string
@@ -74,31 +80,32 @@ export interface OverallStats {
 }
 
 export async function getAttentionTimeline(
-    classroomId: number,
-    options?: { studentId?: number; days?: number }
+  classroomId: number,
+  options?: { studentId?: number; days?: number }
 ): Promise<{
     records: AttentionTimelineRecord[]
     summary: TimelineSummary
     totalRecords: number
 }> {
-    const params = new URLSearchParams()
-    if (options?.studentId) params.append('studentId', String(options.studentId))
-    if (options?.days) params.append('days', String(options.days))
-    return api.get(`/attention/timeline?classroomId=${classroomId}&${params.toString()}`)
+  // @ts-ignore
+  const params = new URLSearchParams();
+  if (options?.studentId) params.append('studentId', String(options.studentId));
+  if (options?.days) params.append('days', String(options.days));
+  return api.get(`/attention/timeline?classroomId=${classroomId}&${params.toString()}`);
 }
 
 export async function startAttentionSession(classroomId: number): Promise<{
     sessionId: string
     message?: string
 }> {
-    return api.post('/attention/session/start', { classroomId })
+  return api.post('/attention/session/start', { classroomId });
 }
 
 export async function stopAttentionSession(sessionId: string): Promise<{
     message?: string
     summary?: Record<string, unknown>
 }> {
-    return api.post(`/attention/session/${encodeURIComponent(sessionId)}/stop`, {})
+  return api.post(`/attention/session/${encodeURIComponent(sessionId)}/stop`, {});
 }
 
 export interface FocusStatDailyRow {
@@ -118,19 +125,20 @@ export interface FocusStatDailyRow {
 }
 
 export async function getFocusStatDaily(
-    classroomId: number,
-    days?: number
+  classroomId: number,
+  days?: number
 ): Promise<{ records: FocusStatDailyRow[]; total: number }> {
-    const q = new URLSearchParams({ classroomId: String(classroomId) })
-    if (days != null) q.append('days', String(days))
-    return api.get(`/attention/focus-stat/daily?${q.toString()}`)
+  // @ts-ignore
+  const q = new URLSearchParams({ classroomId: String(classroomId) });
+  if (days != null) q.append('days', String(days));
+  return api.get(`/attention/focus-stat/daily?${q.toString()}`);
 }
 
 export async function rollupFocusStatDaily(
-    classroomId: number,
-    date?: string
+  classroomId: number,
+  date?: string
 ): Promise<{ message?: string; classroomId?: number; statDate?: string; rowCount?: number }> {
-    return api.post('/attention/focus-stat/rollup', { classroomId, date })
+  return api.post('/attention/focus-stat/rollup', { classroomId, date });
 }
 
 export async function saveDetectionRecord(data: {
@@ -144,17 +152,59 @@ export async function saveDetectionRecord(data: {
         stateDetails?: string
     }>
 }): Promise<{ message: string; savedCount: number; totalCount: number }> {
-    return api.post('/attention/save-record', data)
+  return api.post('/attention/save-record', data);
+}
+
+export interface RealtimeAttentionRecord {
+  id: string
+  studentId: string
+  studentName: string
+  expression: string
+  posture: string
+  score: number
+  level: string
+  confidence: number
+  timestamp: string
+}
+
+export interface RealtimeAttentionSummary {
+  totalStudents: number
+  avgScore: number
+  highRate: number
+  mediumRate: number
+  lowRate: number
+}
+
+export async function getRealtimeAttention(classroomId: number): Promise<{
+  records: RealtimeAttentionRecord[]
+  summary: RealtimeAttentionSummary
+}> {
+  debugLog('get_realtime_attention_request', { classroomId }, 'H4');
+  try {
+    const resp = await api.get(`/attention/realtime/${classroomId}`);
+    debugLog('get_realtime_attention_success', {
+      classroomId,
+      records: (resp as any)?.records?.length ?? 0,
+    }, 'H4');
+    return resp;
+  } catch (err: any) {
+    debugLog('get_realtime_attention_failed', {
+      classroomId,
+      error: err?.message || err?.error || String(err),
+      code: err?.code ?? null,
+    }, 'H4');
+    throw err;
+  }
 }
 
 export async function getHistoryReview(
-    classroomId: number,
-    options?: { days?: number }
+  classroomId: number,
+  options?: { days?: number }
 ): Promise<{
     sessions: SessionData[]
     totalSessions: number
     overallStats: OverallStats
 }> {
-    const params = options?.days ? `?days=${options.days}` : ''
-    return api.get(`/attention/review/${classroomId}${params}`)
+  const params = options?.days ? `?days=${options.days}` : '';
+  return api.get(`/attention/review/${classroomId}${params}`);
 }

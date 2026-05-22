@@ -1,18 +1,18 @@
-import { useState } from 'react'
-import { Form, Input, Tabs, message } from 'antd'
-import { UserOutlined, LockOutlined, MailOutlined, PhoneOutlined } from '@ant-design/icons'
-import type { User } from '../types'
-import { register as registerApi } from '../services/auth'
+import { useState } from 'react';
+import { Form, Input, Tabs, message } from 'antd';
+import { UserOutlined, LockOutlined, MailOutlined, PhoneOutlined } from '@ant-design/icons';
+// import type { User } from '../types';
+import { register as registerApi } from '../services/auth';
 
 interface RegisterProps {
-  onRegister: (user: User) => void
+  onRegister: (user: any) => void
   onBackToLogin: () => void
 }
 
 const Register = ({ onRegister, onBackToLogin }: RegisterProps) => {
-  const [activeTab, setActiveTab] = useState<'teacher' | 'student'>('teacher')
-  const [loading, setLoading] = useState(false)
-  const [form] = Form.useForm()
+  const [activeTab, setActiveTab] = useState<'teacher' | 'student'>('teacher');
+  const [loading, setLoading] = useState(false);
+  const [form] = Form.useForm();
 
   const handleRegister = async (values: {
     username: string
@@ -23,11 +23,11 @@ const Register = ({ onRegister, onBackToLogin }: RegisterProps) => {
     phone?: string
   }) => {
     if (values.password !== values.confirmPassword) {
-      message.error('两次输入的密码不一致！')
-      return
+      message.error('两次输入的密码不一致！');
+      return;
     }
 
-    setLoading(true)
+    setLoading(true);
 
     try {
       const res = await registerApi({
@@ -37,24 +37,24 @@ const Register = ({ onRegister, onBackToLogin }: RegisterProps) => {
         role: activeTab,
         email: values.email,
         studentId: activeTab === 'student' ? values.username : undefined,
-      })
-      message.success('注册成功！')
+      });
+      message.success('注册成功！');
       onRegister({
         id: res.user.id,
         username: res.user.username,
         name: res.user.realName,
         role: res.user.role,
-      })
+      });
     } catch (err: any) {
       if (err?.code === 409) {
-        message.error('该用户名已被注册！')
+        message.error('该用户名已被注册！');
       } else {
-        message.error(err?.error || err?.message || '注册失败，请检查网络连接')
+        message.error(err?.error || err?.message || '注册失败，请检查网络连接');
       }
     } finally {
-      setLoading(false)
+      setLoading(false);
     }
-  }
+  };
 
   return (
     <>
@@ -314,9 +314,9 @@ const Register = ({ onRegister, onBackToLogin }: RegisterProps) => {
                 ({ getFieldValue }) => ({
                   validator(_, value) {
                     if (!value || getFieldValue('password') === value) {
-                      return Promise.resolve()
+                      return Promise.resolve();
                     }
-                    return Promise.reject(new Error('两次密码不一致'))
+                    return Promise.reject(new Error('两次密码不一致'));
                   },
                 }),
               ]}
@@ -382,7 +382,7 @@ const Register = ({ onRegister, onBackToLogin }: RegisterProps) => {
         </div>
       </div>
     </>
-  )
-}
+  );
+};
 
-export default Register
+export default Register;

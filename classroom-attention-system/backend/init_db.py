@@ -180,48 +180,6 @@ TABLE_DEFS = {
         END
     """,
 
-    "Quizzes": """
-        IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[dbo].[Quizzes]') AND type IN (N'U'))
-        BEGIN
-            CREATE TABLE Quizzes (
-                id INT IDENTITY(1,1) PRIMARY KEY,
-                classroom_id INT NOT NULL,
-                title NVARCHAR(300) NOT NULL,
-                quiz_type NVARCHAR(20) NOT NULL,
-                options NVARCHAR(MAX) NOT NULL,
-                correct_answer NVARCHAR(200) NOT NULL,
-                time_limit_seconds INT DEFAULT 60,
-                status NVARCHAR(20) DEFAULT 'draft',
-                created_by INT,
-                published_at DATETIME2,
-                ended_at DATETIME2,
-                created_at DATETIME2 DEFAULT GETDATE(),
-                FOREIGN KEY (classroom_id) REFERENCES Classrooms(id),
-                FOREIGN KEY (created_by) REFERENCES Users(id)
-            );
-            CREATE INDEX idx_quizzes_classroom ON Quizzes(classroom_id);
-        END
-    """,
-
-    "StudentAnswers": """
-        IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[dbo].[StudentAnswers]') AND type IN (N'U'))
-        BEGIN
-            CREATE TABLE StudentAnswers (
-                id BIGINT IDENTITY(1,1) PRIMARY KEY,
-                quiz_id INT NOT NULL,
-                student_id INT NOT NULL,
-                answer NVARCHAR(200) NOT NULL,
-                is_correct BIT NOT NULL,
-                time_spent_seconds INT NOT NULL,
-                submitted_at DATETIME2 DEFAULT GETDATE(),
-                FOREIGN KEY (quiz_id) REFERENCES Quizzes(id),
-                FOREIGN KEY (student_id) REFERENCES Students(id)
-            );
-            CREATE INDEX idx_answers_quiz ON StudentAnswers(quiz_id);
-            CREATE UNIQUE INDEX idx_answers_quiz_student ON StudentAnswers(quiz_id, student_id);
-        END
-    """,
-
     "SystemSettings": """
         IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[dbo].[SystemSettings]') AND type IN (N'U'))
         BEGIN

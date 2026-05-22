@@ -1,35 +1,20 @@
-import { Layout, Menu, Avatar, Dropdown, Space, Typography, Button } from 'antd'
+import { Layout, Avatar, Dropdown } from 'antd';
 import {
   UserOutlined,
   LogoutOutlined,
   CheckCircleOutlined,
-} from '@ant-design/icons'
-import { Outlet, useLocation, useNavigate } from 'react-router-dom'
-import type { User } from '../types'
+} from '@ant-design/icons';
+import { Outlet } from 'react-router-dom';
+import type { User } from '../types';
 
-const { Header, Content } = Layout
-const { Text } = Typography
+const { Header, Content } = Layout;
 
 interface StudentLayoutProps {
   user: User
   onLogout?: () => void
 }
 
-const StudentLayout = ({ user }: StudentLayoutProps) => {
-  const location = useLocation()
-  const navigate = useNavigate()
-
-  const menuItems = [
-    {
-      key: '/quiz',
-      label: '课堂答题',
-    },
-    {
-      key: '/result',
-      label: '答题结果',
-    },
-  ]
-
+const StudentLayout = ({ user, onLogout }: StudentLayoutProps) => {
   const userMenuItems = [
     {
       key: 'logout',
@@ -37,21 +22,17 @@ const StudentLayout = ({ user }: StudentLayoutProps) => {
       label: '退出登录',
       danger: true,
     },
-  ]
+  ];
 
   const handleLogout = () => {
-    localStorage.removeItem('token')
-    localStorage.removeItem('user')
-    window.location.href = '/'
-  }
+    onLogout?.();
+  };
 
   const handleMenuClick = ({ key }: { key: string }) => {
     if (key === 'logout') {
-      handleLogout()
-    } else {
-      navigate(key)
+      handleLogout();
     }
-  }
+  };
 
   return (
     <Layout style={{ minHeight: '100vh', background: '#f0f2f5' }}>
@@ -93,17 +74,6 @@ const StudentLayout = ({ user }: StudentLayoutProps) => {
             </div>
           </div>
 
-          <Menu
-            mode="horizontal"
-            selectedKeys={[location.pathname]}
-            items={menuItems}
-            onClick={handleMenuClick}
-            style={{
-              background: 'transparent',
-              border: 0,
-              minWidth: 200,
-            }}
-          />
         </div>
 
         <Dropdown
@@ -145,7 +115,7 @@ const StudentLayout = ({ user }: StudentLayoutProps) => {
         <Outlet />
       </Content>
     </Layout>
-  )
-}
+  );
+};
 
-export default StudentLayout
+export default StudentLayout;

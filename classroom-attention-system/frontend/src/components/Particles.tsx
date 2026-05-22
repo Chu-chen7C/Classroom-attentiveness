@@ -1,6 +1,6 @@
-import { useEffect, useRef } from 'react'
-import { Renderer, Camera, Geometry, Program, Mesh } from 'ogl'
-import './Particles.css'
+import { useEffect, useRef } from 'react';
+import { Renderer, Camera, Geometry, Program, Mesh } from 'ogl';
+import './Particles.css';
 
 interface ParticlesProps {
   particleColors?: string[]
@@ -18,19 +18,19 @@ interface ParticlesProps {
   className?: string
 }
 
-const defaultColors = ['#ffffff', '#ffffff', '#ffffff']
+const defaultColors = ['#ffffff', '#ffffff', '#ffffff'];
 
 const hexToRgb = (hex: string) => {
-  hex = hex.replace(/^#/, '')
+  hex = hex.replace(/^#/, '');
   if (hex.length === 3) {
-    hex = hex.split('').map((c) => c + c).join('')
+    hex = hex.split('').map((c) => c + c).join('');
   }
-  const int = parseInt(hex, 16)
-  const r = ((int >> 16) & 255) / 255
-  const g = ((int >> 8) & 255) / 255
-  const b = (int & 255) / 255
-  return [r, g, b]
-}
+  const int = parseInt(hex, 16);
+  const r = ((int >> 16) & 255) / 255;
+  const g = ((int >> 8) & 255) / 255;
+  const b = (int & 255) / 255;
+  return [r, g, b];
+};
 
 const vertex = /* glsl */ `
   attribute vec3 position;
@@ -71,7 +71,7 @@ const vertex = /* glsl */ `
 
     gl_Position = projectionMatrix * mvPos;
   }
-`
+`;
 
 const fragment = /* glsl */ `
   precision highp float;
@@ -95,7 +95,7 @@ const fragment = /* glsl */ `
       gl_FragColor = vec4(vColor + 0.2 * sin(uv.yxx + uTime + vRandom.y * 6.28), circle);
     }
   }
-`
+`;
 
 const Particles = ({
   particleCount = 200,
@@ -112,75 +112,75 @@ const Particles = ({
   pixelRatio = 1,
   className,
 }: ParticlesProps) => {
-  const containerRef = useRef<HTMLDivElement>(null)
-  const mouseRef = useRef({ x: 0, y: 0 })
+  const containerRef = useRef<HTMLDivElement>(null);
+  const mouseRef = useRef({ x: 0, y: 0 });
 
   useEffect(() => {
-    const container = containerRef.current
-    if (!container) return
+    const container = containerRef.current;
+    if (!container) return;
 
     const renderer = new Renderer({
       dpr: pixelRatio,
       depth: false,
       alpha: true,
-    })
-    const gl = renderer.gl
-    container.appendChild(gl.canvas)
-    gl.clearColor(0, 0, 0, 0)
+    });
+    const gl = renderer.gl;
+    container.appendChild(gl.canvas);
+    gl.clearColor(0, 0, 0, 0);
 
-    const camera = new Camera(gl, { fov: 15 })
-    camera.position.set(0, 0, cameraDistance)
+    const camera = new Camera(gl, { fov: 15 });
+    camera.position.set(0, 0, cameraDistance);
 
     const resize = () => {
-      const width = container.clientWidth
-      const height = container.clientHeight
-      renderer.setSize(width, height)
-      camera.perspective({ aspect: gl.canvas.width / gl.canvas.height })
-    }
-    window.addEventListener('resize', resize, false)
-    resize()
+      const width = container.clientWidth;
+      const height = container.clientHeight;
+      renderer.setSize(width, height);
+      camera.perspective({ aspect: gl.canvas.width / gl.canvas.height });
+    };
+    window.addEventListener('resize', resize, false);
+    resize();
 
     const handleMouseMove = (e: MouseEvent) => {
-      const rect = container.getBoundingClientRect()
-      const x = ((e.clientX - rect.left) / rect.width) * 2 - 1
-      const y = -(((e.clientY - rect.top) / rect.height) * 2 - 1)
-      mouseRef.current = { x, y }
-    }
+      const rect = container.getBoundingClientRect();
+      const x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      const y = -(((e.clientY - rect.top) / rect.height) * 2 - 1);
+      mouseRef.current = { x, y };
+    };
 
     if (moveParticlesOnHover) {
-      container.addEventListener('mousemove', handleMouseMove)
+      container.addEventListener('mousemove', handleMouseMove);
     }
 
-    const count = particleCount
-    const positions = new Float32Array(count * 3)
-    const randoms = new Float32Array(count * 4)
-    const colors = new Float32Array(count * 3)
+    const count = particleCount;
+    const positions = new Float32Array(count * 3);
+    const randoms = new Float32Array(count * 4);
+    const colors = new Float32Array(count * 3);
     const palette =
-      particleColors && particleColors.length > 0 ? particleColors : defaultColors
+      particleColors && particleColors.length > 0 ? particleColors : defaultColors;
 
     for (let i = 0; i < count; i++) {
-      let x, y, z, len
+      let x, y, z, len;
       do {
-        x = Math.random() * 2 - 1
-        y = Math.random() * 2 - 1
-        z = Math.random() * 2 - 1
-        len = x * x + y * y + z * z
-      } while (len > 1 || len === 0)
-      const r = Math.cbrt(Math.random())
-      positions.set([x * r, y * r, z * r], i * 3)
+        x = Math.random() * 2 - 1;
+        y = Math.random() * 2 - 1;
+        z = Math.random() * 2 - 1;
+        len = x * x + y * y + z * z;
+      } while (len > 1 || len === 0);
+      const r = Math.cbrt(Math.random());
+      positions.set([x * r, y * r, z * r], i * 3);
       randoms.set(
         [Math.random(), Math.random(), Math.random(), Math.random()],
         i * 4,
-      )
-      const col = hexToRgb(palette[Math.floor(Math.random() * palette.length)])
-      colors.set(col, i * 3)
+      );
+      const col = hexToRgb(palette[Math.floor(Math.random() * palette.length)]);
+      colors.set(col, i * 3);
     }
 
     const geometry = new Geometry(gl, {
       position: { size: 3, data: positions },
       random: { size: 4, data: randoms },
       color: { size: 3, data: colors },
-    })
+    });
 
     const program = new Program(gl, {
       vertex,
@@ -194,55 +194,55 @@ const Particles = ({
       },
       transparent: true,
       depthTest: false,
-    })
+    });
 
     const particles = new Mesh(gl, {
       mode: gl.POINTS,
       geometry,
       program,
-    })
+    });
 
-    let animationFrameId: number
-    let lastTime = performance.now()
-    let elapsed = 0
+    let animationFrameId: number;
+    let lastTime = performance.now();
+    let elapsed = 0;
 
     const update = (t: number) => {
-      animationFrameId = requestAnimationFrame(update)
-      const delta = t - lastTime
-      lastTime = t
-      elapsed += delta * speed
+      animationFrameId = requestAnimationFrame(update);
+      const delta = t - lastTime;
+      lastTime = t;
+      elapsed += delta * speed;
 
-      program.uniforms.uTime.value = elapsed * 0.001
+      program.uniforms.uTime.value = elapsed * 0.001;
 
       if (moveParticlesOnHover) {
-        particles.position.x = -mouseRef.current.x * particleHoverFactor
-        particles.position.y = -mouseRef.current.y * particleHoverFactor
+        particles.position.x = -mouseRef.current.x * particleHoverFactor;
+        particles.position.y = -mouseRef.current.y * particleHoverFactor;
       } else {
-        particles.position.x = 0
-        particles.position.y = 0
+        particles.position.x = 0;
+        particles.position.y = 0;
       }
 
       if (!disableRotation) {
-        particles.rotation.x = Math.sin(elapsed * 0.0002) * 0.1
-        particles.rotation.y = Math.cos(elapsed * 0.0005) * 0.15
-        particles.rotation.z += 0.01 * speed
+        particles.rotation.x = Math.sin(elapsed * 0.0002) * 0.1;
+        particles.rotation.y = Math.cos(elapsed * 0.0005) * 0.15;
+        particles.rotation.z += 0.01 * speed;
       }
 
-      renderer.render({ scene: particles, camera })
-    }
+      renderer.render({ scene: particles, camera });
+    };
 
-    animationFrameId = requestAnimationFrame(update)
+    animationFrameId = requestAnimationFrame(update);
 
     return () => {
-      window.removeEventListener('resize', resize)
+      window.removeEventListener('resize', resize);
       if (moveParticlesOnHover) {
-        container.removeEventListener('mousemove', handleMouseMove)
+        container.removeEventListener('mousemove', handleMouseMove);
       }
-      cancelAnimationFrame(animationFrameId)
+      cancelAnimationFrame(animationFrameId);
       if (container.contains(gl.canvas)) {
-        container.removeChild(gl.canvas)
+        container.removeChild(gl.canvas);
       }
-    }
+    };
   }, [
     particleCount,
     particleSpread,
@@ -256,11 +256,11 @@ const Particles = ({
     disableRotation,
     pixelRatio,
     particleColors,
-  ])
+  ]);
 
   return (
     <div ref={containerRef} className={`particles-container ${className || ''}`} />
-  )
-}
+  );
+};
 
-export default Particles
+export default Particles;

@@ -288,57 +288,7 @@ END
 GO
 
 -- ========================================
--- 8. 答题题目表 (Quizzes)
--- ========================================
-IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[dbo].[Quizzes]') AND type IN (N'U'))
-BEGIN
-    CREATE TABLE Quizzes (
-        id INT IDENTITY(1,1) PRIMARY KEY,
-        classroom_id INT NOT NULL,
-        title NVARCHAR(300) NOT NULL,
-        quiz_type NVARCHAR(20) NOT NULL CHECK (quiz_type IN ('single', 'multiple')),
-        options NVARCHAR(MAX) NOT NULL,
-        correct_answer NVARCHAR(200) NOT NULL,
-        time_limit_seconds INT DEFAULT 60,
-        status NVARCHAR(20) DEFAULT 'draft' CHECK (status IN ('draft', 'published', 'ended')),
-        created_by INT,
-        published_at DATETIME2,
-        ended_at DATETIME2,
-        created_at DATETIME2 DEFAULT GETDATE(),
-        FOREIGN KEY (classroom_id) REFERENCES Classrooms(id),
-        FOREIGN KEY (created_by) REFERENCES Users(id)
-    );
-
-    CREATE INDEX idx_quizzes_classroom ON Quizzes(classroom_id);
-    CREATE INDEX idx_quizzes_status ON Quizzes(status);
-END
-GO
-
--- ========================================
--- 9. 学生答题记录表 (StudentAnswers)
--- ========================================
-IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[dbo].[StudentAnswers]') AND type IN (N'U'))
-BEGIN
-    CREATE TABLE StudentAnswers (
-        id BIGINT IDENTITY(1,1) PRIMARY KEY,
-        quiz_id INT NOT NULL,
-        student_id INT NOT NULL,
-        answer NVARCHAR(200) NOT NULL,
-        is_correct BIT NOT NULL,
-        time_spent_seconds INT NOT NULL,
-        submitted_at DATETIME2 DEFAULT GETDATE(),
-        FOREIGN KEY (quiz_id) REFERENCES Quizzes(id),
-        FOREIGN KEY (student_id) REFERENCES Students(id)
-    );
-
-    CREATE INDEX idx_answers_quiz ON StudentAnswers(quiz_id);
-    CREATE INDEX idx_answers_student ON StudentAnswers(student_id);
-    CREATE UNIQUE INDEX idx_answers_quiz_student ON StudentAnswers(quiz_id, student_id);
-END
-GO
-
--- ========================================
--- 10. 系统设置表 (SystemSettings)
+-- 8. 系统设置表 (SystemSettings)
 -- ========================================
 IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[dbo].[SystemSettings]') AND type IN (N'U'))
 BEGIN
@@ -353,7 +303,7 @@ END
 GO
 
 -- ========================================
--- 11. 行为明细表 (BehaviorDetail) — 监控帧级数据写入 SQL Server
+-- 9. 行为明细表 (BehaviorDetail) — 监控帧级数据写入 SQL Server
 -- ========================================
 IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[dbo].[BehaviorDetail]') AND type IN (N'U'))
 BEGIN
@@ -392,7 +342,7 @@ END
 GO
 
 -- ========================================
--- 12. 日级专注统计 (FocusStatDaily) — 由 BehaviorDetail 汇总写入 SQL Server
+-- 10. 日级专注统计 (FocusStatDaily) — 由 BehaviorDetail 汇总写入 SQL Server
 -- ========================================
 IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[dbo].[FocusStatDaily]') AND type IN (N'U'))
 BEGIN

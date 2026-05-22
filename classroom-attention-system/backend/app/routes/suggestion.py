@@ -10,54 +10,57 @@ suggestion_bp = Blueprint('suggestion', __name__)
 @suggestion_bp.route('', methods=['GET'])
 @token_required
 def list_suggestions():
-    classroom_id = request.args.get('classroomId')
-    session_id = request.args.get('sessionId')
-    status_filter = request.args.get('status')
+    try:
+        classroom_id = request.args.get('classroomId')
+        session_id = request.args.get('sessionId')
+        status_filter = request.args.get('status')
 
-    conditions = []
-    params = []
+        conditions = []
+        params = []
 
-    if classroom_id:
-        conditions.append("is.classroom_id = ?")
-        params.append(int(classroom_id))
-    if session_id:
-        conditions.append("is.session_id = ?")
-        params.append(session_id)
-    if status_filter:
-        conditions.append("is.status = ?")
-        params.append(status_filter)
+        if classroom_id:
+            conditions.append("sug.classroom_id = ?")
+            params.append(int(classroom_id))
+        if session_id:
+            conditions.append("sug.session_id = ?")
+            params.append(session_id)
+        if status_filter:
+            conditions.append("sug.status = ?")
+            params.append(status_filter)
 
-    where_clause = " AND ".join(conditions) if conditions else "1=1"
+        where_clause = " AND ".join(conditions) if conditions else "1=1"
 
-    suggestions = execute_query(
-        f"""SELECT is.* FROM InteractionSuggestions is
-            WHERE {where_clause}
-            ORDER BY is.created_at DESC""",
-        tuple(params)
-    )
+        suggestions = execute_query(
+            f"""SELECT sug.* FROM InteractionSuggestions sug
+                WHERE {where_clause}
+                ORDER BY sug.created_at DESC""",
+            tuple(params)
+        )
 
-    result = []
-    for s in suggestions:
-        result.append({
-            'id': str(s['id']),
-            'sessionId': s['session_id'],
-            'classroomId': str(s['classroom_id']),
-            'type': s['suggestion_type'],
-            'title': s['title'],
-            'description': s['description'],
-            'durationMinutes': s['duration_minutes'],
-            'materials': s['materials'],
-            'priority': s['priority'],
-            'status': s['status'],
-            'triggerCondition': s['trigger_condition'],
-            'beforeAttentionRate': float(s['before_attention_rate']) if s['before_attention_rate'] else None,
-            'afterAttentionRate': float(s['after_attention_rate']) if s['after_attention_rate'] else None,
-            'effect': s['effect'],
-            'createdAt': _fmt(s['created_at']),
-            'executedAt': _fmt(s['executed_at'])
-        })
+        result = []
+        for s in suggestions:
+            result.append({
+                'id': str(s['id']),
+                'sessionId': s['session_id'],
+                'classroomId': str(s['classroom_id']),
+                'type': s['suggestion_type'],
+                'title': s['title'],
+                'description': s['description'],
+                'durationMinutes': s['duration_minutes'],
+                'materials': s['materials'],
+                'priority': s['priority'],
+                'status': s['status'],
+                'triggerCondition': s['trigger_condition'],
+                'beforeAttentionRate': float(s['before_attention_rate']) if s['before_attention_rate'] else None,
+                'afterAttentionRate': float(s['after_attention_rate']) if s['after_attention_rate'] else None,
+                'effect': s['effect'],
+                'createdAt': _fmt(s['created_at']),
+                'executedAt': _fmt(s['executed_at'])
+            })
 
-    return jsonify(result)
+        return jsonify(result)
+    except Exception as e:
+        return jsonify({'error': f'获取建议列表失败: {str(e)}', 'code': 500}), 500
 
 
 @suggestion_bp.route('/generate', methods=['POST'])

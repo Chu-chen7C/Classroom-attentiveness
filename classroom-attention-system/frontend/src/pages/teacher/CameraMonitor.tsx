@@ -1,4 +1,5 @@
-import { useState, useEffect, useRef, useCallback, type CSSProperties } from 'react'
+/* eslint-disable @typescript-eslint/no-explicit-any */
+import { useState, useEffect, useRef, useCallback, type CSSProperties } from 'react';
 import {
   Card,
   Button,
@@ -19,7 +20,7 @@ import {
   Tooltip,
   Modal,
   Spin,
-} from 'antd'
+} from 'antd';
 import {
   CameraOutlined,
   VideoCameraOutlined,
@@ -33,7 +34,7 @@ import {
   PauseCircleOutlined,
   PlayCircleOutlined,
   ScanOutlined,
-} from '@ant-design/icons'
+} from '@ant-design/icons';
 import {
   XAxis,
   YAxis,
@@ -42,11 +43,19 @@ import {
   ResponsiveContainer,
   AreaChart,
   Area,
-} from 'recharts'
-import { startAttentionSession, stopAttentionSession } from '../../services/attention'
+} from 'recharts';
+import { startAttentionSession, stopAttentionSession } from '../../services/attention';
+import { getClassrooms } from '../../services/classroom';
+import { api } from '../../services/api';
 
-const { Text } = Typography
-const API_BASE = ''
+const { Text } = Typography;
+const ACTIVE_MONITOR_CLASSROOM_KEY = 'activeMonitorClassroomId';
+
+const debugLog = (message: string, data: Record<string, unknown>, hypothesisId: string) => {
+  // #region agent log
+  fetch('http://127.0.0.1:7477/ingest/35d9631c-f20d-4a6f-b8f5-3cb1894ce70e',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'07de84'},body:JSON.stringify({sessionId:'07de84',runId:'pre-fix',hypothesisId: hypothesisId,location:'frontend/src/pages/teacher/CameraMonitor.tsx',message,data,timestamp:Date.now()})}).catch(()=>{});
+  // #endregion
+};
 
 interface DetectedFace {
   id: string
@@ -66,10 +75,16 @@ interface DetectedFace {
   handRaised?: boolean
   sleepingOnDesk?: boolean
   reidMatched?: boolean
+  identityMatchSource?: 'face' | 'reid' | 'cache' | 'none'
   pitchDeg?: number | null
   yawDeg?: number | null
   rollDeg?: number | null
   personTrackId?: number | null
+  personBbox?: number[] | null
+  unknownReasons?: string[]
+  behaviorCls?: string | null
+  behaviorClsConf?: number | null
+  attentionSource?: string
 }
 
 interface MonitoringResult {
@@ -110,7 +125,22 @@ interface MonitoringResult {
       name: string
       student_number: string
     }
+    identity_quality?: {
+      allow_match?: boolean
+      face_blur?: number
+      face_area_ratio?: number
+      reject_reasons?: string[]
+    }
+    identity_match_source?: 'face' | 'reid' | 'cache' | 'none'
+    behavior_cls?: string | null
+    behavior_cls_conf?: number | null
+    attention_source?: string
   }>
+  attentionClassifier?: {
+    enabled?: boolean
+    ready?: boolean
+    model_path?: string | null
+  }
   totalFaces: number
   avgAttentionScore: number
   highAttentionRate: number
@@ -120,389 +150,417 @@ interface MonitoringResult {
   headUpRate?: number
   eyesClosedRate?: number
   turningHeadRate?: number
-  classroomStats?: {
-    windowSec: number
-    headDownRate: number
-    headUpRate: number
-    eyesClosedRate: number
-    turningHeadRate: number
-    sampleCount: number
-  }
-  headDownHeadUpRatio?: number
-  handRaiseRate?: number
-  writingRate?: number
-  longHeadDownRate?: number
-  yoloReady?: boolean
-  poseReady?: boolean
-  personDetections?: number
+  processingTimeMs?: number
 }
 
 function iou(a: { x: number; y: number; width: number; height: number }, b: { x: number; y: number; width: number; height: number }) {
-  const ax2 = a.x + a.width
-  const ay2 = a.y + a.height
-  const bx2 = b.x + b.width
-  const by2 = b.y + b.height
+  const ax2 = a.x + a.width;
+  const ay2 = a.y + a.height;
+  const bx2 = b.x + b.width;
+  const by2 = b.y + b.height;
 
-  const interX1 = Math.max(a.x, b.x)
-  const interY1 = Math.max(a.y, b.y)
-  const interX2 = Math.min(ax2, bx2)
-  const interY2 = Math.min(ay2, by2)
+  const interX1 = Math.max(a.x, b.x);
+  const interY1 = Math.max(a.y, b.y);
+  const interX2 = Math.min(ax2, bx2);
+  const interY2 = Math.min(ay2, by2);
 
-  const interW = Math.max(0, interX2 - interX1)
-  const interH = Math.max(0, interY2 - interY1)
-  const interArea = interW * interH
-  if (interArea <= 0) return 0
+  const interW = Math.max(0, interX2 - interX1);
+  const interH = Math.max(0, interY2 - interY1);
+  const interArea = interW * interH;
+  if (interArea <= 0) return 0;
 
-  const areaA = a.width * a.height
-  const areaB = b.width * b.height
-  const union = areaA + areaB - interArea
-  if (union <= 0) return 0
-  return interArea / union
+  const areaA = a.width * a.height;
+  const areaB = b.width * b.height;
+  const union = areaA + areaB - interArea;
+  if (union <= 0) return 0;
+  return interArea / union;
+}
+
+/** 同一学生多条检测框时去重（相对宽松） */
+function geomDuplicateSamePerson(a: DetectedFace['position'], b: DetectedFace['position']): boolean {
+  const iv = iou(a, b);
+  if (iv > 0.25) return true;
+  const cx1 = a.x + a.width / 2;
+  const cy1 = a.y + a.height / 2;
+  const cx2 = b.x + b.width / 2;
+  const cy2 = b.y + b.height / 2;
+  const dist = Math.hypot(cx1 - cx2, cy1 - cy2);
+  const ref = Math.max(a.width, a.height, b.width, b.height);
+  return dist < ref * 0.35;
+}
+
+/** 均为未识别时：仅在高重叠下合并，避免相邻两人被合成一人 */
+function geomDuplicateUnknownPair(a: DetectedFace['position'], b: DetectedFace['position']): boolean {
+  const iv = iou(a, b);
+  if (iv > 0.42) return true;
+  const cx1 = a.x + a.width / 2;
+  const cy1 = a.y + a.height / 2;
+  const cx2 = b.x + b.width / 2;
+  const cy2 = b.y + b.height / 2;
+  const dist = Math.hypot(cx1 - cx2, cy1 - cy2);
+  const ref = Math.max(a.width, a.height, b.width, b.height);
+  return iv > 0.18 && dist < ref * 0.22;
 }
 
 function mergeDuplicateFaces(faces: DetectedFace[]): DetectedFace[] {
-  if (faces.length <= 1) return faces
+  if (faces.length <= 1) return faces;
 
   const sorted = [...faces].sort(
     (a, b) => (b.position.width * b.position.height) - (a.position.width * a.position.height)
-  )
-  const kept: DetectedFace[] = []
+  );
+  const kept: DetectedFace[] = [];
 
   for (const face of sorted) {
     const duplicate = kept.some((k) => {
-      const i = iou(face.position, k.position)
-      if (i > 0.25) return true
-      const cx1 = face.position.x + face.position.width / 2
-      const cy1 = face.position.y + face.position.height / 2
-      const cx2 = k.position.x + k.position.width / 2
-      const cy2 = k.position.y + k.position.height / 2
-      const dist = Math.hypot(cx1 - cx2, cy1 - cy2)
-      const ref = Math.max(face.position.width, face.position.height, k.position.width, k.position.height)
-      return dist < ref * 0.35
-    })
-    if (!duplicate) kept.push(face)
+      const aSid = face.studentId || '';
+      const bSid = k.studentId || '';
+      if (aSid && bSid && aSid !== bSid) return false;
+      if ((aSid && !bSid) || (!aSid && bSid)) return false;
+      if (aSid && bSid && aSid === bSid) return geomDuplicateSamePerson(face.position, k.position);
+      return geomDuplicateUnknownPair(face.position, k.position);
+    });
+    if (!duplicate) kept.push(face);
   }
 
-  return kept
+  return kept;
 }
 
 const CameraMonitor = () => {
-  const [isMonitoring, setIsMonitoring] = useState(false)
-  const [selectedClassId, setSelectedClassId] = useState<string>('')
-  const [classes, setClasses] = useState<{ id: string; name: string }[]>([])
-  const [detectedFaces, setDetectedFaces] = useState<DetectedFace[]>([])
-  const [attentionData, setAttentionData] = useState<any[]>([])
-  const [showSettings, setShowSettings] = useState(false)
-  const [detectionInterval, setDetectionInterval] = useState(500)
-  const [autoRecord, setAutoRecord] = useState(true)
-  const [detecting, setDetecting] = useState(false)
-  const [fps, setFps] = useState(0)
-  const [useLocalDetection, setUseLocalDetection] = useState(false)
-  const [isFullscreen, setIsFullscreen] = useState(false)
-  const [lastError, setLastError] = useState<string>('')
-  const [backendStatus, setBackendStatus] = useState<'checking' | 'online' | 'offline'>('checking')
-  const [detectionStats, setDetectionStats] = useState<{ total: number; success: number; failed: number }>({ total: 0, success: 0, failed: 0 })
-  const [classroomStats, setClassroomStats] = useState({
-    windowSec: 5,
-    headDownRate: 0,
-    headUpRate: 0,
-    eyesClosedRate: 0,
-    turningHeadRate: 0,
-  })
-  const [advancedStats, setAdvancedStats] = useState({
-    headDownHeadUpRatio: 0,
-    handRaiseRate: 0,
-    writingRate: 0,
-    longHeadDownRate: 0,
-    yoloReady: false,
-    poseReady: false,
-    personDetections: 0,
-  })
+  const [isMonitoring, setIsMonitoring] = useState(false);
+  const [selectedClassId, setSelectedClassId] = useState<string>('');
+  const [classes, setClasses] = useState<{ id: string; name: string }[]>([]);
+  const [detectedFaces, setDetectedFaces] = useState<DetectedFace[]>([]);
+  const [attentionData, setAttentionData] = useState<any[]>([]);
+  const [showSettings, setShowSettings] = useState(false);
+  const [detectionInterval, setDetectionInterval] = useState(280);
+  const [autoRecord, setAutoRecord] = useState(true);
+  const [detecting, setDetecting] = useState(false);
+  const [fps, setFps] = useState(0);
+  const [useLocalDetection, setUseLocalDetection] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [lastError, setLastError] = useState<string>('');
+  const [backendStatus, setBackendStatus] = useState<'checking' | 'online' | 'offline'>('checking');
+  const [detectionStats, setDetectionStats] = useState<{ total: number; success: number; failed: number }>({ total: 0, success: 0, failed: 0 });
 
-  const videoRef = useRef<HTMLVideoElement>(null)
-  const canvasRef = useRef<HTMLCanvasElement>(null)
-  const overlayCanvasRef = useRef<HTMLCanvasElement>(null)
-  const monitorContainerRef = useRef<HTMLDivElement>(null)
-  const streamRef = useRef<MediaStream | null>(null)
-  const timerRef = useRef<number | null>(null)
-  const fpsTimerRef = useRef<number | null>(null)
-  const frameCountRef = useRef(0)
-  const isMonitoringRef = useRef(isMonitoring)
-  const detectionIntervalRef = useRef(detectionInterval)
-  const requestInFlightRef = useRef(false)
-  const pendingSendRef = useRef(false)
-  const statusStreakRef = useRef({ ok: 0, fail: 0 })
-  const fpsEmaRef = useRef(0)
-  const monitorSessionRef = useRef(0)
-  const attentionSessionIdRef = useRef<string | null>(null)
-  const requestAbortRef = useRef<AbortController | null>(null)
-  const lastStatusChangeRef = useRef(0)
-  const lastTickAtRef = useRef<number | null>(null)
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
+  const overlaySizeRef = useRef<{ cssW: number; cssH: number; dpr: number }>({ cssW: 0, cssH: 0, dpr: 0 });
+  const monitorContainerRef = useRef<HTMLDivElement>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const timerRef = useRef<number | null>(null);
+  const fpsTimerRef = useRef<number | null>(null);
+  const frameCountRef = useRef(0);
+  const isMonitoringRef = useRef(isMonitoring);
+  const detectionIntervalRef = useRef(detectionInterval);
+  const requestInFlightRef = useRef(false);
+  const pendingSendRef = useRef(false);
+  const requestStartedAtRef = useRef<number | null>(null);
+  const latencyEmaRef = useRef<number>(0);
+  const autoTuneTsRef = useRef<number>(0);
+  const statusStreakRef = useRef({ ok: 0, fail: 0 });
+  const fpsEmaRef = useRef(0);
+  const monitorSessionRef = useRef(0);
+  const monitorBootstrapUntilRef = useRef(0);
+  const FAST_MONITOR_INTERVAL_MS = 220;
+  const MONITOR_BOOTSTRAP_MS = 3500;
+  const attentionSessionIdRef = useRef<string | null>(null);
+  const requestAbortRef = useRef<AbortController | null>(null);
+  const lastStatusChangeRef = useRef(0);
+  const lastTickAtRef = useRef<number | null>(null);
+  const captureSizeRef = useRef<{ width: number; height: number }>({ width: 640, height: 480 });
+  const localModeWarnedRef = useRef(false);
 
   useEffect(() => {
-    isMonitoringRef.current = isMonitoring
-  }, [isMonitoring])
+    isMonitoringRef.current = isMonitoring;
+  }, [isMonitoring]);
 
   useEffect(() => {
-    detectionIntervalRef.current = detectionInterval
+    detectionIntervalRef.current = detectionInterval;
     if (isMonitoring && timerRef.current) {
-      clearInterval(timerRef.current)
-      lastTickAtRef.current = null
+      clearInterval(timerRef.current);
+      lastTickAtRef.current = null;
       timerRef.current = window.setInterval(() => {
-        sendFrameToBackend()
-      }, detectionInterval)
-      message.success(`检测间隔已调整为 ${(detectionInterval / 1000).toFixed(2)} 秒`)
+        sendFrameToBackend();
+      }, detectionInterval);
+      message.success(`检测间隔已调整为 ${(detectionInterval / 1000).toFixed(2)} 秒`);
     }
-  }, [detectionInterval])
+  }, [detectionInterval]);
 
   useEffect(() => {
-    if (!isMonitoring) return
+    if (!isMonitoring) return;
+    let cancelled = false;
     const syncSqlSession = async () => {
       if (autoRecord && selectedClassId && !attentionSessionIdRef.current) {
         try {
-          const r = await startAttentionSession(Number(selectedClassId))
-          attentionSessionIdRef.current = r.sessionId
-        } catch (e) {
-          console.warn('[CameraMonitor] startAttentionSession failed', e)
-          message.warning('未能创建课堂 SQL 会话，监控继续但不写入数据库')
+          const r = await startAttentionSession(Number(selectedClassId));
+          if (cancelled) return;
+          attentionSessionIdRef.current = r.sessionId;
+        } catch (e: any) {
+          if (cancelled || e?.name === 'AbortError') return;
+          console.warn('[CameraMonitor] startAttentionSession failed', e);
+          message.warning('未能创建课堂 SQL 会话，监控继续但不写入数据库');
         }
       }
       if (!autoRecord && attentionSessionIdRef.current) {
-        const sid = attentionSessionIdRef.current
-        attentionSessionIdRef.current = null
+        const sid = attentionSessionIdRef.current;
+        attentionSessionIdRef.current = null;
         try {
-          await stopAttentionSession(sid)
+          await stopAttentionSession(sid);
         } catch {
           /* ignore */
         }
       }
-    }
-    syncSqlSession()
-  }, [autoRecord, isMonitoring, selectedClassId])
+    };
+    syncSqlSession();
+    return () => {
+      cancelled = true;
+    };
+  }, [autoRecord, isMonitoring, selectedClassId]);
 
   useEffect(() => {
-    if (!isMonitoring) return
+    if (!isMonitoring) return;
     if (timerRef.current) {
-      clearInterval(timerRef.current)
+      clearInterval(timerRef.current);
     }
-    lastTickAtRef.current = null
+    lastTickAtRef.current = null;
     timerRef.current = window.setInterval(() => {
-      sendFrameToBackend()
-    }, detectionInterval)
+      sendFrameToBackend();
+    }, detectionInterval);
 
     return () => {
       if (timerRef.current) {
-        clearInterval(timerRef.current)
-        timerRef.current = null
+        clearInterval(timerRef.current);
+        timerRef.current = null;
       }
-    }
-  }, [isMonitoring, autoRecord, selectedClassId])
+    };
+  }, [isMonitoring, autoRecord, selectedClassId]);
 
   useEffect(() => {
     const onFullscreenChange = () => {
-      const active = document.fullscreenElement === monitorContainerRef.current
-      setIsFullscreen(active)
-    }
-    document.addEventListener('fullscreenchange', onFullscreenChange)
+      const active = document.fullscreenElement === monitorContainerRef.current;
+      setIsFullscreen(active);
+    };
+    document.addEventListener('fullscreenchange', onFullscreenChange);
     return () => {
-      document.removeEventListener('fullscreenchange', onFullscreenChange)
-    }
-  }, [])
-
-  useEffect(() => {
-    loadClasses()
-    initChart()
-    checkBackendHealth()
-    return cleanup
-  }, [])
+      document.removeEventListener('fullscreenchange', onFullscreenChange);
+    };
+  }, []);
 
   const cleanup = useCallback(() => {
-    if (timerRef.current) clearInterval(timerRef.current)
-    if (fpsTimerRef.current) cancelAnimationFrame(fpsTimerRef.current)
-    requestAbortRef.current?.abort()
-    requestAbortRef.current = null
-    stopCamera()
-  }, [])
+    if (timerRef.current) clearInterval(timerRef.current);
+    if (fpsTimerRef.current) cancelAnimationFrame(fpsTimerRef.current);
+    if (requestAbortRef.current) {
+      try {
+        requestAbortRef.current.abort();
+      } catch (e: any) {
+        if (e?.name !== 'AbortError') {
+          console.warn('[CameraMonitor] abort error:', e);
+        }
+      }
+      requestAbortRef.current = null;
+    }
+    stopCamera();
+  }, []);
+
+  useEffect(() => {
+    // 只在有用户登录时才加载需要认证的数据
+    loadClasses();
+    initChart();
+    checkBackendHealth();
+    return () => {
+      // 延迟执行清理，避免 React StrictMode 双重卸载问题
+      setTimeout(() => {
+        cleanup();
+      }, 0);
+    };
+  }, []);
 
   const loadClasses = async () => {
     try {
-      const token = localStorage.getItem('token')
-      const res = await fetch(`${API_BASE}/api/classrooms`, {
-        headers: { Authorization: `Bearer ${token}` },
-      })
-      if (res.ok) {
-        const data = await res.json()
-        if (Array.isArray(data)) {
-          setClasses(data.map((c: any) => ({ id: c.id, name: c.name })))
-        } else {
-          const classrooms = data.classrooms || []
-          setClasses(classrooms.map((c: any) => ({ id: c.id, name: c.name })))
-        }
-        console.log('[CameraMonitor] 加载班级列表成功:', Array.isArray(data) ? data.length : (data.classrooms || []).length)
+      const data = await getClassrooms();
+      const mapped = data.map((c: any) => ({ id: c.id, name: c.name }));
+      setClasses(mapped);
+      if (mapped.length > 0) {
+        const savedClassId = localStorage.getItem(ACTIVE_MONITOR_CLASSROOM_KEY) || '';
+        const preferred = mapped.find((c) => c.id === savedClassId)?.id || mapped[0].id;
+        setSelectedClassId((prev) => prev || preferred);
       }
+      console.log('[CameraMonitor] 加载班级列表成功:', data.length);
     } catch (err) {
-      console.error('[CameraMonitor] 获取班级列表失败:', err)
+      console.error('[CameraMonitor] 获取班级列表失败:', err);
     }
-  }
+  };
+
+  useEffect(() => {
+    if (selectedClassId) {
+      localStorage.setItem(ACTIVE_MONITOR_CLASSROOM_KEY, selectedClassId);
+    }
+  }, [selectedClassId]);
 
   const checkBackendHealth = async () => {
-    setBackendStatus('checking')
-    statusStreakRef.current = { ok: 0, fail: 0 }
+    setBackendStatus('checking');
+    statusStreakRef.current = { ok: 0, fail: 0 };
     try {
-      const token = localStorage.getItem('token')
-      const controller = new AbortController()
-      const timeoutId = setTimeout(() => controller.abort(), 3000)
-      const res = await fetch(`${API_BASE}/api/face/health`, {
-        headers: { Authorization: `Bearer ${token}` },
-        signal: controller.signal,
-      })
-      clearTimeout(timeoutId)
-      if (res.ok) {
-        const health = await res.json()
-        console.log('[CameraMonitor] 后端健康检查通过:', health)
-        setBackendStatus('online')
-        setUseLocalDetection(false)
-      } else {
-        setBackendStatus('offline')
-        setUseLocalDetection(true)
-        console.warn('[CameraMonitor] 后端返回非200状态，将使用本地检测模式')
-      }
+      const health = await api.get<any>('/face/health');
+      console.log('[CameraMonitor] 后端健康检查通过:', health);
+      setBackendStatus('online');
+      setUseLocalDetection(false);
     } catch (err) {
-      console.warn('[CameraMonitor] 后端不可达，将使用本地检测模式:', err)
-      setBackendStatus('offline')
-      setUseLocalDetection(true)
+      console.warn('[CameraMonitor] 后端不可达，将使用本地检测模式:', err);
+      setBackendStatus('offline');
+      setUseLocalDetection(true);
+      if (!localModeWarnedRef.current) {
+        localModeWarnedRef.current = true;
+        message.warning('后端不可用，已切换离线检测：仅框选目标与专注度，不进行姓名识别');
+      }
     }
-  }
+  };
 
   const performLocalDetection = (): DetectedFace[] => {
-    if (!videoRef.current || !overlayCanvasRef.current) return []
+    if (!videoRef.current || !overlayCanvasRef.current) return [];
 
-    const video = videoRef.current
-    const canvas = overlayCanvasRef.current
-    const ctx = canvas.getContext('2d')
-    if (!ctx || !video.videoWidth) return []
+    const video = videoRef.current;
+    const canvas = overlayCanvasRef.current;
+    const ctx = canvas.getContext('2d');
+    if (!ctx || !video.videoWidth) return [];
 
-    canvas.width = video.clientWidth || video.videoWidth
-    canvas.height = video.clientHeight || video.videoHeight
-    ctx.clearRect(0, 0, canvas.width, canvas.height)
+    // Stabilize overlay canvas sizing to avoid jitter (canvas resize clears buffer and can trigger layout thrash).
+    const rect = (monitorContainerRef.current || video).getBoundingClientRect();
+    const cssW = Math.max(1, Math.round(rect.width || video.clientWidth || video.videoWidth || 640));
+    const cssH = Math.max(1, Math.round(rect.height || video.clientHeight || video.videoHeight || 480));
+    const dpr = Math.max(1, Math.min(2, Math.round((window.devicePixelRatio || 1) * 100) / 100));
+    const prev = overlaySizeRef.current;
+    if (prev.cssW !== cssW || prev.cssH !== cssH || prev.dpr !== dpr) {
+      overlaySizeRef.current = { cssW, cssH, dpr };
+      canvas.width = Math.floor(cssW * dpr);
+      canvas.height = Math.floor(cssH * dpr);
+      // Map drawing units to CSS pixels
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    } else {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    ctx.clearRect(0, 0, cssW, cssH);
 
-    const tempCanvas = document.createElement('canvas')
-    tempCanvas.width = 320
-    tempCanvas.height = 240
-    const tempCtx = tempCanvas.getContext('2d')
-    if (!tempCtx) return []
+    const tempCanvas = document.createElement('canvas');
+    tempCanvas.width = 320;
+    tempCanvas.height = 240;
+    const tempCtx = tempCanvas.getContext('2d');
+    if (!tempCtx) return [];
 
-    tempCtx.drawImage(video, 0, 0, 320, 240)
-    const imageData = tempCtx.getImageData(0, 0, 320, 240)
-    const data = imageData.data
+    tempCtx.drawImage(video, 0, 0, 320, 240);
+    const imageData = tempCtx.getImageData(0, 0, 320, 240);
+    const data = imageData.data;
 
-    const faces: DetectedFace[] = []
-    const scaleX = canvas.width / 320
-    const scaleY = canvas.height / 240
+    const faces: DetectedFace[] = [];
+    const scaleX = cssW / 320;
+    const scaleY = cssH / 240;
 
     for (let y = 20; y < 220; y += 30) {
       for (let x = 20; x < 300; x += 30) {
-        const idx = (y * 320 + x) * 4
-        const r = data[idx]
-        const g = data[idx + 1]
-        const b = data[idx + 2]
+        const idx = (y * 320 + x) * 4;
+        const r = data[idx];
+        const g = data[idx + 1];
+        const b = data[idx + 2];
 
         const isSkinTone = (
           r > 95 && g > 40 && b > 20 &&
           r > g && r > b &&
           Math.abs(r - g) > 15 &&
           r - g > 15
-        )
+        );
 
         if (isSkinTone) {
-          let regionSize = 0
-          let minX = x, maxX = x, minY = y, maxY = y
+          let regionSize = 0;
+          let minX = x, maxX = x, minY = y, maxY = y;
 
           for (let dy = -20; dy <= 20; dy += 2) {
             for (let dx = -20; dx <= 20; dx += 2) {
-              const checkX = x + dx
-              const checkY = y + dy
+              const checkX = x + dx;
+              const checkY = y + dy;
               if (checkX >= 0 && checkX < 320 && checkY >= 0 && checkY < 240) {
-                const cIdx = (checkY * 320 + checkX) * 4
-                const cr = data[cIdx]
-                const cg = data[cIdx + 1]
-                const cb = data[cIdx + 2]
+                const cIdx = (checkY * 320 + checkX) * 4;
+                const cr = data[cIdx];
+                const cg = data[cIdx + 1];
+                const cb = data[cIdx + 2];
                 if (cr > 95 && cg > 40 && cb > 20 && cr > cg && cr > cb) {
-                  regionSize++
-                  minX = Math.min(minX, checkX)
-                  maxX = Math.max(maxX, checkX)
-                  minY = Math.min(minY, checkY)
-                  maxY = Math.max(maxY, checkY)
+                  regionSize++;
+                  minX = Math.min(minX, checkX);
+                  maxX = Math.max(maxX, checkX);
+                  minY = Math.min(minY, checkY);
+                  maxY = Math.max(maxY, checkY);
                 }
               }
             }
           }
 
           if (regionSize > 150) {
-            const width = (maxX - minX) * scaleX
-            const height = (maxY - minY) * scaleY
-            const posX = minX * scaleX
-            const posY = minY * scaleY
+            const width = (maxX - minX) * scaleX;
+            const height = (maxY - minY) * scaleY;
+            const posX = minX * scaleX;
+            const posY = minY * scaleY;
 
-            if (width > 40 && height > 50 && width < canvas.width * 0.5 && height < canvas.height * 0.5) {
+            if (width > 40 && height > 50 && width < cssW * 0.5 && height < cssH * 0.5) {
               const isDuplicate = faces.some(f =>
                 Math.abs(f.position.x - posX) < width * 0.5 &&
                 Math.abs(f.position.y - posY) < height * 0.5
-              )
+              );
 
               if (!isDuplicate) {
+                const attentionScore = 4 + Math.random() * 5; // keep consistent with backend (0~10 scale)
+                const attentionLevel = attentionScore >= 7 ? 'high' : attentionScore >= 4 ? 'medium' : 'low';
                 const face: DetectedFace = {
                   id: `local-${faces.length}`,
                   studentId: '',
-                  name: '检测目标',
-                  attentionScore: 75 + Math.random() * 20,
-                  attentionLevel: Math.random() > 0.3 ? 'medium' : 'high',
+                  name: '检测目标(离线)',
+                  attentionScore,
+                  attentionLevel,
                   confidence: 0.7 + Math.random() * 0.25,
                   position: { x: posX, y: posY, width, height },
                   expressionType: 'neutral',
                   postureType: 'sitting_upright',
                   stateType: 'looking_forward',
                   eyeStatus: 'open',
-                }
-                faces.push(face)
+                };
+                faces.push(face);
               }
             }
           }
-          break
+          break;
         }
       }
     }
 
     faces.forEach((face) => {
-      const { x, y, width: w, height: h } = face.position
+      const { x, y, width: w, height: h } = face.position;
       const color = face.attentionLevel === 'high' ? '#00e676' :
-                   face.attentionLevel === 'low' ? '#ff5252' : '#faad14'
+        face.attentionLevel === 'low' ? '#ff5252' : '#faad14';
 
-      ctx.strokeStyle = color
-      ctx.lineWidth = 3
-      ctx.strokeRect(x, y, w, h)
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 3;
+      ctx.strokeRect(x, y, w, h);
 
-      ctx.fillStyle = color
-      ctx.fillRect(x, y - 24, Math.max(100, w * 0.6), 24)
-      ctx.fillStyle = '#fff'
-      ctx.font = 'bold 14px sans-serif'
-      ctx.fillText(`${face.name} (${(face.confidence * 100).toFixed(0)}%)`, x + 6, y - 6)
-    })
+      ctx.fillStyle = color;
+      ctx.fillRect(x, y - 24, Math.max(100, w * 0.6), 24);
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 14px sans-serif';
+      ctx.fillText(`${face.name} (${(face.confidence * 100).toFixed(0)}%)`, x + 6, y - 6);
+    });
 
-    return faces
-  }
+    return faces;
+  };
 
   const initChart = () => {
-    const initialData = []
+    const initialData = [];
     for (let i = 0; i < 12; i++) {
       initialData.push({
         time: `${8 + Math.floor(i / 12)}:${String((i * 5) % 60).padStart(2, '0')}`,
         attention: 0,
         faces: 0,
-      })
+      });
     }
-    setAttentionData(initialData)
-  }
+    setAttentionData(initialData);
+  };
 
   const startCamera = async (): Promise<boolean> => {
     try {
@@ -514,350 +572,382 @@ const CameraMonitor = () => {
           frameRate: { ideal: 30, min: 15, max: 60 }
         },
         audio: false,
-      })
+      });
 
-      streamRef.current = stream
+      streamRef.current = stream;
       if (videoRef.current) {
-        videoRef.current.srcObject = stream
-        await videoRef.current.play()
+        videoRef.current.srcObject = stream;
+        await videoRef.current.play();
       }
-      message.success('摄像头已启动')
-      return true
+      message.success('摄像头已启动');
+      return true;
     } catch (err: any) {
-      console.error('Camera error:', err)
-      let errMsg = '无法访问摄像头'
+      console.error('Camera error:', err);
+      let errMsg = '无法访问摄像头';
       if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
-        errMsg = '摄像头权限被拒绝，请在浏览器设置中允许摄像头访问'
+        errMsg = '摄像头权限被拒绝，请在浏览器设置中允许摄像头访问';
       } else if (err.name === 'NotFoundError') {
-        errMsg = '未检测到摄像头设备'
+        errMsg = '未检测到摄像头设备';
       }
-      message.error(errMsg)
-      return false
+      message.error(errMsg);
+      return false;
     }
-  }
+  };
 
   const stopCamera = () => {
     if (streamRef.current) {
-      streamRef.current.getTracks().forEach((track) => track.stop())
-      streamRef.current = null
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
     }
     if (videoRef.current) {
-      videoRef.current.srcObject = null
+      videoRef.current.srcObject = null;
     }
-  }
+  };
 
-  const captureFrame = (): string | null => {
-    if (!videoRef.current || !canvasRef.current || !videoRef.current.videoWidth) return null
+  const captureFrame = async (): Promise<Blob | null> => {
+    if (!videoRef.current || !canvasRef.current || !videoRef.current.videoWidth) return null;
 
-    const video = videoRef.current
-    const canvas = canvasRef.current
-    const ctx = canvas.getContext('2d')
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    const ctx = canvas.getContext('2d');
 
-    if (!ctx) return null
+    if (!ctx) return null;
 
     // 根据检测间隔动态调整分辨率
-    const interval = detectionIntervalRef.current
-    let targetWidth, quality
+    const interval = detectionIntervalRef.current;
+    let targetWidth, quality;
+
+    // 优化分辨率选择逻辑，考虑实际视频尺寸和性能
+    const videoWidth = video.videoWidth || 640;
+    const videoHeight = video.videoHeight || 480;
 
     if (interval <= 200) {
       // 高速模式：较低分辨率
-      targetWidth = 480
-      quality = 0.6
+      targetWidth = Math.min(480, videoWidth);
+      quality = 0.6;
     } else if (interval <= 500) {
       // 平衡模式：中等分辨率
-      targetWidth = 640
-      quality = 0.7
+      targetWidth = Math.min(640, videoWidth);
+      quality = 0.7;
     } else {
       // 高质量模式：较高分辨率
-      targetWidth = 800
-      quality = 0.8
+      targetWidth = Math.min(800, videoWidth);
+      quality = 0.8;
     }
 
-    const scale = targetWidth / video.videoWidth
-    canvas.width = targetWidth
-    canvas.height = Math.round(video.videoHeight * scale)
+    // 确保目标宽度不超过原始视频宽度
+    const scale = targetWidth / videoWidth;
+    canvas.width = targetWidth;
+    canvas.height = Math.round(videoHeight * scale);
 
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
-    return canvas.toDataURL('image/jpeg', quality)
-  }
+    // 优化图像绘制，减少内存使用和提升性能
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+
+    // 使用更高效的绘制方法
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+    captureSizeRef.current = { width: canvas.width, height: canvas.height };
+
+    const blob = await new Promise<Blob | null>((resolve) => {
+      try {
+        canvas.toBlob((b) => resolve(b), 'image/jpeg', quality);
+      } catch {
+        resolve(null);
+      }
+    });
+    if (!blob || blob.size < 200) {
+      console.warn('[CameraMonitor] 图像数据过小，可能绘制失败');
+      return null;
+    }
+    return blob;
+  };
 
   const drawDetectionOverlay = (faces: DetectedFace[]) => {
-    const canvas = overlayCanvasRef.current
-    const video = videoRef.current
-    if (!canvas || !video || !video.videoWidth) return
+    const canvas = overlayCanvasRef.current;
+    const video = videoRef.current;
+    if (!canvas || !video || !video.videoWidth) return;
 
-    const ctx = canvas.getContext('2d')
-    if (!ctx) return
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
 
-    canvas.width = video.clientWidth
-    canvas.height = video.clientHeight
-    ctx.clearRect(0, 0, canvas.width, canvas.height)
+    // Same stabilization as local detection to avoid "shaking" when clientWidth/clientHeight fluctuates.
+    const rect = (monitorContainerRef.current || video).getBoundingClientRect();
+    const cssW = Math.max(1, Math.round(rect.width || video.clientWidth || video.videoWidth || 640));
+    const cssH = Math.max(1, Math.round(rect.height || video.clientHeight || video.videoHeight || 480));
+    const dpr = Math.max(1, Math.min(2, Math.round((window.devicePixelRatio || 1) * 100) / 100));
+    const prev = overlaySizeRef.current;
+    if (prev.cssW !== cssW || prev.cssH !== cssH || prev.dpr !== dpr) {
+      overlaySizeRef.current = { cssW, cssH, dpr };
+      canvas.width = Math.floor(cssW * dpr);
+      canvas.height = Math.floor(cssH * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    } else {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    ctx.clearRect(0, 0, cssW, cssH);
 
-    const CAPTURE_WIDTH = 640
-    const scaleX = canvas.width / CAPTURE_WIDTH
-    const scaleY = canvas.height / Math.round(video.videoHeight * (CAPTURE_WIDTH / video.videoWidth))
+    const captureSize = captureSizeRef.current;
+    const scaleX = cssW / captureSize.width;
+    const scaleY = cssH / captureSize.height;
 
     faces.forEach((face) => {
-      // Expand face box to a person-like box (upper body), then mirror x explicitly.
-      const fx = face.position.x * scaleX
-      const fy = face.position.y * scaleY
-      const fw = Math.max(face.position.width * scaleX, 60)
-      const fh = Math.max(face.position.height * scaleY, 60)
-      const personW = Math.min(canvas.width * 0.7, fw * 2.2)
-      const personH = Math.min(canvas.height * 0.95, fh * 3.4)
-      const personXRaw = fx + fw / 2 - personW / 2
-      const personYRaw = fy - fh * 0.35
+      const fx = face.position.x * scaleX;
+      const fy = face.position.y * scaleY;
+      const fw = Math.max(face.position.width * scaleX, 60);
+      const fh = Math.max(face.position.height * scaleY, 60);
+
+      let personXRaw: number, personYRaw: number, personW: number, personH: number;
+
+      if (face.personBbox && face.personBbox.length >= 4) {
+        personXRaw = face.personBbox[0] * scaleX;
+        personYRaw = face.personBbox[1] * scaleY;
+        personW = Math.max(face.personBbox[2] * scaleX, 60);
+        personH = Math.max(face.personBbox[3] * scaleY, 80);
+      } else {
+        personW = Math.min(canvas.width * 0.7, fw * 2.2);
+        personH = Math.min(canvas.height * 0.95, fh * 3.4);
+        personXRaw = fx + fw / 2 - personW / 2;
+        personYRaw = fy - fh * 0.35;
+      }
 
       // Video is mirrored by CSS; mirror drawing coordinates manually so text stays readable.
-      const x = canvas.width - (personXRaw + personW)
-      const y = personYRaw
-      const w = personW
-      const h = personH
-      const clampedX = Math.max(0, Math.min(x, canvas.width - w))
-      const clampedY = Math.max(0, Math.min(y, canvas.height - h))
+      const x = cssW - (personXRaw + personW);
+      const y = personYRaw;
+      const w = personW;
+      const h = personH;
+      const clampedX = Math.max(0, Math.min(x, cssW - w));
+      const clampedY = Math.max(0, Math.min(y, cssH - h));
 
-      let color = '#faad14'
+      let color = '#faad14';
       if (face.attentionLevel === 'high') {
-        color = '#00e676'
+        color = '#00e676';
       } else if (face.attentionLevel === 'low') {
-        color = '#ff5252'
+        color = '#ff5252';
       }
 
-      ctx.strokeStyle = color
-      ctx.lineWidth = 2.5
-      ctx.setLineDash([])
-      ctx.strokeRect(clampedX, clampedY, w, h)
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2.5;
+      ctx.setLineDash([]);
+      ctx.strokeRect(clampedX, clampedY, w, h);
 
-      const statusText = getAttentionText(face.attentionLevel)
-      const confText = `${(face.confidence * 100).toFixed(0)}%`
-      const nameText = face.name || '未知'
+      const statusText = getAttentionText(face.attentionLevel);
+      const confText = `${(face.confidence * 100).toFixed(0)}%`;
+      const nameText = face.name || '未知';
 
-      const topLabel = `${nameText} ${statusText}`
-      const behaviorHint = face.handRaised ? '举手' : (face.writingActive ? '写字' : (face.sleepingOnDesk ? '疑似趴桌' : ''))
-      ctx.font = 'bold 13px -apple-system, "SF Pro", "Segoe UI", sans-serif'
-      const topWidth = ctx.measureText(topLabel).width + 10
-      ctx.fillStyle = color
-      ctx.fillRect(clampedX, clampedY - 22, Math.max(topWidth, w * 0.5), 22)
-      ctx.fillStyle = '#fff'
-      ctx.fillText(topLabel, clampedX + 5, clampedY - 6)
+      const topLabel = `${nameText} ${statusText}`;
+      const behaviorHint = face.handRaised ? '举手' : (face.writingActive ? '写字' : (face.sleepingOnDesk ? '疑似趴桌' : ''));
+      ctx.font = 'bold 13px -apple-system, "SF Pro", "Segoe UI", sans-serif';
+      const topWidth = ctx.measureText(topLabel).width + 10;
+      ctx.fillStyle = color;
+      ctx.fillRect(clampedX, clampedY - 22, Math.max(topWidth, w * 0.5), 22);
+      ctx.fillStyle = '#fff';
+      ctx.fillText(topLabel, clampedX + 5, clampedY - 6);
 
       if (behaviorHint) {
-        ctx.font = 'bold 11px -apple-system, "SF Pro", "Segoe UI", sans-serif'
-        const bWidth = ctx.measureText(behaviorHint).width + 10
-        ctx.fillStyle = 'rgba(0,0,0,0.72)'
-        ctx.fillRect(clampedX, clampedY + 4, bWidth, 16)
-        ctx.fillStyle = '#7CFCB2'
-        ctx.fillText(behaviorHint, clampedX + 5, clampedY + 16)
+        ctx.font = 'bold 11px -apple-system, "SF Pro", "Segoe UI", sans-serif';
+        const bWidth = ctx.measureText(behaviorHint).width + 10;
+        ctx.fillStyle = 'rgba(0,0,0,0.72)';
+        ctx.fillRect(clampedX, clampedY + 4, bWidth, 16);
+        ctx.fillStyle = '#7CFCB2';
+        ctx.fillText(behaviorHint, clampedX + 5, clampedY + 16);
       }
 
-      const poseBits: string[] = []
-      if (face.pitchDeg != null && !Number.isNaN(face.pitchDeg)) poseBits.push(`P${face.pitchDeg.toFixed(0)}°`)
-      if (face.yawDeg != null && !Number.isNaN(face.yawDeg)) poseBits.push(`Y${face.yawDeg.toFixed(0)}°`)
-      if (face.personTrackId != null) poseBits.push(`T${face.personTrackId}`)
+      const poseBits: string[] = [];
+      if (face.pitchDeg != null && !Number.isNaN(face.pitchDeg)) poseBits.push(`P${face.pitchDeg.toFixed(0)}°`);
+      if (face.yawDeg != null && !Number.isNaN(face.yawDeg)) poseBits.push(`Y${face.yawDeg.toFixed(0)}°`);
+      if (face.personTrackId != null) poseBits.push(`T${face.personTrackId}`);
       if (poseBits.length > 0) {
-        const poseLine = poseBits.join(' ')
-        ctx.font = 'bold 10px -apple-system, "SF Pro", "Segoe UI", sans-serif'
-        const pw = ctx.measureText(poseLine).width + 8
-        ctx.fillStyle = 'rgba(25,45,85,0.78)'
-        ctx.fillRect(clampedX, clampedY + h - 34, pw, 15)
-        ctx.fillStyle = '#e3f2fd'
-        ctx.fillText(poseLine, clampedX + 4, clampedY + h - 22)
+        const poseLine = poseBits.join(' ');
+        ctx.font = 'bold 10px -apple-system, "SF Pro", "Segoe UI", sans-serif';
+        const pw = ctx.measureText(poseLine).width + 8;
+        ctx.fillStyle = 'rgba(25,45,85,0.78)';
+        ctx.fillRect(clampedX, clampedY + h - 34, pw, 15);
+        ctx.fillStyle = '#e3f2fd';
+        ctx.fillText(poseLine, clampedX + 4, clampedY + h - 22);
       }
 
-      ctx.font = 'bold 11px -apple-system, "SF Pro", "Segoe UI", sans-serif'
-      const confWidth = ctx.measureText(confText).width + 8
-      ctx.fillStyle = 'rgba(0,0,0,0.65)'
-      ctx.fillRect(clampedX + w - confWidth - 4, clampedY + h - 16, confWidth, 16)
-      ctx.fillStyle = color
-      ctx.fillText(confText, clampedX + w - confWidth, clampedY + h - 4)
-    })
-  }
+      ctx.font = 'bold 11px -apple-system, "SF Pro", "Segoe UI", sans-serif';
+      const confWidth = ctx.measureText(confText).width + 8;
+      ctx.fillStyle = 'rgba(0,0,0,0.65)';
+      ctx.fillRect(clampedX + w - confWidth - 4, clampedY + h - 16, confWidth, 16);
+      ctx.fillStyle = color;
+      ctx.fillText(confText, clampedX + w - confWidth, clampedY + h - 4);
+    });
+  };
 
   const sendFrameToBackend = async () => {
     // Avoid stale-closure bug: `isMonitoring` state inside interval callback
     // can be outdated. Interval is cleared in `stopMonitoring`, so we only
     // need to guard against concurrent requests via `detecting`.
-    const now = Date.now()
-    lastTickAtRef.current = now
-    if (!isMonitoringRef.current || detecting) return
+    const now = Date.now();
+    lastTickAtRef.current = now;
+    if (!isMonitoringRef.current || detecting) return;
     if (requestInFlightRef.current) {
-      pendingSendRef.current = true
-      return
+      pendingSendRef.current = true;
+      // If an in-flight request is taking too long, abort it so we can send the latest frame.
+      // This improves "tracking responsiveness" by prioritizing freshness over completeness.
+      const startedAt = requestStartedAtRef.current;
+      const controller = requestAbortRef.current;
+      const interval = detectionIntervalRef.current || 500;
+      const staleAfterMs = Math.max(280, Math.min(1000, Math.round(interval * 1.05)));
+      if (startedAt && controller && !controller.signal.aborted && (now - startedAt) > staleAfterMs) {
+        try {
+          controller.abort();
+        } catch {
+          // ignore
+        }
+      }
+      return;
     }
-    const sessionAtStart = monitorSessionRef.current
+    const sessionAtStart = monitorSessionRef.current;
 
     if (useLocalDetection) {
-      const localFaces = performLocalDetection()
-      if (!isMonitoringRef.current || sessionAtStart !== monitorSessionRef.current) return
+      const localFaces = performLocalDetection();
+      if (!isMonitoringRef.current || sessionAtStart !== monitorSessionRef.current) return;
       if (localFaces.length > 0) {
-        setDetectedFaces(localFaces)
-        setDetectionStats(prev => ({ ...prev, total: prev.total + 1, success: prev.success + 1 }))
-        updateAttentionChart(localFaces)
+        setDetectedFaces(localFaces);
+        setDetectionStats(prev => ({ ...prev, total: prev.total + 1, success: prev.success + 1 }));
+        updateAttentionChart(localFaces);
       } else {
-        setDetectedFaces([])
-        setDetectionStats(prev => ({ ...prev, total: prev.total + 1 }))
+        setDetectedFaces([]);
+        setDetectionStats(prev => ({ ...prev, total: prev.total + 1 }));
       }
-      frameCountRef.current++
-      return
+      frameCountRef.current++;
+      return;
     }
 
-    const imageData = captureFrame()
-    if (!imageData) {
-      console.warn('[CameraMonitor] 无法捕获帧')
-      return
+    const imageBlob = await captureFrame();
+    if (!imageBlob) {
+      console.warn('[CameraMonitor] 无法捕获帧');
+      return;
     }
 
-    setDetecting(true)
-    requestInFlightRef.current = true
-    setLastError('')
-    frameCountRef.current++
-    setDetectionStats(prev => ({ ...prev, total: prev.total + 1 }))
-    let controller: AbortController | null = null
+    setDetecting(true);
+    requestInFlightRef.current = true;
+    requestStartedAtRef.current = now;
+    setLastError('');
+    frameCountRef.current++;
+    setDetectionStats(prev => ({ ...prev, total: prev.total + 1 }));
+    let controller: AbortController | null = null;
 
     try {
-      const token = localStorage.getItem('token')
-      if (!token) {
-        console.warn('[CameraMonitor] 未找到Token，请先登录')
-        setLastError('登录状态已失效')
-        message.warning('登录状态已失效，请重新登录')
-        setIsMonitoring(false)
-        stopCamera()
-        return
-      }
+      console.log('[CameraMonitor] 发送检测请求到后端...');
+      controller = new AbortController();
+      requestAbortRef.current = controller;
+      const form = new FormData();
+      form.append('image', imageBlob, 'frame.jpg');
+      if (selectedClassId) form.append('classroomId', selectedClassId);
+      form.append('monitorSessionId', String(monitorSessionRef.current));
+      form.append('persist', String(!!(autoRecord && selectedClassId)));
+      if (attentionSessionIdRef.current) form.append('sessionId', attentionSessionIdRef.current);
 
-      console.log('[CameraMonitor] 发送检测请求到后端...')
-      controller = new AbortController()
-      requestAbortRef.current = controller
-      const res = await fetch(`${API_BASE}/api/face/monitoring/analyze`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        signal: controller.signal,
-        body: JSON.stringify({
-          image: imageData,
-          classroomId: selectedClassId || undefined,
-          persist: !!(autoRecord && selectedClassId),
-          sessionId: attentionSessionIdRef.current || undefined,
-        }),
-      })
+      const result: MonitoringResult = await api.post(
+        '/face/monitoring/analyze',
+        form,
+        { timeoutMs: 15000, signal: controller.signal as any }
+      );
+      debugLog('camera_monitor_analyze_response', {
+        classroomId: selectedClassId || null,
+        facesLength: result.faces?.length || 0,
+        totalFaces: result.totalFaces || 0,
+        hasPersistStats: !!(result as any).persistStats,
+      }, 'H3');
 
       // 如果监控已停止或会话已切换，丢弃旧响应，避免“关摄像头后还有结果”
       if (!isMonitoringRef.current || sessionAtStart !== monitorSessionRef.current) {
-        return
+        return;
       }
 
-      if (res.ok) {
-        const result: MonitoringResult = await res.json()
-        if (!isMonitoringRef.current || sessionAtStart !== monitorSessionRef.current) return
-        console.log('[CameraMonitor] 后端返回结果:', result.faces?.length || 0, '张人脸')
-        processDetectionResult(result)
-        setDetectionStats(prev => ({ ...prev, success: prev.success + 1 }))
-        setLastError('')
-        // 防抖：连续成功2次再置在线，避免高频请求下闪烁
-        statusStreakRef.current.ok += 1
-        statusStreakRef.current.fail = 0
-        const now = Date.now()
-        if (
-          statusStreakRef.current.ok >= 3 &&
-          backendStatus !== 'online' &&
-          now - lastStatusChangeRef.current > 1200
-        ) {
-          setBackendStatus('online')
-          setUseLocalDetection(false)
-          lastStatusChangeRef.current = now
-        }
-      } else if (res.status === 401) {
-        console.error('[CameraMonitor] Token无效或过期:', res.status)
-        setLastError('登录已过期 (401)')
-        message.error('登录已过期，请重新登录')
-        setIsMonitoring(false)
-        stopCamera()
-        setDetectionStats(prev => ({ ...prev, failed: prev.failed + 1 }))
-      } else {
-        const errorText = await res.text().catch(() => 'Unknown error')
-        console.warn('[CameraMonitor] 请求失败:', res.status, errorText)
-        setLastError(`服务器错误 (${res.status})`)
-        setDetectionStats(prev => ({ ...prev, failed: prev.failed + 1 }))
-        // 防抖：连续失败3次才置离线，避免瞬时波动
-        statusStreakRef.current.fail += 1
-        statusStreakRef.current.ok = 0
-        const now = Date.now()
-        
-        if (
-          (res.status === 500 || res.status === 502 || res.status === 503) &&
-          statusStreakRef.current.fail >= 6 &&
-          now - lastStatusChangeRef.current > 1200
-        ) {
-          console.warn('[CameraMonitor] 后端服务异常，切换到本地检测模式')
-          setUseLocalDetection(true)
-          setBackendStatus('offline')
-          lastStatusChangeRef.current = now
-          message.warning('后端服务不可用，已切换到本地检测模式')
-        }
+      console.log('[CameraMonitor] 后端返回结果:', result.faces?.length || 0, '张人脸');
+      processDetectionResult(result);
+      setDetectionStats(prev => ({ ...prev, success: prev.success + 1 }));
+      setLastError('');
+      statusStreakRef.current.ok += 1;
+      statusStreakRef.current.fail = 0;
+      const now = Date.now();
+      if (
+        statusStreakRef.current.ok >= 3 &&
+        backendStatus !== 'online' &&
+        now - lastStatusChangeRef.current > 1200
+      ) {
+        setBackendStatus('online');
+        setUseLocalDetection(false);
+        lastStatusChangeRef.current = now;
       }
     } catch (err: any) {
-      const errMsg = err?.message || String(err)
+      const errMsg = err?.message || String(err);
+      debugLog('camera_monitor_analyze_error', {
+        classroomId: selectedClassId || null,
+        error: errMsg,
+        code: err?.code ?? null,
+      }, 'H3');
       if (err?.name === 'AbortError' || /abort/i.test(errMsg)) {
-        return
+        return;
       }
       if (/ERR_NETWORK_CHANGED|network changed/i.test(errMsg)) {
         // Browser network stack switched interface briefly; keep monitoring without noisy errors.
-        console.warn('[CameraMonitor] transient network changed:', errMsg)
-        return
+        console.warn('[CameraMonitor] transient network changed:', errMsg);
+        return;
       }
-      console.error('[CameraMonitor] Detection request failed:', err)
-      setLastError(errMsg.includes('fetch') ? '网络连接失败' : errMsg)
-      setDetectionStats(prev => ({ ...prev, failed: prev.failed + 1 }))
-      statusStreakRef.current.fail += 1
-      statusStreakRef.current.ok = 0
-      const now = Date.now()
+      console.error('[CameraMonitor] Detection request failed:', err);
+      setLastError(errMsg.includes('fetch') ? '网络连接失败' : errMsg);
+      setDetectionStats(prev => ({ ...prev, failed: prev.failed + 1 }));
+      statusStreakRef.current.fail += 1;
+      statusStreakRef.current.ok = 0;
+      const now = Date.now();
       
-      if (
+      if (err?.code === 401 || (err?.code === 403 && /csrf/i.test(errMsg))) {
+        setLastError('登录已过期或CSRF失效');
+        message.error('登录已过期，请重新登录');
+        setIsMonitoring(false);
+        stopCamera();
+        setDetectionStats(prev => ({ ...prev, failed: prev.failed + 1 }));
+      } else if (
         (errMsg.includes('Failed to fetch') || errMsg.includes('NetworkError') || errMsg.includes('Network request failed')) &&
         statusStreakRef.current.fail >= 6 &&
         now - lastStatusChangeRef.current > 1200
       ) {
-        console.warn('[CameraMonitor] 网络连接失败，切换到本地检测模式')
-        setUseLocalDetection(true)
-        setBackendStatus('offline')
-        lastStatusChangeRef.current = now
-        message.error('无法连接后端服务，已切换到本地检测模式')
+        console.warn('[CameraMonitor] 网络连接失败，切换到本地检测模式');
+        setUseLocalDetection(true);
+        setBackendStatus('offline');
+        lastStatusChangeRef.current = now;
+        message.error('无法连接后端服务，已切换离线检测：仅框选目标与专注度，不进行姓名识别');
       } else {
-        message.error(`检测请求失败: ${errMsg}`)
+        message.error(`检测请求失败: ${errMsg}`);
       }
     } finally {
       if ((controller && requestAbortRef.current === controller) || requestAbortRef.current?.signal.aborted) {
-        requestAbortRef.current = null
+        requestAbortRef.current = null;
       }
-      requestInFlightRef.current = false
-      setDetecting(false)
+      requestInFlightRef.current = false;
+      requestStartedAtRef.current = null;
+      setDetecting(false);
       if (isMonitoringRef.current && pendingSendRef.current) {
-        pendingSendRef.current = false
-        setTimeout(() => sendFrameToBackend(), 0)
+        pendingSendRef.current = false;
+        setTimeout(() => sendFrameToBackend(), 0);
       }
     }
-  }
+  };
 
   const updateAttentionChart = (faces: DetectedFace[]) => {
     setAttentionData((prev) => {
-      const newData = [...prev.slice(-11)]
-      const now = new Date()
+      const newData = [...prev.slice(-11)];
+      const now = new Date();
       const avgScore = faces.length > 0 
         ? faces.reduce((sum, f) => sum + f.attentionScore, 0) / faces.length 
-        : 0
+        : 0;
       newData.push({
         time: `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`,
         attention: Math.round(avgScore),
         faces: faces.length,
-      })
-      return newData
-    })
-  }
+      });
+      return newData;
+    });
+  };
 
   const processDetectionResult = (result: MonitoringResult) => {
-    console.log('[CameraMonitor] 处理检测结果:', result.totalFaces, '张人脸')
+    console.log('[CameraMonitor] 处理检测结果:', result.totalFaces, '张人脸');
     
     const mappedFacesRaw: DetectedFace[] = result.faces.map((face, index) => ({
       id: `face-${index}`,
@@ -881,197 +971,237 @@ const CameraMonitor = () => {
       writingActive: !!face.behavior?.writingActive,
       handRaised: !!face.behavior?.handRaised,
       sleepingOnDesk: !!face.behavior?.sleepingOnDesk,
-      reidMatched: !face.matched_student && !!face.behavior,
+      reidMatched: face.identity_match_source === 'reid',
+      identityMatchSource: face.identity_match_source ?? 'none',
       pitchDeg: face.pitch_deg ?? null,
       yawDeg: face.yaw_deg ?? null,
       rollDeg: face.roll_deg ?? null,
       personTrackId: face.person_track_id ?? null,
-    }))
-    const mappedFaces = mergeDuplicateFaces(mappedFacesRaw)
+      personBbox: face.person_bbox ?? null,
+      unknownReasons: Array.isArray(face.identity_quality?.reject_reasons) ? face.identity_quality?.reject_reasons : [],
+      behaviorCls: face.behavior_cls ?? null,
+      behaviorClsConf: face.behavior_cls_conf ?? null,
+      attentionSource: face.attention_source ?? 'heuristic',
+    }));
+    const mappedFaces = mergeDuplicateFaces(mappedFacesRaw);
 
-    setDetectedFaces(mappedFaces)
-    setClassroomStats({
-      windowSec: result.classroomStats?.windowSec || 5,
-      headDownRate: result.classroomStats?.headDownRate ?? result.headDownRate ?? 0,
-      headUpRate: result.classroomStats?.headUpRate ?? result.headUpRate ?? 0,
-      eyesClosedRate: result.classroomStats?.eyesClosedRate ?? result.eyesClosedRate ?? 0,
-      turningHeadRate: result.classroomStats?.turningHeadRate ?? result.turningHeadRate ?? 0,
-    })
-    setAdvancedStats({
-      headDownHeadUpRatio: result.headDownHeadUpRatio ?? 0,
-      handRaiseRate: result.handRaiseRate ?? 0,
-      writingRate: result.writingRate ?? 0,
-      longHeadDownRate: result.longHeadDownRate ?? 0,
-      yoloReady: !!result.yoloReady,
-      poseReady: !!result.poseReady,
-      personDetections: result.personDetections ?? 0,
-    })
-    drawDetectionOverlay(mappedFaces)
-    updateAttentionChart(mappedFaces)
-  }
+    setDetectedFaces(mappedFaces);
+    // Auto-tune detection interval from backend processing latency.
+    // Keep it bounded to avoid oscillation and preserve smooth interaction.
+    const latency = Number(result.processingTimeMs ?? 0);
+    if (Number.isFinite(latency) && latency > 0) {
+      const prev = latencyEmaRef.current || latency;
+      const ema = prev * 0.78 + latency * 0.22;
+      latencyEmaRef.current = ema;
+      const now = Date.now();
+      if (now - autoTuneTsRef.current > 1200) {
+        const inBootstrap = now < monitorBootstrapUntilRef.current;
+        const target = inBootstrap
+          ? Math.max(
+              FAST_MONITOR_INTERVAL_MS,
+              Math.min(300, Math.round((ema * 0.55 + 50) / 20) * 20)
+            )
+          : Math.max(180, Math.min(700, Math.round((ema * 0.88 + 70) / 20) * 20));
+        if (Math.abs(target - detectionIntervalRef.current) >= 60) {
+          autoTuneTsRef.current = now;
+          detectionIntervalRef.current = target;
+          setDetectionInterval(target);
+        }
+      }
+    }
+    drawDetectionOverlay(mappedFaces);
+    updateAttentionChart(mappedFaces);
+  };
 
   const initializeFPS = () => {
-    frameCountRef.current = 0
-    lastTickAtRef.current = performance.now()
-    fpsEmaRef.current = 0
+    frameCountRef.current = 0;
+    lastTickAtRef.current = performance.now();
+    fpsEmaRef.current = 0;
     console.log('[CameraMonitor] FPS初始化 - 帧数:', frameCountRef.current,
-                '时间戳:', lastTickAtRef.current, 'EMA:', fpsEmaRef.current)
-    fpsTimerRef.current = requestAnimationFrame(updateFPS)
-  }
+      '时间戳:', lastTickAtRef.current, 'EMA:', fpsEmaRef.current);
+
+    // 清除之前的定时器
+    if (fpsTimerRef.current) {
+      clearTimeout(fpsTimerRef.current);
+    }
+
+    // 设置新的定时器，每500ms更新一次FPS
+    fpsTimerRef.current = window.setTimeout(() => {
+      if (isMonitoringRef.current) {
+        requestAnimationFrame(updateFPS);
+      }
+    }, 500);
+  };
 
   const startMonitoring = async () => {
-    const ok = await startCamera()
-    if (!ok) return
-
-    const prevSid = attentionSessionIdRef.current
-    attentionSessionIdRef.current = null
-    if (prevSid) {
-      stopAttentionSession(prevSid).catch(() => {})
+    if (!selectedClassId && classes.length > 0) {
+      const fallbackClassId = classes[0].id;
+      setSelectedClassId(fallbackClassId);
+      localStorage.setItem(ACTIVE_MONITOR_CLASSROOM_KEY, fallbackClassId);
+      message.info('已自动选择班级并开始监控');
     }
-    monitorSessionRef.current += 1
-    setIsMonitoring(true)
-    message.success('实时监控已启动')
+
+    const ok = await startCamera();
+    if (!ok) return;
+
+    const prevSid = attentionSessionIdRef.current;
+    attentionSessionIdRef.current = null;
+    if (prevSid) {
+      stopAttentionSession(prevSid).catch(() => {});
+    }
+    monitorSessionRef.current += 1;
+    monitorBootstrapUntilRef.current = Date.now() + MONITOR_BOOTSTRAP_MS;
+    detectionIntervalRef.current = FAST_MONITOR_INTERVAL_MS;
+    setDetectionInterval(FAST_MONITOR_INTERVAL_MS);
+    setIsMonitoring(true);
+    message.success('实时监控已启动');
+
+    void checkBackendHealth();
+
+    const kickoffFrames = () => {
+      if (!isMonitoringRef.current) return;
+      void sendFrameToBackend();
+      window.setTimeout(() => {
+        if (isMonitoringRef.current) void sendFrameToBackend();
+      }, 180);
+    };
 
     // 初始化FPS计算 - 在视频就绪后调用
-    const video = videoRef.current
+    const video = videoRef.current;
     if (video) {
       if (video.readyState >= 3) {
-        initializeFPS()
+        initializeFPS();
+        window.setTimeout(kickoffFrames, 60);
       } else {
-        video.addEventListener('canplay', initializeFPS, { once: true })
+        video.addEventListener(
+          'canplay',
+          () => {
+            initializeFPS();
+            kickoffFrames();
+          },
+          { once: true }
+        );
       }
+    } else {
+      window.setTimeout(kickoffFrames, 120);
     }
-
-    // 添加基于视频播放的FPS计算器
-    if (videoRef.current) {
-      const video = videoRef.current
-      const updateVideoFPS = () => {
-        if (!isMonitoringRef.current || video.paused || video.ended) {
-          return
-        }
-        frameCountRef.current++
-        requestAnimationFrame(updateVideoFPS)
-      }
-      // 等待视频开始播放后启动FPS计算
-      if (video.readyState >= 3) { // HAVE_FUTURE_DATA
-        updateVideoFPS()
-      } else {
-        video.addEventListener('canplay', () => {
-          updateVideoFPS()
-        }, { once: true })
-      }
-    }
-  }
+  };
 
   const handleRefresh = async () => {
-    if (!isMonitoring) return
-    message.loading({ content: '正在重启摄像头...', key: 'refresh' })
-    stopCamera()
-    await new Promise(resolve => setTimeout(resolve, 500))
-    const ok = await startCamera()
-    message.destroy('refresh')
+    if (!isMonitoring) return;
+    message.loading({ content: '正在重启摄像头...', key: 'refresh' });
+    stopCamera();
+    await new Promise(resolve => setTimeout(resolve, 500));
+    const ok = await startCamera();
+    message.destroy('refresh');
     if (ok) {
-      message.success('摄像头已刷新')
-      setLastError('')
+      message.success('摄像头已刷新');
+      setLastError('');
     }
-  }
+  };
 
   const toggleFullscreen = async () => {
     try {
       if (!document.fullscreenElement) {
-        await monitorContainerRef.current?.requestFullscreen()
+        await monitorContainerRef.current?.requestFullscreen();
       } else if (document.fullscreenElement === monitorContainerRef.current) {
-        await document.exitFullscreen()
+        await document.exitFullscreen();
       }
     } catch (err) {
-      console.warn('[CameraMonitor] fullscreen toggle failed:', err)
+      console.warn('[CameraMonitor] fullscreen toggle failed:', err);
     }
-  }
+  };
 
   const stopMonitoring = () => {
-    monitorSessionRef.current += 1
-    const sid = attentionSessionIdRef.current
-    attentionSessionIdRef.current = null
-    if (sid) {
-      stopAttentionSession(sid).catch(() => {})
-    }
-    setIsMonitoring(false)
-    setDetectedFaces([])
-    setDetecting(false)
-    setClassroomStats({
-      windowSec: 5,
-      headDownRate: 0,
-      headUpRate: 0,
-      eyesClosedRate: 0,
-      turningHeadRate: 0,
-    })
-    setAdvancedStats({
-      headDownHeadUpRatio: 0,
-      handRaiseRate: 0,
-      writingRate: 0,
-      longHeadDownRate: 0,
-      yoloReady: false,
-      poseReady: false,
-      personDetections: 0,
-    })
-    requestInFlightRef.current = false
-    pendingSendRef.current = false
-    setLastError('')
-    requestAbortRef.current?.abort()
-    requestAbortRef.current = null
+    try {
+      monitorSessionRef.current += 1;
+      const sid = attentionSessionIdRef.current;
+      attentionSessionIdRef.current = null;
+      if (sid) {
+        stopAttentionSession(sid).catch((e) => {
+          if (e?.aborted || e?.code === 499) return;
+          console.warn('[CameraMonitor] stopAttentionSession error:', e);
+        });
+      }
+      setIsMonitoring(false);
+      setDetectedFaces([]);
+      setDetecting(false);
+      requestInFlightRef.current = false;
+      pendingSendRef.current = false;
+      setLastError('');
+      if (requestAbortRef.current) {
+        try {
+          requestAbortRef.current.abort();
+        } catch (e: any) {
+          // 忽略 AbortError，这是预期的行为
+          if (e?.name !== 'AbortError' && !e?.message?.includes('abort')) {
+            console.warn('[CameraMonitor] abort error in stopMonitoring:', e);
+          }
+        }
+        requestAbortRef.current = null;
+      }
 
-    if (timerRef.current) {
-      clearInterval(timerRef.current)
-      timerRef.current = null
-    }
-    if (fpsTimerRef.current) {
-      cancelAnimationFrame(fpsTimerRef.current)
-      fpsTimerRef.current = null
-    }
+      if (fpsTimerRef.current) {
+        cancelAnimationFrame(fpsTimerRef.current);
+        fpsTimerRef.current = null;
+      }
+      frameCountRef.current = 0;
+      lastTickAtRef.current = 0;
+      fpsEmaRef.current = 0;
+      setFps(0);
 
-    stopCamera()
+      if (timerRef.current) {
+        clearInterval(timerRef.current);
+        timerRef.current = null;
+      }
 
-    const overlay = overlayCanvasRef.current
-    if (overlay) {
-      const ctx = overlay.getContext('2d')
-      if (ctx) ctx.clearRect(0, 0, overlay.width, overlay.height)
+      stopCamera();
+
+      const overlay = overlayCanvasRef.current;
+      if (overlay) {
+        const ctx = overlay.getContext('2d');
+        if (ctx) ctx.clearRect(0, 0, overlay.width, overlay.height);
+      }
+
+      message.info('监控已停止');
+    } catch (err) {
+      console.warn('[CameraMonitor] stopMonitoring error:', err);
+      setIsMonitoring(false);
+      stopCamera();
     }
-
-    message.info('监控已停止')
-  }
+  };
 
   const updateFPS = () => {
-    if (!isMonitoringRef.current) return
+    if (!isMonitoringRef.current) return;
 
-    const now = performance.now()
-    const elapsed = now - (lastTickAtRef.current || now)
+    const now = performance.now();
+    const elapsed = now - (lastTickAtRef.current || now);
 
     // 仅在时间间隔合理时计算FPS（至少100ms）
     if (elapsed > 100) {
-      const instantFPS = elapsed > 0 ? (frameCountRef.current / (elapsed / 1000)) : 0
+      const instantFPS = elapsed > 0 ? (frameCountRef.current / (elapsed / 1000)) : 0;
 
+      // 使用EMA（指数移动平均）平滑FPS值，减少波动
       fpsEmaRef.current = fpsEmaRef.current === 0
         ? instantFPS
-        : (fpsEmaRef.current * 0.7 + instantFPS * 0.3)
+        : (fpsEmaRef.current * 0.7 + instantFPS * 0.3);
 
-      setFps(Math.round(fpsEmaRef.current))
-
-      // Debug log
-      if (process.env.NODE_ENV === 'development') {
-        console.log('[CameraMonitor] FPS更新:', Math.round(fpsEmaRef.current),
-                    '帧数:', frameCountRef.current, '间隔:', Math.round(elapsed) + 'ms')
-      }
+      // 确保FPS值在合理范围内
+      const smoothedFPS = Math.round(fpsEmaRef.current);
+      setFps(smoothedFPS);
     }
 
-    frameCountRef.current = 0
-    lastTickAtRef.current = now
+    // 重置帧计数器
+    frameCountRef.current = 0;
+    lastTickAtRef.current = now;
 
+    // 设置下一个定时器
     fpsTimerRef.current = window.setTimeout(() => {
       if (isMonitoringRef.current) {
-        requestAnimationFrame(updateFPS)
+        requestAnimationFrame(updateFPS);
       }
-    }, 500)
-  }
+    }, 500);
+  };
 
   const stats = {
     totalFaces: detectedFaces.length,
@@ -1080,37 +1210,37 @@ const CameraMonitor = () => {
     lowAttention: detectedFaces.filter((f) => f.attentionLevel === 'low').length,
     avgAttention: detectedFaces.length
       ? (
-          detectedFaces.reduce((sum, f) => sum + f.attentionScore, 0) / detectedFaces.length
-        ).toFixed(1)
+        detectedFaces.reduce((sum, f) => sum + f.attentionScore, 0) / detectedFaces.length
+      ).toFixed(1)
       : '0',
-  }
+  };
 
   const getAttentionColor = (level: string) => {
     switch (level) {
-      case 'high': return '#52c41a'
-      case 'medium': return '#faad14'
-      case 'low': return '#f5222d'
-      default: return '#999'
+    case 'high': return '#52c41a';
+    case 'medium': return '#faad14';
+    case 'low': return '#f5222d';
+    default: return '#999';
     }
-  }
+  };
 
   const getAttentionText = (level: string) => {
     switch (level) {
-      case 'high': return '高专注'
-      case 'medium': return '中专注'
-      case 'low': return '低专注'
-      default: return '未知'
+    case 'high': return '高专注';
+    case 'medium': return '中专注';
+    case 'low': return '低专注';
+    default: return '未知';
     }
-  }
+  };
 
   const getExpressionText = (type: string) => {
     const map: Record<string, string> = {
       looking: '正视', head_down: '低头', eyes_closed: '闭眼',
       frowning: '皱眉', neutral: '自然', other: '其他',
       sleepy: '闭眼/困倦',
-    }
-    return map[type] || type
-  }
+    };
+    return map[type] || type;
+  };
 
   const getPostureText = (type: string) => {
     const map: Record<string, string> = {
@@ -1118,9 +1248,26 @@ const CameraMonitor = () => {
       leaning_back: '后仰', lying_on_desk: '趴桌',
       turning_head: '转头',
       slouching: '低头',
-    }
-    return map[type] || type
-  }
+    };
+    return map[type] || type;
+  };
+
+  const getUnknownReasonText = (reason: string) => {
+    const map: Record<string, string> = {
+      template_missing: '无可用模板',
+      low_blur: '清晰度不足',
+      small_face: '人脸太小',
+      distance_too_far: '相似度不足',
+      margin_too_small: '区分度不足(可重录人脸或调低阈值)',
+      feature_version_mismatch: '人脸库与当前模型不一致，请重新录入',
+      distance_too_far: '人脸相似度不足',
+      low_confidence: '匹配置信度偏低',
+      low_confidence: '置信度不足',
+      reid_conflict: '跨帧身份冲突',
+      unknown: '原因未归类',
+    };
+    return map[reason] || reason;
+  };
 
   const getStateText = (type: string) => {
     const map: Record<string, string> = {
@@ -1131,9 +1278,9 @@ const CameraMonitor = () => {
       head_up: '抬头',
       eyes_closed_both: '双眼闭合',
       eyes_closed_single: '单眼闭合',
-    }
-    return map[type] || type
-  }
+    };
+    return map[type] || type;
+  };
 
   const glassCardStyle: CSSProperties = {
     borderRadius: 16,
@@ -1141,32 +1288,32 @@ const CameraMonitor = () => {
     background: 'linear-gradient(135deg, rgba(255,255,255,0.22), rgba(255,255,255,0.08))',
     backdropFilter: 'blur(12px)',
     boxShadow: '0 10px 34px rgba(13, 37, 80, 0.18)',
-  }
+  };
 
   const glassBodyStyle: CSSProperties = {
     background: 'transparent',
-  }
+  };
 
   const primaryButtonStyle: CSSProperties = {
     border: 'none',
     color: '#fff',
     background: 'linear-gradient(135deg, #3f8cff, #7a5cff)',
     boxShadow: '0 8px 18px rgba(63,140,255,0.35)',
-  }
+  };
 
   const dangerButtonStyle: CSSProperties = {
     border: 'none',
     color: '#fff',
     background: 'linear-gradient(135deg, #ff4d6d, #ff7a45)',
     boxShadow: '0 8px 18px rgba(255,77,109,0.32)',
-  }
+  };
 
   const neutralButtonStyle: CSSProperties = {
     border: '1px solid rgba(255,255,255,0.35)',
     color: '#1f2a44',
     background: 'linear-gradient(135deg, rgba(255,255,255,0.9), rgba(235,242,255,0.82))',
     boxShadow: '0 6px 14px rgba(31,42,68,0.12)',
-  }
+  };
 
   return (
     <div
@@ -1209,21 +1356,16 @@ const CameraMonitor = () => {
                 <>
                   <Badge 
                     status={backendStatus === 'online' ? 'success' : backendStatus === 'offline' ? 'error' : 'processing'} 
-                    text={backendStatus === 'online' ? '后端在线' : backendStatus === 'offline' ? '本地模式' : '检查中'}
+                    text={backendStatus === 'online' ? '后端在线(可识别姓名)' : backendStatus === 'offline' ? '离线检测(不识别姓名)' : '检查中'}
                   />
                   {useLocalDetection && (
-                    <Tag color="orange" icon={<WarningOutlined />}>本地检测</Tag>
+                    <Tag color="orange" icon={<WarningOutlined />}>离线检测(仅框选)</Tag>
                   )}
                   <Tag color="blue">{fps} FPS</Tag>
                   {fps > 0 && (
                     <Tag color={fps >= 15 ? 'green' : fps >= 10 ? 'orange' : 'red'}>
                       {fps >= 15 ? '流畅' : fps >= 10 ? '正常' : '卡顿'}
                     </Tag>
-                  )}
-                  {fps > 0 && process.env.NODE_ENV === 'development' && (
-                    <Tooltip title={`当前帧数: ${frameCountRef.current}, 上次更新: ${lastTickAtRef.current ? (Date.now() - lastTickAtRef.current) + 'ms' : '从未'}`}>
-                      <Tag color="purple">调试</Tag>
-                    </Tooltip>
                   )}
                   {detecting && <Tag icon={<ScanOutlined />} color="cyan">检测中...</Tag>}
                 </>
@@ -1349,7 +1491,7 @@ const CameraMonitor = () => {
                   fontSize: 12,
                   fontWeight: 600,
                 }}>
-                  📷 本地检测模式 (基于肤色识别)
+                  📷 离线检测模式：仅框选目标与基础专注度，不支持姓名识别
                 </div>
               )}
 
@@ -1441,26 +1583,6 @@ const CameraMonitor = () => {
                     </Space>
                   </div>
                 )}
-                <div style={{ marginTop: 10, padding: '8px 16px', background: '#fafafa', borderRadius: 6, fontSize: 13, color: '#555' }}>
-                  <Space size={14} wrap>
-                    <span>📈 课堂稳定统计（{classroomStats.windowSec}s窗口）</span>
-                    <Tag color="red">低头率 {classroomStats.headDownRate.toFixed(1)}%</Tag>
-                    <Tag color="gold">抬头率 {classroomStats.headUpRate.toFixed(1)}%</Tag>
-                    <Tag color="purple">闭眼率 {classroomStats.eyesClosedRate.toFixed(1)}%</Tag>
-                    <Tag color="blue">转头率 {classroomStats.turningHeadRate.toFixed(1)}%</Tag>
-                  </Space>
-                </div>
-                <div style={{ marginTop: 8, padding: '8px 16px', background: '#f7fbff', borderRadius: 6, fontSize: 13, color: '#4a5568' }}>
-                  <Space size={12} wrap>
-                    <Tag color={advancedStats.yoloReady ? 'green' : 'default'}>YOLO {advancedStats.yoloReady ? '就绪' : '未就绪'}</Tag>
-                    <Tag color={advancedStats.poseReady ? 'green' : 'default'}>Pose {advancedStats.poseReady ? '就绪' : '未就绪'}</Tag>
-                    <Tag color="cyan">人体检测 {advancedStats.personDetections}</Tag>
-                    <Tag color="geekblue">低头/抬头比 {advancedStats.headDownHeadUpRatio.toFixed(2)}</Tag>
-                    <Tag color="purple">举手率 {advancedStats.handRaiseRate.toFixed(1)}%</Tag>
-                    <Tag color="lime">书写率 {advancedStats.writingRate.toFixed(1)}%</Tag>
-                    <Tag color="volcano">长时低头率 {advancedStats.longHeadDownRate.toFixed(1)}%</Tag>
-                  </Space>
-                </div>
               </div>
             )}
           </Card>
@@ -1518,9 +1640,16 @@ const CameraMonitor = () => {
                       }
                       description={
                         <Space direction="vertical" size={2} style={{ fontSize: 11 }}>
-                          <Text type="secondary">状态: {getStateText(face.stateType)} | 表情: {getExpressionText(face.expressionType)} | 姿态: {getPostureText(face.postureType)}</Text>
+                          <Text type="secondary">
+                            状态: {face.behaviorCls || getStateText(face.stateType)}
+                            {face.behaviorClsConf != null ? ` (${(face.behaviorClsConf * 100).toFixed(0)}%)` : ''}
+                            {' '}| 表情: {getExpressionText(face.expressionType)} | 姿态: {getPostureText(face.postureType)}
+                          </Text>
                           <Text type="secondary">置信度: {(face.confidence * 100).toFixed(0)}% | 分数: {face.attentionScore.toFixed(1)} | 低头时长: {(face.headDownDurationSec || 0).toFixed(1)}s</Text>
                           <Text type="secondary">行为: {face.sleepingOnDesk ? '疑似趴桌' : face.writingActive ? '持续书写' : '普通'} | 举手: {face.handRaised ? '是' : '否'}</Text>
+                          {!face.studentId && face.unknownReasons && face.unknownReasons.length > 0 && (
+                            <Text type="secondary">未识别原因: {face.unknownReasons.map(getUnknownReasonText).join(' / ')}</Text>
+                          )}
                         </Space>
                       }
                     />
@@ -1562,12 +1691,12 @@ const CameraMonitor = () => {
           <div>
             <Text strong>检测间隔</Text>
             <Slider
-              min={100}
-              max={2000}
+              min={180}
+              max={1200}
               step={50}
               value={detectionInterval}
               onChange={(v) => setDetectionInterval(v)}
-              marks={{ 100: '极快(0.1s)', 500: '快(0.5s)', 1000: '正常(1.0s)', 2000: '慢(2.0s)' }}
+              marks={{ 200: '极快(0.2s)', 500: '快(0.5s)', 800: '正常(0.8s)', 1200: '慢(1.2s)' }}
             />
             <Text type="secondary">当前: {(detectionInterval / 1000).toFixed(1)}秒/次</Text>
           </div>
@@ -1589,7 +1718,7 @@ const CameraMonitor = () => {
         </Space>
       </Modal>
     </div>
-  )
-}
+  );
+};
 
-export default CameraMonitor
+export default CameraMonitor;

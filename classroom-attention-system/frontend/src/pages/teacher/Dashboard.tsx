@@ -1,97 +1,95 @@
-import { useState, useEffect } from 'react'
-import { Row, Col, Card, Button, List, Progress, Space, Avatar, Badge, Empty, Spin, message } from 'antd'
+ 
+import { useState, useEffect } from 'react';
+import { Row, Col, Card, Button, List, Progress, Space, Avatar, Badge, Empty, Spin, message } from 'antd';
 import {
   PlayCircleOutlined,
   ArrowRightOutlined,
   TrophyOutlined,
   ClockCircleOutlined,
-} from '@ant-design/icons'
-import HistoryIcon from '../../assets/历史数据.svg'
-import MonitorIcon from '../../assets/监控.svg'
-import FaceAddIcon from '../../assets/添加 加好友 添加朋友.svg'
-import FocusIcon from '../../assets/专注.svg'
-import HighIcon from '../../assets/高.svg'
-import MediumIcon from '../../assets/中等等级 (1).svg'
-import LowIcon from '../../assets/低于.svg'
-import TipIcon from '../../assets/提示.svg'
-import { useNavigate } from 'react-router-dom'
-import type { Classroom } from '../../types'
-import { getOverviewStats, getClassrooms } from '../../services/classroom'
+} from '@ant-design/icons';
+import HistoryIcon from '../../assets/历史数据.svg';
+import MonitorIcon from '../../assets/监控.svg';
+import FaceAddIcon from '../../assets/添加 加好友 添加朋友.svg';
+import FocusIcon from '../../assets/专注.svg';
+import HighIcon from '../../assets/高.svg';
+import MediumIcon from '../../assets/中等等级 (1).svg';
+import LowIcon from '../../assets/低于.svg';
+import TipIcon from '../../assets/提示.svg';
+import { useNavigate } from 'react-router-dom';
+import type { Classroom } from '../../types';
+import { getOverviewStats, getClassrooms } from '../../services/classroom';
 import {
   getHistoryReview,
   getFocusStatDaily,
   rollupFocusStatDaily,
   type OverallStats,
   type FocusStatDailyRow,
-} from '../../services/attention'
+} from '../../services/attention';
 
 const Dashboard = () => {
-  const navigate = useNavigate()
-  const [currentClassroom, setCurrentClassroom] = useState<Classroom | null>(null)
+  const navigate = useNavigate();
+  const [currentClassroom, setCurrentClassroom] = useState<Classroom | null>(null);
   const [attentionStats, setAttentionStats] = useState({
     avgScore: 0,
     highRate: 0,
     mediumRate: 0,
     lowRate: 0,
-  })
-  const [loading, setLoading] = useState(true)
+  });
+  const [loading, setLoading] = useState(true);
   const [topStudents, setTopStudents] = useState<Array<{
     studentNumber: string
     name: string
     avgScore: number
     recordCount: number
-  }>>([])
-  const [overallStats, setOverallStats] = useState<OverallStats | null>(null)
-  const [focusDailyRows, setFocusDailyRows] = useState<FocusStatDailyRow[]>([])
+  }>>([]);
+  const [overallStats, setOverallStats] = useState<OverallStats | null>(null);
+  const [focusDailyRows, setFocusDailyRows] = useState<FocusStatDailyRow[]>([]);
 
   useEffect(() => {
     async function fetchData() {
       try {
-        const stats = await getOverviewStats()
-        const high = stats.highAttentionRate || 0
+        const stats = await getOverviewStats();
+        const high = stats.highAttentionRate || 0;
         setAttentionStats({
           avgScore: stats.avgAttentionScore || 0,
           highRate: high,
           mediumRate: Math.max(0, 100 - high * 2),
           lowRate: Math.max(0, 100 - high - Math.max(0, 100 - high * 2)),
-        })
+        });
 
-        const classrooms = await getClassrooms()
+        const classrooms = await getClassrooms();
         if (classrooms.length > 0) {
-          const latest = classrooms[0]
+          const latest = classrooms[0];
           setCurrentClassroom({
-            id: latest.id,
-            name: latest.name,
+            ...latest,
             teacherId: '',
             teacherName: '',
-            studentCount: latest.studentCount,
             startTime: latest.startTime || new Date().toLocaleString(),
-            status: latest.status as Classroom['status'],
-          })
+          });
 
           try {
-            const historyData = await getHistoryReview(Number(latest.id))
-            setOverallStats(historyData.overallStats)
-            setTopStudents(historyData.overallStats?.topStudents?.slice(0, 5) || [])
+            const historyData = await getHistoryReview(Number(latest.id));
+            setOverallStats(historyData.overallStats);
+            setTopStudents(historyData.overallStats?.topStudents?.slice(0, 5) || []);
           } catch {
-            console.warn('[Dashboard] 无法获取排名数据')
+            console.warn('[Dashboard] 无法获取排名数据');
           }
 
           try {
-            const fd = await getFocusStatDaily(Number(latest.id), 14)
-            setFocusDailyRows(fd.records || [])
+            const fd = await getFocusStatDaily(Number(latest.id), 14);
+            setFocusDailyRows(fd.records || []);
           } catch {
-            setFocusDailyRows([])
+            setFocusDailyRows([]);
           }
         }
       } catch (err) {
-        console.error('获取仪表盘数据失败:', err)
+        console.error('获取仪表盘数据失败:', err);
       } finally {
-        setLoading(false)
+        setLoading(false);
       }
     }
-    fetchData()
-  }, [])
+    fetchData();
+  }, []);
 
   const quickActions = [
     {
@@ -115,7 +113,7 @@ const Dashboard = () => {
       gradient: 'linear-gradient(135deg, #722ed1 0%, #531dab 100%)',
       onClick: () => navigate('/history'),
     },
-  ]
+  ];
 
   const statCards = [
     {
@@ -155,7 +153,7 @@ const Dashboard = () => {
       icon: <img src={LowIcon} style={{ width: 36, height: 36, filter: 'brightness(0) invert(1)' }} />,
       progress: attentionStats.lowRate,
     },
-  ]
+  ];
 
   if (loading) {
     return (
@@ -163,7 +161,7 @@ const Dashboard = () => {
         <Spin size="large" />
         <div style={{ marginTop: 16, color: '#999' }}>加载仪表盘数据中...</div>
       </div>
-    )
+    );
   }
 
   return (
@@ -330,20 +328,20 @@ const Dashboard = () => {
         <Row gutter={16} style={{ marginBottom: 24 }}>
           <Col span={24}>
             <Card
-              title="日级专注汇总 (SQL Server / FocusStatDaily)"
+              title="专注度汇总"
               extra={
                 <Button
                   size="small"
                   type="default"
                   onClick={async () => {
                     try {
-                      await rollupFocusStatDaily(Number(currentClassroom.id))
-                      message.success('已根据 BehaviorDetail 汇总今日数据')
-                      const fd = await getFocusStatDaily(Number(currentClassroom.id), 14)
-                      setFocusDailyRows(fd.records || [])
+                      await rollupFocusStatDaily(Number(currentClassroom.id));
+                      message.success('已根据 BehaviorDetail 汇总今日数据');
+                      const fd = await getFocusStatDaily(Number(currentClassroom.id), 14);
+                      setFocusDailyRows(fd.records || []);
                     } catch (e: unknown) {
-                      message.error('汇总失败（需先执行 migrations/002 并有 BehaviorDetail 数据）')
-                      console.warn(e)
+                      message.error('汇总失败（需先执行 migrations/002 并有 BehaviorDetail 数据）');
+                      console.warn(e);
                     }
                   }}
                 >
@@ -457,10 +455,10 @@ const Dashboard = () => {
                               index === 0
                                 ? 'linear-gradient(135deg, #ffd700 0%, #ffaa00 100%)'
                                 : index === 1
-                                ? 'linear-gradient(135deg, #c0c0c0 0%, #a0a0a0 100%)'
-                                : index === 2
-                                ? 'linear-gradient(135deg, #cd7f32 0%, #b87333 100%)'
-                                : '#f0f0f0',
+                                  ? 'linear-gradient(135deg, #c0c0c0 0%, #a0a0a0 100%)'
+                                  : index === 2
+                                    ? 'linear-gradient(135deg, #cd7f32 0%, #b87333 100%)'
+                                    : '#f0f0f0',
                             color: index < 3 ? '#fff' : '#999',
                             fontWeight: 700,
                             fontSize: 16,
@@ -503,7 +501,7 @@ const Dashboard = () => {
         </Col>
       </Row>
     </div>
-  )
-}
+  );
+};
 
-export default Dashboard
+export default Dashboard;

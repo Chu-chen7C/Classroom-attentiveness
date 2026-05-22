@@ -221,14 +221,14 @@ const FaceCard: React.FC<{ face: FaceData }> = ({ face }) => {
             position: 'relative',
             overflow: 'hidden',
           }}>
-            <svg width="100%" height="100%" viewBox={`0 0 200 50`}>
+            <svg width="100%" height="100%" viewBox={'0 0 200 50'}>
               <polyline
                 points={face.trajectory
                   .slice(-30)
                   .map(([x, y]: [number, number]) => {
                     const scaleX = 200 / 1280;
                     const scaleY = 50 / 720;
-                    return `${x * scaleX},${y * scaleY}`
+                    return `${x * scaleX},${y * scaleY}`;
                   })
                   .join(' ')}
                 fill="none"

@@ -1,42 +1,52 @@
-import { useState } from 'react'
-import { Form, Input, Tabs, message } from 'antd'
-import type { User } from '../types'
-import { login as loginApi } from '../services/auth'
-import LightRays from '../components/LightRays'
+import { useState } from 'react';
+import { Form, Input, Tabs, message } from 'antd';
+// import type { User } from '../types';
+import { login as loginApi } from '../services/auth';
+import LightRays from '../components/LightRays';
+import BlurText from '../components/BlurText';
 
 interface LoginProps {
-  onLogin: (user: User) => void
+  onLogin: (user: any) => void
   onRegister: () => void
 }
 
 const Login = ({ onLogin, onRegister }: LoginProps) => {
-  const [activeTab, setActiveTab] = useState<'teacher' | 'student'>('teacher')
-  const [loading, setLoading] = useState(false)
+  const [activeTab, setActiveTab] = useState<'teacher' | 'student'>('teacher');
+  const [loading, setLoading] = useState(false);
 
   const handleLogin = async (values: { username: string; password: string }) => {
-    setLoading(true)
+    // #region agent log
+    fetch('http://127.0.0.1:7477/ingest/35d9631c-f20d-4a6f-b8f5-3cb1894ce70e',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'729d2b'},body:JSON.stringify({sessionId:'729d2b',runId:'login-debug-1',hypothesisId:'H1',location:'Login.tsx:handleLogin:start',message:'login submit triggered',data:{hasUsername:Boolean(values?.username),usernameLength:(values?.username||'').length,passwordLength:(values?.password||'').length,activeTab},timestamp:Date.now()})}).catch(()=>{})
+    // #endregion
+    setLoading(true);
     try {
-      const res = await loginApi(values.username, values.password)
+      const res = await loginApi(values.username, values.password);
+      // #region agent log
+      fetch('http://127.0.0.1:7477/ingest/35d9631c-f20d-4a6f-b8f5-3cb1894ce70e',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'729d2b'},body:JSON.stringify({sessionId:'729d2b',runId:'login-debug-1',hypothesisId:'H5',location:'Login.tsx:handleLogin:success',message:'login api success in page',data:{responseRole:res?.user?.role||null,responseUserId:res?.user?.id||null,activeTab},timestamp:Date.now()})}).catch(()=>{})
+      // #endregion
       if (res.user.role !== activeTab) {
         message.error(
           `该账号是${res.user.role === 'teacher' ? '教师' : '学生'}账号，请切换对应标签登录`,
-        )
-        setLoading(false)
-        return
+        );
+        setLoading(false);
+        return;
       }
-      message.success('登录成功！')
+      message.success('登录成功！');
       onLogin({
         id: res.user.id,
         username: res.user.username,
         name: res.user.realName,
         role: res.user.role,
-      })
+      });
     } catch (err: any) {
-      message.error(err?.error || err?.message || '登录失败，请检查网络连接')
+      // #region agent log
+      fetch('http://127.0.0.1:7477/ingest/35d9631c-f20d-4a6f-b8f5-3cb1894ce70e',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'729d2b'},body:JSON.stringify({sessionId:'729d2b',runId:'login-debug-1',hypothesisId:'H2',location:'Login.tsx:handleLogin:error',message:'login api failed in page',data:{errorCode:err?.code||null,errorText:err?.error||err?.message||'unknown'},timestamp:Date.now()})}).catch(()=>{})
+      // #endregion
+      message.error(err?.error || err?.message || '登录失败，请检查网络连接');
     } finally {
-      setLoading(false)
+      setLoading(false);
     }
-  }
+  };
 
   return (
     <div className="login-page">
@@ -56,6 +66,112 @@ const Login = ({ onLogin, onRegister }: LoginProps) => {
           saturation={1}
         />
       </div>
+
+      <div className="login-content-wrapper">
+        <div className="login-left-section">
+          <BlurText
+            text="欢迎使用 课堂小天眼！"
+            delay={150}
+            animateBy="words"
+            direction="top"
+            className="welcome-text"
+            stepDuration={0.4}
+          />
+        </div>
+
+        <div className="login-form-container">
+          <div className="login-title">
+            <h1>课堂专注度系统</h1>
+            <p>请登录以继续</p>
+          </div>
+
+          <div className="login-tabs-container">
+            <Tabs
+              activeKey={activeTab}
+              onChange={(key) => setActiveTab(key as 'teacher' | 'student')}
+              centered
+              className="login-tabs"
+              items={[
+                { key: 'teacher', label: '教师登录' },
+                { key: 'student', label: '学生登录' },
+              ]}
+            />
+          </div>
+
+          <Form
+            name="login"
+            onFinish={handleLogin}
+            autoComplete="off"
+            layout="vertical"
+          >
+            <div className="form-group">
+              <label className="form-label">
+                {activeTab === 'teacher' ? '教师工号' : '学号'}
+              </label>
+              <div className="input-wrapper">
+                <span className="icon">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
+                    <circle cx="12" cy="7" r="4" />
+                  </svg>
+                </span>
+                <Form.Item
+                  name="username"
+                  rules={[{ required: true, message: '请输入用户名！' }]}
+                  style={{ margin: 0, flex: 1 }}
+                >
+                  <Input
+                    className="form-input"
+                    placeholder={activeTab === 'teacher' ? '请输入教师工号' : '请输入学号'}
+                  />
+                </Form.Item>
+              </div>
+            </div>
+
+            <div className="form-group">
+              <label className="form-label">密码</label>
+              <div className="input-wrapper">
+                <span className="icon">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                    <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                  </svg>
+                </span>
+                <Form.Item
+                  name="password"
+                  rules={[{ required: true, message: '请输入密码！' }]}
+                  style={{ margin: 0, flex: 1 }}
+                >
+                  <Input.Password
+                    className="form-input"
+                    placeholder="请输入密码"
+                  />
+                </Form.Item>
+              </div>
+            </div>
+
+            <div className="login-options">
+              <label className="remember-me">
+                <input type="checkbox" />
+                <span>记住我</span>
+              </label>
+              <span className="forgot-password">忘记密码？</span>
+            </div>
+
+            <button
+              type="submit"
+              className="submit-btn"
+              disabled={loading}
+            >
+              {loading ? '登录中...' : '登 录'}
+            </button>
+
+            <div className="register-link">
+            还没有账号？<span onClick={onRegister}>立即注册</span>
+            </div>
+          </Form>
+        </div>
+      </div>
       <style>{`
         .login-page {
           min-height: 100vh;
@@ -73,14 +189,39 @@ const Login = ({ onLogin, onRegister }: LoginProps) => {
           z-index: 1;
           background: linear-gradient(180deg, #6bb8e8 0%, #52a8d8 35%, #3d9bcc 65%, #2e8fc2 100%);
         }
+        .login-content-wrapper {
+          display: flex;
+          width: 100%;
+          max-width: 1200px;
+          min-height: 600px;
+          position: relative;
+          z-index: 10;
+          gap: 60px;
+          align-items: center;
+        }
+        .login-left-section {
+          flex: 1;
+          display: flex;
+          flex-direction: column;
+          justify-content: flex-start;
+          padding-top: 80px;
+          padding-left: 40px;
+        }
+        .welcome-text {
+          font-size: 56px !important;
+          font-weight: 700;
+          color: white;
+          line-height: 1.3;
+          text-shadow: 0 4px 20px rgba(0, 0, 0, 0.3);
+          letter-spacing: 2px;
+        }
         .login-form-container {
           background: linear-gradient(45deg, skyblue, darkblue);
           padding: 30px;
           width: 450px;
           border-radius: 20px;
-          position: relative;
-          z-index: 10;
           transition: background 0.3s ease;
+          flex-shrink: 0;
         }
         .login-form-container:hover {
           background: linear-gradient(45deg, darkblue, skyblue);
@@ -249,101 +390,8 @@ const Login = ({ onLogin, onRegister }: LoginProps) => {
           color: orange;
         }
       `}</style>
-
-      <div className="login-form-container">
-        <div className="login-title">
-          <h1>课堂专注度系统</h1>
-          <p>请登录以继续</p>
-        </div>
-
-        <div className="login-tabs-container">
-          <Tabs
-            activeKey={activeTab}
-            onChange={(key) => setActiveTab(key as 'teacher' | 'student')}
-            centered
-            className="login-tabs"
-            items={[
-              { key: 'teacher', label: '教师登录' },
-              { key: 'student', label: '学生登录' },
-            ]}
-          />
-        </div>
-
-        <Form
-          name="login"
-          onFinish={handleLogin}
-          autoComplete="off"
-          layout="vertical"
-        >
-          <div className="form-group">
-            <label className="form-label">
-              {activeTab === 'teacher' ? '教师工号' : '学号'}
-            </label>
-            <div className="input-wrapper">
-              <span className="icon">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                  <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
-                  <circle cx="12" cy="7" r="4" />
-                </svg>
-              </span>
-              <Form.Item
-                name="username"
-                rules={[{ required: true, message: '请输入用户名！' }]}
-                style={{ margin: 0, flex: 1 }}
-              >
-                <Input
-                  className="form-input"
-                  placeholder={activeTab === 'teacher' ? '请输入教师工号' : '请输入学号'}
-                />
-              </Form.Item>
-            </div>
-          </div>
-
-          <div className="form-group">
-            <label className="form-label">密码</label>
-            <div className="input-wrapper">
-              <span className="icon">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                  <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
-                  <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-                </svg>
-              </span>
-              <Form.Item
-                name="password"
-                rules={[{ required: true, message: '请输入密码！' }]}
-                style={{ margin: 0, flex: 1 }}
-              >
-                <Input.Password
-                  className="form-input"
-                  placeholder="请输入密码"
-                />
-              </Form.Item>
-            </div>
-          </div>
-
-          <div className="login-options">
-            <label className="remember-me">
-              <input type="checkbox" />
-              <span>记住我</span>
-            </label>
-            <span className="forgot-password">忘记密码？</span>
-          </div>
-
-          <button
-            type="submit"
-            className="submit-btn"
-            disabled={loading}
-          >
-            {loading ? '登录中...' : '登 录'}
-          </button>
-
-          <div className="register-link">
-            还没有账号？<span onClick={onRegister}>立即注册</span>
-          </div>
-        </Form>
-      </div>
     </div>
-  )
-}
+  );
+};
 
-export default Login
+export default Login;

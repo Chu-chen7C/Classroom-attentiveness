@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect } from 'react';
 import {
   Row,
   Col,
@@ -11,7 +11,9 @@ import {
   Space,
   Alert,
   Button,
-} from 'antd'
+  Select,
+  message,
+} from 'antd';
 import {
   XAxis,
   YAxis,
@@ -20,119 +22,139 @@ import {
   ResponsiveContainer,
   AreaChart,
   Area,
-} from 'recharts'
+} from 'recharts';
 import {
   EyeOutlined,
   TeamOutlined,
   WarningOutlined,
   ReloadOutlined,
   FullscreenOutlined,
-} from '@ant-design/icons'
-import type { AttentionData, ChartData } from '../../types'
-import InteractionSuggestionFloat from '../../components/InteractionSuggestionFloat'
+} from '@ant-design/icons';
+import type { AttentionData, ChartData } from '../../types';
+import InteractionSuggestionFloat from '../../components/InteractionSuggestionFloat';
+import { getClassrooms, type Classroom } from '../../services/classroom';
+import { getRealtimeAttention } from '../../services/attention';
+
+const ACTIVE_MONITOR_CLASSROOM_KEY = 'activeMonitorClassroomId';
+
+const debugLog = (message: string, data: Record<string, unknown>, hypothesisId: string) => {
+  // #region agent log
+  fetch('http://127.0.0.1:7477/ingest/35d9631c-f20d-4a6f-b8f5-3cb1894ce70e',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'07de84'},body:JSON.stringify({sessionId:'07de84',runId:'pre-fix',hypothesisId: hypothesisId,location:'frontend/src/pages/teacher/RealtimeMonitor.tsx',message,data,timestamp:Date.now()})}).catch(()=>{});
+  // #endregion
+};
 
 const RealtimeMonitor = () => {
-  const [currentTime, setCurrentTime] = useState(new Date())
-  const [attentionData, setAttentionData] = useState<AttentionData[]>([])
-  const [chartData, setChartData] = useState<ChartData[]>([])
-  const [showSuggestion, setShowSuggestion] = useState(true)
+  const [currentTime, setCurrentTime] = useState(new Date());
+  const [attentionData, setAttentionData] = useState<AttentionData[]>([]);
+  const [chartData, setChartData] = useState<ChartData[]>([]);
+  const [showSuggestion, setShowSuggestion] = useState(true);
+  const [classrooms, setClassrooms] = useState<Classroom[]>([]);
+  const [selectedClassroomId, setSelectedClassroomId] = useState<string>('');
 
-  // 模拟实时数据更新
   useEffect(() => {
-    const timer = setInterval(() => {
-      setCurrentTime(new Date())
-      updateRealtimeData()
-    }, 5000)
-
-    // 初始化数据
-    generateInitialData()
-
-    return () => clearInterval(timer)
-  }, [])
-
-  const generateInitialData = () => {
-    // 生成初始图表数据（每5分钟一个点）
-    const initialChartData: ChartData[] = []
-    const now = new Date()
-    for (let i = 11; i >= 0; i--) {
-      const time = new Date(now.getTime() - i * 5 * 60 * 1000)
-      initialChartData.push({
-        time: time.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }),
-        value: 6 + Math.random() * 3,
-      })
-    }
-    setChartData(initialChartData)
-
-    // 生成学生列表数据
-    const students: AttentionData[] = []
-    for (let i = 1; i <= 20; i++) {
-      students.push({
-        timestamp: new Date().toISOString(),
-        studentId: `2024${String(i).padStart(3, '0')}`,
-        studentName: `学生${i}`,
-        expressionType: Math.random() > 0.3 ? 'looking' : 'head_down',
-        postureType: Math.random() > 0.4 ? 'sitting_upright' : 'leaning_forward',
-        attentionScore: Math.floor(Math.random() * 10),
-        attentionLevel: Math.random() > 0.7 ? 'high' : Math.random() > 0.4 ? 'medium' : 'low',
-      })
-    }
-    setAttentionData(students)
-  }
-
-  const updateRealtimeData = () => {
-    // 更新图表数据
-    setChartData((prev) => {
-      const newData = [...prev]
-      if (newData.length > 12) {
-        newData.shift()
+    const loadClassrooms = async () => {
+      try {
+        const data = await getClassrooms();
+        setClassrooms(data);
+        if (data.length > 0) {
+          const savedClassId = localStorage.getItem(ACTIVE_MONITOR_CLASSROOM_KEY) || '';
+          const preferred = data.find((c) => c.id === savedClassId)?.id || data[0].id;
+          setSelectedClassroomId(preferred);
+        }
+      } catch {
+        message.error('加载班级失败');
       }
-      newData.push({
-        time: new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }),
-        value: 5 + Math.random() * 4,
-      })
-      return newData
-    })
+    };
+    loadClassrooms();
+  }, []);
 
-    // 随机更新学生数据
-    setAttentionData((prev) =>
-      prev.map((student) => ({
-        ...student,
-        attentionScore: Math.min(10, Math.max(0, student.attentionScore + (Math.random() - 0.5) * 2)),
-        attentionLevel:
-          Math.random() > 0.8
-            ? Math.random() > 0.5
-              ? 'high'
-              : 'low'
-            : student.attentionLevel,
-      }))
-    )
-  }
+  useEffect(() => {
+    if (!selectedClassroomId) return;
+
+    const timer = setInterval(() => {
+      setCurrentTime(new Date());
+      updateRealtimeData(selectedClassroomId);
+    }, 5000);
+
+    updateRealtimeData(selectedClassroomId);
+
+    return () => clearInterval(timer);
+  }, [selectedClassroomId]);
+
+  useEffect(() => {
+    if (selectedClassroomId) {
+      localStorage.setItem(ACTIVE_MONITOR_CLASSROOM_KEY, selectedClassroomId);
+    }
+  }, [selectedClassroomId]);
+
+  const updateRealtimeData = async (classroomId: string) => {
+    try {
+      const data = await getRealtimeAttention(Number(classroomId));
+      debugLog('realtime_monitor_response', {
+        classroomId,
+        records: data.records?.length || 0,
+        summaryTotalStudents: data.summary?.totalStudents ?? 0,
+        summaryAvgScore: data.summary?.avgScore ?? 0,
+      }, 'H4');
+      const mapped = data.records.map((record) => ({
+        timestamp: record.timestamp,
+        studentId: record.studentId,
+        studentName: record.studentName,
+        expressionType: record.expression,
+        postureType: record.posture,
+        attentionScore: Number(record.score),
+        behavior:
+          record.level === 'high'
+            ? 'focused'
+            : record.level === 'medium'
+              ? 'distracted'
+              : 'sleeping',
+        attentionLevel: record.level,
+      })) as AttentionData[];
+      setAttentionData(mapped);
+
+      setChartData((prev) => {
+        const next = [...prev];
+        if (next.length >= 12) next.shift();
+        next.push({
+          time: new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }),
+          value: Number(data.summary?.avgScore || 0),
+        });
+        return next;
+      });
+    } catch {
+      debugLog('realtime_monitor_error', {
+        classroomId,
+      }, 'H4');
+      message.error('获取实时监控数据失败');
+    }
+  };
 
   const getAttentionLevelColor = (level: string) => {
     switch (level) {
-      case 'high':
-        return 'success'
-      case 'medium':
-        return 'warning'
-      case 'low':
-        return 'error'
-      default:
-        return 'default'
+    case 'high':
+      return 'success';
+    case 'medium':
+      return 'warning';
+    case 'low':
+      return 'error';
+    default:
+      return 'default';
     }
-  }
+  };
 
   const getAttentionLevelText = (level: string) => {
     switch (level) {
-      case 'high':
-        return '高专注'
-      case 'medium':
-        return '中专注'
-      case 'low':
-        return '低专注'
-      default:
-        return '未知'
+    case 'high':
+      return '高专注';
+    case 'medium':
+      return '中专注';
+    case 'low':
+      return '低专注';
+    default:
+      return '未知';
     }
-  }
+  };
 
   const columns = [
     {
@@ -160,8 +182,8 @@ const RealtimeMonitor = () => {
           frowning: '皱眉',
           neutral: '中性',
           other: '其他',
-        }
-        return map[type] || type
+        };
+        return map[type] || type;
       },
     },
     {
@@ -175,8 +197,8 @@ const RealtimeMonitor = () => {
           leaning_forward: '前倾',
           leaning_back: '后仰',
           lying_on_desk: '趴桌',
-        }
-        return map[type] || type
+        };
+        return map[type] || type;
       },
     },
     {
@@ -202,7 +224,7 @@ const RealtimeMonitor = () => {
         <Tag color={getAttentionLevelColor(level)}>{getAttentionLevelText(level)}</Tag>
       ),
     },
-  ]
+  ];
 
   // 统计数据
   const stats = {
@@ -213,7 +235,7 @@ const RealtimeMonitor = () => {
     avgScore: attentionData.length
       ? (attentionData.reduce((sum, s) => sum + s.attentionScore, 0) / attentionData.length).toFixed(1)
       : '0',
-  }
+  };
 
   return (
     <div>
@@ -233,7 +255,11 @@ const RealtimeMonitor = () => {
         style={{ marginBottom: 24 }}
         action={
           <Space>
-            <Button icon={<ReloadOutlined />} size="small" onClick={updateRealtimeData}>
+            <Button
+              icon={<ReloadOutlined />}
+              size="small"
+              onClick={() => selectedClassroomId && updateRealtimeData(selectedClassroomId)}
+            >
               刷新
             </Button>
             <Button icon={<FullscreenOutlined />} size="small">
@@ -242,6 +268,18 @@ const RealtimeMonitor = () => {
           </Space>
         }
       />
+
+      <Card style={{ marginBottom: 24 }}>
+        <Space>
+          <span>监控班级：</span>
+          <Select
+            value={selectedClassroomId}
+            style={{ width: 260 }}
+            onChange={setSelectedClassroomId}
+            options={classrooms.map((c) => ({ value: c.id, label: c.name }))}
+          />
+        </Space>
+      </Card>
 
       {/* 统计卡片 */}
       <Row gutter={16} style={{ marginBottom: 24 }}>
@@ -362,9 +400,10 @@ const RealtimeMonitor = () => {
       <InteractionSuggestionFloat
         visible={showSuggestion}
         onClose={() => setShowSuggestion(false)}
+        classroomId={selectedClassroomId}
       />
     </div>
-  )
-}
+  );
+};
 
-export default RealtimeMonitor
+export default RealtimeMonitor;

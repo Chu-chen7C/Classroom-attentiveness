@@ -6,10 +6,14 @@ for all application services.
 """
 
 import logging
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, TYPE_CHECKING
 from contextlib import contextmanager
-from app.services.face_recognition_service import FaceRecognitionService
-from app.services.attention_service import AttentionService
+
+if TYPE_CHECKING:
+    from app.services.face_recognition_service import FaceRecognitionService
+    from app.services.attention_service import AttentionService
+    from app.services.face_embedding_service import FaceEmbeddingService
+    from app.services.student_feature_bank import StudentFeatureBank
 
 logger = logging.getLogger(__name__)
 
@@ -43,9 +47,16 @@ class ServiceContainer:
 
         try:
             # Initialize core services
+            from app.services.face_recognition_service import FaceRecognitionService
+            from app.services.attention_service import AttentionService
+            from app.services.face_embedding_service import get_face_embedding_service
+            from app.services.student_feature_bank import student_feature_bank
+
             self._services['face_recognition'] = FaceRecognitionService()
             self._services['attention'] = AttentionService()
             self._services['suggestion'] = SuggestionService()
+            self._services['face_embedding'] = get_face_embedding_service()
+            self._services['student_feature_bank'] = student_feature_bank
 
             logger.info("All services initialized successfully")
             self._initialized = True
@@ -81,12 +92,12 @@ class ServiceContainer:
         logger.info("All services shut down")
 
     @property
-    def face_recognition(self) -> FaceRecognitionService:
+    def face_recognition(self):
         """Get face recognition service"""
         return self.get_service('face_recognition')
 
     @property
-    def attention(self) -> AttentionService:
+    def attention(self):
         """Get attention service"""
         return self.get_service('attention')
 
@@ -138,12 +149,12 @@ def shutdown_services():
 
 
 # Convenience functions for specific services
-def get_face_recognition_service() -> FaceRecognitionService:
+def get_face_recognition_service():
     """Get face recognition service"""
     return get_service('face_recognition')
 
 
-def get_attention_service() -> AttentionService:
+def get_attention_service():
     """Get attention service"""
     return get_service('attention')
 
@@ -151,3 +162,13 @@ def get_attention_service() -> AttentionService:
 def get_suggestion_service() -> SuggestionService:
     """Get suggestion service"""
     return get_service('suggestion')
+
+
+def get_face_embedding_service():
+    """Get face embedding service"""
+    return get_service('face_embedding')
+
+
+def get_student_feature_bank():
+    """Get student feature bank"""
+    return get_service('student_feature_bank')

@@ -2,6 +2,7 @@ import pyodbc
 import threading
 import time
 import logging
+import atexit
 from typing import Optional, List, Dict, Any
 from queue import Queue, Empty
 from contextlib import contextmanager
@@ -9,6 +10,7 @@ from app.config import Config
 
 # Configure logging
 logger = logging.getLogger(__name__)
+
 
 class ConnectionPool:
     """Database connection pool with health checks and automatic recovery"""
@@ -19,19 +21,33 @@ class ConnectionPool:
         self.timeout = timeout
         self.pool: Queue = Queue(maxsize=max_size)
         self.active_connections = 0
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self._shutdown = False
+        # 存储连接元数据（创建时间等）
+        self._connection_metadata: Dict[int, Dict[str, Any]] = {}
 
-        # Initialize pool with minimum connections
-        for _ in range(min(3, max_size)):
-            self.pool.put(self._create_connection())
+        # Do not eagerly open connections at import time.
+        # Connections will be created lazily on first demand.
+
+        # 注册atexit回调确保池彻底关闭
+        atexit.register(self.shutdown)
 
     def _create_connection(self) -> pyodbc.Connection:
-        """Create a new database connection"""
+        """Create a new database connection with timestamp"""
         conn_str = Config.get_database_connection_string()
         try:
-            connection = pyodbc.connect(conn_str, autocommit=True)
+            # Use a short login timeout to avoid blocking app startup when DB is down.
+            # IMPORTANT: Keep autocommit disabled and commit explicitly in helpers below.
+            # Mixing autocommit with manual BEGIN/COMMIT can lead to non-deterministic behavior
+            # across ODBC driver versions / SQL Server settings.
+            connection = pyodbc.connect(conn_str, autocommit=False, timeout=min(5, int(self.timeout)))
             connection.timeout = self.timeout
+            try:
+                connection.autocommit = False
+            except Exception:
+                pass
+            # 使用弱引用字典存储连接元数据，避免直接修改连接对象
+            self._connection_metadata[id(connection)] = {'created_at': time.time()}
             with self.lock:
                 self.active_connections += 1
             logger.info(f"Created new database connection. Active connections: {self.active_connections}")
@@ -41,13 +57,12 @@ class ConnectionPool:
             raise
 
     def _is_connection_healthy(self, connection: pyodbc.Connection) -> bool:
-        """Check if a connection is healthy"""
+        """Check if a connection is healthy using context manager"""
         try:
-            # Simple health check query
-            cursor = connection.cursor()
-            cursor.execute("SELECT 1")
-            cursor.fetchone()
-            cursor.close()
+            # 使用上下文管理器确保游标关闭
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT 1")
+                cursor.fetchone()
             return True
         except Exception:
             return False
@@ -68,11 +83,12 @@ class ConnectionPool:
                 connection = self._create_connection()
             else:
                 # Check if connection needs recycling
-                if hasattr(connection, 'created_at'):
-                    if time.time() - connection.created_at > self.recycle_time:
-                        logger.info("Connection needs recycling")
-                        self._close_connection(connection)
-                        connection = self._create_connection()
+                conn_id = id(connection)
+                metadata = self._connection_metadata.get(conn_id)
+                if metadata and time.time() - metadata.get('created_at', 0) > self.recycle_time:
+                    logger.info("Connection needs recycling")
+                    self._close_connection(connection)
+                    connection = self._create_connection()
 
             return connection
 
@@ -113,6 +129,10 @@ class ConnectionPool:
     def _close_connection(self, connection: pyodbc.Connection):
         """Close a database connection"""
         try:
+            # 清理元数据
+            conn_id = id(connection)
+            if conn_id in self._connection_metadata:
+                del self._connection_metadata[conn_id]
             connection.close()
             with self.lock:
                 self.active_connections -= 1
@@ -167,6 +187,39 @@ def get_connection() -> pyodbc.Connection:
 def get_connection_string() -> str:
     """Get database connection string"""
     return Config.get_database_connection_string()
+
+
+@contextmanager
+def transaction():
+    """Context manager for database transactions with safety checks"""
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        try:
+            # 确保连接有效
+            cursor.execute("SELECT 1")
+            cursor.fetchone()
+            yield cursor
+            # 提交前检查连接状态
+            try:
+                cursor.execute("SELECT 1")
+                conn.commit()
+            except Exception:
+                # 如果commit失败，尝试回滚（幂等保护）
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
+        except Exception as e:
+            # 回滚（幂等保护）
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            logger.error(f"Transaction failed, rolled back: {e}")
+            raise
+        finally:
+            cursor.close()
 
 
 def execute_query(sql: str, params: tuple = ()) -> List[Dict[str, Any]]:
@@ -327,106 +380,3 @@ def init_database() -> bool:
 def shutdown_database():
     """Shutdown database connection pool"""
     _connection_pool.shutdown()
-
-
-def execute_query(sql: str, params: tuple = ()) -> List[Dict[str, Any]]:
-    with get_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute(sql, params)
-        columns = [column[0] for column in cursor.description]
-        results = [dict(zip(columns, row)) for row in cursor.fetchall()]
-        cursor.close()
-        return results
-
-
-def execute_one(sql: str, params: tuple = ()) -> Optional[Dict[str, Any]]:
-    results = execute_query(sql, params)
-    return results[0] if results else None
-
-
-def execute_insert(sql: str, params: tuple = ()) -> int:
-    with get_connection() as conn:
-        cursor = conn.cursor()
-        try:
-            if sql.strip().upper().startswith('INSERT'):
-                output_sql = sql.replace(
-                    'INSERT INTO',
-                    'INSERT INTO',
-                    1
-                )
-                insert_part, values_part = output_sql.split('VALUES', 1)
-                output_sql = f"{insert_part} OUTPUT INSERTED.id VALUES{values_part}"
-                cursor.execute(output_sql, params)
-                row = cursor.fetchone()
-                new_id = row[0] if row and row[0] else 0
-            else:
-                cursor.execute(sql, params)
-                new_id = 0
-            conn.commit()
-            return int(new_id)
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            cursor.close()
-
-
-def execute_update(sql: str, params: tuple = ()) -> int:
-    with get_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute(sql, params)
-        rowcount = cursor.rowcount
-        cursor.commit()
-        cursor.close()
-        return rowcount
-
-
-def execute_raw(sql: str, params: tuple = ()) -> None:
-    with get_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute(sql, params)
-        cursor.commit()
-        cursor.close()
-
-
-def init_database() -> bool:
-    try:
-        import os
-        schema_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'schema.sql')
-        if not os.path.exists(schema_path):
-            return False
-        with open(schema_path, 'r', encoding='utf-8') as f:
-            sql_content = f.read()
-        statements = [s.strip() for s in sql_content.split(';') if s.strip() and not s.strip().startswith('--')]
-        for statement in statements:
-            if statement and not statement.upper().startswith('USE ') and 'PRINT' not in statement.upper():
-                if 'CREATE DATABASE' in statement.upper():
-                    temp_conn_str = (
-                        f"DRIVER={{{Config.DB_DRIVER}}};"
-                        f"SERVER={Config.DB_SERVER};"
-                        f"Trusted_Connection={Config.DB_TRUSTED_CONNECTION};"
-                    )
-                    temp_conn = pyodbc.connect(temp_conn_str, autocommit=True)
-                    temp_conn.cursor().execute(statement)
-                    temp_conn.commit()
-                    temp_conn.close()
-                else:
-                    execute_raw(statement)
-        return True
-    except Exception as e:
-        print(f"数据库初始化错误: {e}")
-        return False
-
-
-def test_connection() -> bool:
-    try:
-        with get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT @@VERSION")
-            version = cursor.fetchone()[0]
-            cursor.close()
-            print(f"SQL Server 连接成功: {version[:50]}...")
-            return True
-    except Exception as e:
-        print(f"SQL Server 连接失败: {e}")
-        return False

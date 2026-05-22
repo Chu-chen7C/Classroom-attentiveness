@@ -7,15 +7,38 @@ from __future__ import annotations
 import logging
 import threading
 import time
+import json
 from typing import Any, Dict, List, Optional
 
 from app.config import Config
-from app.database import execute_insert, execute_one, execute_update
+from app.database import execute_insert, execute_one, execute_update, execute_query
 
 logger = logging.getLogger(__name__)
 
 _persist_lock = threading.Lock()
 _last_emit: Dict[str, float] = {}
+_valid_student_cache: Dict[int, float] = {}
+_CACHE_TTL = 60.0
+_DEBUG_LOG_PATH = r'D:\专注度\debug-07de84.log'
+
+
+def _debug_log(message: str, data: dict, hypothesis_id: str):
+    # region agent log
+    try:
+        payload = {
+            'sessionId': '07de84',
+            'runId': 'pre-fix',
+            'hypothesisId': hypothesis_id,
+            'location': 'backend/app/services/monitor_persist.py',
+            'message': message,
+            'data': data,
+            'timestamp': int(time.time() * 1000),
+        }
+        with open(_DEBUG_LOG_PATH, 'a', encoding='utf-8') as f:
+            f.write(json.dumps(payload, ensure_ascii=False) + '\n')
+    except Exception:
+        pass
+    # endregion
 
 _EXPR_SCORES = {
     'forward': 9,
@@ -81,6 +104,27 @@ def verify_active_session(session_id: str, classroom_id: int) -> bool:
     return bool(row)
 
 
+def _verify_student_exists(student_id: int, classroom_id: int) -> bool:
+    now = time.perf_counter()
+    cache_key = (student_id, classroom_id)
+    if cache_key in _valid_student_cache:
+        if now - _valid_student_cache[cache_key] < _CACHE_TTL:
+            return True
+    row = execute_one(
+        "SELECT 1 AS ok FROM Students WHERE id = ? AND classroom_id = ?",
+        (int(student_id), int(classroom_id)),
+    )
+    if row:
+        _valid_student_cache[cache_key] = now
+        if len(_valid_student_cache) > 500:
+            cutoff = now - _CACHE_TTL * 2
+            for k in list(_valid_student_cache.keys()):
+                if _valid_student_cache[k] < cutoff:
+                    del _valid_student_cache[k]
+        return True
+    return False
+
+
 def persist_monitoring_frame(
     classroom_id: int,
     session_id: Optional[str],
@@ -100,6 +144,13 @@ def persist_monitoring_frame(
     }
     if not faces:
         return stats
+    _debug_log('persist_frame_start', {
+        'classroomId': int(classroom_id),
+        'sessionIdPresent': bool(session_id),
+        'faces': len(faces),
+        'matchedStudentFaces': sum(1 for f in faces if (f.get('matched_student') or {}).get('id') not in (None, '')),
+        'applyThrottle': bool(apply_throttle),
+    }, 'H4')
 
     if require_session:
         if not session_id:
@@ -201,6 +252,10 @@ def persist_monitoring_frame(
             if student_id is None:
                 continue
 
+            if not _verify_student_exists(student_id, classroom_id):
+                logger.debug('[monitor_persist] student_id %s not found in classroom %s, skip AttentionData', student_id, classroom_id)
+                continue
+
             expr_s = float(_EXPR_SCORES.get(expr_db, 5))
             post_s = float(_POST_SCORES.get(post_db, 5))
             try:
@@ -210,7 +265,7 @@ def persist_monitoring_frame(
                         expression_type, expression_score,
                         posture_type, posture_score,
                         attention_score, attention_level, confidence, timestamp)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, SYSUTCDATETIME())""",
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, GETDATE())""",
                     (
                         session_id,
                         int(classroom_id),
@@ -241,4 +296,11 @@ def persist_monitoring_frame(
             except Exception as e:
                 logger.debug('[monitor_persist] session counter update skipped: %s', e)
 
+    _debug_log('persist_frame_done', {
+        'classroomId': int(classroom_id),
+        'behaviorRows': int(stats.get('behaviorRows') or 0),
+        'attentionRows': int(stats.get('attentionRows') or 0),
+        'skippedThrottle': int(stats.get('skippedThrottle') or 0),
+        'errorCount': len(stats.get('errors') or []),
+    }, 'H5')
     return stats

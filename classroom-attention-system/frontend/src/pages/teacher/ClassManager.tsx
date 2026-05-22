@@ -1,5 +1,5 @@
-import { useState, useEffect } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useState, useEffect, useRef } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
   Card,
   Button,
@@ -15,7 +15,8 @@ import {
   Statistic,
   Popconfirm,
   Badge,
-} from 'antd'
+  Typography,
+} from 'antd';
 import {
   PlusOutlined,
   EditOutlined,
@@ -27,20 +28,24 @@ import {
   ImportOutlined,
   ExportOutlined,
   SearchOutlined,
-} from '@ant-design/icons'
-import type { Classroom } from '../../types'
+} from '@ant-design/icons';
+import type { Classroom } from '../../types';
 import {
   getClassrooms as apiGetClassrooms,
   createClassroom as apiCreateClassroom,
   updateClassroom as apiUpdateClassroom,
   deleteClassroom as apiDeleteClassroom,
-} from '../../services/classroom'
+} from '../../services/classroom';
 import {
   getStudents as apiGetStudents,
   addStudent as apiAddStudent,
   updateStudent as apiUpdateStudent,
   deleteStudent as apiDeleteStudent,
-} from '../../services/student'
+  batchImportStudents as apiBatchImportStudents,
+  batchImportStudentsFromImages as apiBatchImportImages,
+  exportStudentsExcel as apiExportStudentsExcel,
+} from '../../services/student';
+import { partitionImportFiles } from '../../utils/importFiles';
 
 interface Student {
   id: string
@@ -53,51 +58,56 @@ interface Student {
 }
 
 const ClassManager = () => {
-  const navigate = useNavigate()
-  const [classes, setClasses] = useState<Classroom[]>([])
-  const [students, setStudents] = useState<Student[]>([])
-  const [isClassModalOpen, setIsClassModalOpen] = useState(false)
-  const [isStudentModalOpen, setIsStudentModalOpen] = useState(false)
-  const [isDetailModalOpen, setIsDetailModalOpen] = useState(false)
-  const [currentClass, setCurrentClass] = useState<Classroom | null>(null)
-  const [currentStudent, setCurrentStudent] = useState<Student | null>(null)
-  const [selectedClassId, setSelectedClassId] = useState<string>('')
-  const [searchText, setSearchText] = useState('')
-  const [, setLoading] = useState(true)
-  const [classForm] = Form.useForm()
-  const [studentForm] = Form.useForm()
+  const navigate = useNavigate();
+  const [classes, setClasses] = useState<Classroom[]>([]);
+  const [students, setStudents] = useState<Student[]>([]);
+  const [isClassModalOpen, setIsClassModalOpen] = useState(false);
+  const [isStudentModalOpen, setIsStudentModalOpen] = useState(false);
+  const [isDetailModalOpen, setIsDetailModalOpen] = useState(false);
+  const [currentClass, setCurrentClass] = useState<Classroom | null>(null);
+  const [currentStudent, setCurrentStudent] = useState<Student | null>(null);
+  const [selectedClassId, setSelectedClassId] = useState<string>('');
+  const [searchText, setSearchText] = useState('');
+  const [importing, setImporting] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [, setLoading] = useState(true);
+  const importInputRef = useRef<HTMLInputElement>(null);
+  const [classForm] = Form.useForm();
+  const [studentForm] = Form.useForm();
 
   useEffect(() => {
     async function fetchInitialData() {
       try {
-        const data = await apiGetClassrooms()
+        const data = await apiGetClassrooms();
         const mappedClasses: Classroom[] = data.map((c) => ({
           id: c.id,
           name: c.name,
-          teacherId: '',
-          teacherName: '',
-          studentCount: c.studentCount,
+          description: c.description || '',
+          studentCount: c.studentCount || 0,
+          courseType: c.courseType || '',
           startTime: c.startTime || '待定',
-          status: c.status as Classroom['status'],
-        }))
-        setClasses(mappedClasses)
+          endTime: c.endTime || '',
+          status: c.status || 'ongoing',
+          createdAt: c.createdAt || '',
+        }));
+        setClasses(mappedClasses);
         if (mappedClasses.length > 0 && !selectedClassId) {
-          setSelectedClassId(mappedClasses[0].id)
-          await loadStudents(mappedClasses[0].id)
+          setSelectedClassId(mappedClasses[0].id);
+          await loadStudents(mappedClasses[0].id);
         }
       } catch (err) {
-        console.error('获取班级列表失败:', err)
-        message.error('获取班级列表失败')
+        console.error('获取班级列表失败:', err);
+        message.error('获取班级列表失败');
       } finally {
-        setLoading(false)
+        setLoading(false);
       }
     }
-    fetchInitialData()
-  }, [])
+    fetchInitialData();
+  }, []);
 
   async function loadStudents(classroomId: string) {
     try {
-      const data = await apiGetStudents(classroomId)
+      const data = await apiGetStudents(classroomId);
       const mappedStudents: Student[] = data.map((s) => ({
         id: s.id,
         studentId: s.studentId,
@@ -105,30 +115,32 @@ const ClassManager = () => {
         classId: classroomId,
         faceRegistered: s.faceRegistered,
         joinTime: s.joinTime || new Date().toLocaleString('zh-CN'),
-      }))
-      setStudents(mappedStudents)
+      }));
+      setStudents(mappedStudents);
     } catch (err) {
-      console.error('获取学生列表失败:', err)
+      console.error('获取学生列表失败:', err);
     }
   }
 
   const refreshClasses = async () => {
     try {
-      const data = await apiGetClassrooms()
+      const data = await apiGetClassrooms();
       const mappedClasses: Classroom[] = data.map((c) => ({
         id: c.id,
         name: c.name,
-        teacherId: '',
-        teacherName: '',
-        studentCount: c.studentCount,
+        description: c.description || '',
+        studentCount: c.studentCount || 0,
+        courseType: c.courseType || '',
         startTime: c.startTime || '待定',
-        status: c.status as Classroom['status'],
-      }))
-      setClasses(mappedClasses)
-    } catch (err) {
-      message.error('刷新班级列表失败')
+        endTime: c.endTime || '',
+        status: c.status || 'ongoing',
+        createdAt: c.createdAt || '',
+      }));
+      setClasses(mappedClasses);
+    } catch {
+      message.error('刷新班级列表失败');
     }
-  }
+  };
   const classColumns = [
     {
       title: '班级名称',
@@ -209,7 +221,7 @@ const ClassManager = () => {
         </Space>
       ),
     },
-  ]
+  ];
 
   // 学生表格列
   const studentColumns = [
@@ -273,88 +285,89 @@ const ClassManager = () => {
         </Space>
       ),
     },
-  ]
+  ];
 
   // 班级操作
   const handleAddClass = () => {
-    setCurrentClass(null)
-    classForm.resetFields()
-    setIsClassModalOpen(true)
-  }
+    setCurrentClass(null);
+    classForm.resetFields();
+    setIsClassModalOpen(true);
+  };
 
   const handleEditClass = (record: Classroom) => {
-    setCurrentClass(record)
-    classForm.setFieldsValue(record)
-    setIsClassModalOpen(true)
-  }
+    setCurrentClass(record);
+    classForm.setFieldsValue(record);
+    setIsClassModalOpen(true);
+  };
 
   const handleDeleteClass = async (id: string) => {
     try {
-      await apiDeleteClassroom(id)
-      setClasses(classes.filter((c) => c.id !== id))
-      message.success('班级删除成功')
+      await apiDeleteClassroom(id);
+      setClasses(classes.filter((c) => c.id !== id));
+      message.success('班级删除成功');
     } catch (err: any) {
-      message.error(err?.error || '删除失败')
+      message.error(err?.error || '删除失败');
     }
-  }
+  };
 
   const handleSaveClass = async (values: any) => {
     try {
       if (currentClass) {
-        await apiUpdateClassroom(currentClass.id, values)
-        await refreshClasses()
-        message.success('班级更新成功')
+        await apiUpdateClassroom(currentClass.id, values);
+        await refreshClasses();
+        message.success('班级更新成功');
       } else {
         await apiCreateClassroom({
           name: values.name,
           description: values.description,
           courseType: values.courseType,
-        })
-        await refreshClasses()
-        message.success('班级创建成功')
+          startTime: values.startTime,
+        });
+        await refreshClasses();
+        message.success('班级创建成功');
       }
     } catch (err: any) {
-      message.error(err?.error || '保存失败')
+      message.error(err?.error || '保存失败');
     }
-    setIsClassModalOpen(false)
-  }
+    setIsClassModalOpen(false);
+  };
 
   // 学生操作
   const handleViewStudents = async (record: Classroom) => {
-    setCurrentClass(record)
-    setSelectedClassId(record.id)
-    setIsDetailModalOpen(true)
-    await loadStudents(record.id)
-  }
+    setCurrentClass(record);
+    setSelectedClassId(record.id);
+    setIsDetailModalOpen(true);
+    await loadStudents(record.id);
+  };
 
   const handleAddStudent = () => {
-    setCurrentStudent(null)
-    studentForm.resetFields()
-    setIsStudentModalOpen(true)
-  }
+    setCurrentStudent(null);
+    studentForm.resetFields();
+    setIsStudentModalOpen(true);
+  };
 
   const handleEditStudent = (record: Student) => {
-    setCurrentStudent(record)
-    studentForm.setFieldsValue(record)
-    setIsStudentModalOpen(true)
-  }
+    setCurrentStudent(record);
+    studentForm.setFieldsValue(record);
+    setIsStudentModalOpen(true);
+  };
 
   const handleDeleteStudent = async (id: string) => {
     try {
-      await apiDeleteStudent(id)
-      setStudents(students.filter((s) => s.id !== id))
-      message.success('学生删除成功')
+      await apiDeleteStudent(id);
+      setStudents(students.filter((s) => s.id !== id));
+      message.success('学生删除成功');
     } catch (err: any) {
-      message.error(err?.error || '删除失败')
+      message.error(err?.error || '删除失败');
     }
-  }
+  };
 
   const handleSaveStudent = async (values: any) => {
     try {
       if (currentStudent) {
-        await apiUpdateStudent(currentStudent.id, values)
-        await loadStudents(selectedClassId)
-        message.success('学生信息更新成功')
+        await apiUpdateStudent(currentStudent.id, values);
+        await loadStudents(selectedClassId);
+        message.success('学生信息更新成功');
       } else {
         await apiAddStudent({
           studentId: values.studentId,
@@ -362,26 +375,163 @@ const ClassManager = () => {
           classroomId: selectedClassId,
           seatRow: values.seatRow,
           seatCol: values.seatCol,
-        })
-        await loadStudents(selectedClassId)
-        await refreshClasses()
-        message.success('学生添加成功')
+        });
+        await loadStudents(selectedClassId);
+        await refreshClasses();
+        message.success('学生添加成功');
       }
     } catch (err: any) {
-      message.error(err?.error || '保存失败')
+      message.error(err?.error || '保存失败');
     }
-    setIsStudentModalOpen(false)
-  }
+    setIsStudentModalOpen(false);
+  };
 
   const handleRegisterFace = (record: Student) => {
-    navigate(`/face-register?studentId=${record.id}&classroomId=${selectedClassId}`)
-  }
+    navigate(`/face-register?studentId=${record.id}&classroomId=${selectedClassId}`);
+  };
+
+  const handleBatchImportClick = () => {
+    importInputRef.current?.click();
+  };
+
+  const showImportErrorModal = (
+    title: string,
+    errorMsg: string,
+    hint: string,
+    lines: string[],
+  ) => {
+    Modal.error({
+      title,
+      width: 520,
+      content: (
+        <div>
+          <Typography.Paragraph type="danger">{errorMsg}</Typography.Paragraph>
+          <Typography.Text type="secondary">{hint}</Typography.Text>
+          {lines.length > 0 && (
+            <ul style={{ marginTop: 12, maxHeight: 240, overflow: 'auto', paddingLeft: 20 }}>
+              {lines.slice(0, 20).map((line) => (
+                <li key={line}>{line}</li>
+              ))}
+            </ul>
+          )}
+          {lines.length > 20 && (
+            <Typography.Text type="secondary">… 共 {lines.length} 条</Typography.Text>
+          )}
+        </div>
+      ),
+    });
+  };
+
+  const handleImportExcel = async (file: File) => {
+    setImporting(true);
+    try {
+      const result = await apiBatchImportStudents(selectedClassId, file);
+      await loadStudents(selectedClassId);
+      await refreshClasses();
+      message.success(result.message || `成功导入 ${result.importedCount} 名学生`);
+    } catch (err: any) {
+      const details: string[] = err?.details || err?.skipped || [];
+      if (details.length > 0) {
+        showImportErrorModal(
+          'Excel 批量导入失败',
+          err?.error || '文件中存在不符合「学号+姓名」格式的数据，整批未导入',
+          '要求：每行须为「学号（数字）+ 姓名（中文）」两列。 「姓名+学号」顺序不能导入。',
+          details,
+        );
+      } else {
+        message.error(err?.error || '批量导入失败');
+      }
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handleImportImages = async (files: File[]) => {
+    setImporting(true);
+    try {
+      const result = await apiBatchImportImages(selectedClassId, files);
+      await loadStudents(selectedClassId);
+      await refreshClasses();
+      message.success(result.message);
+      const skipped = result.skipped || [];
+      if (skipped.length > 0) {
+        showImportErrorModal(
+          '部分图片未导入',
+          `已导入 ${result.importedCount} 名学生，${result.skippedCount ?? skipped.length} 项被跳过`,
+          '图片文件名须为「学号+姓名」，如 20210001张三.jpg；同一学生的多张图会合并录入。',
+          skipped,
+        );
+      }
+    } catch (err: any) {
+      const skipped: string[] = err?.skipped || [];
+      showImportErrorModal(
+        '图片批量导入失败',
+        err?.error || '导入失败',
+          '请使用「学号+姓名」命名（如 20210001张三.jpg），且照片须为清晰正面人脸，否则不会创建学生记录。',
+        skipped,
+      );
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handleExportStudents = async () => {
+    if (!selectedClassId || !currentClass) {
+      message.warning('请先选择班级');
+      return;
+    }
+    setExporting(true);
+    try {
+      await apiExportStudentsExcel(selectedClassId, currentClass.name);
+      message.success('学生名单已导出');
+    } catch (err: any) {
+      message.error(err?.error || '导出失败');
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleImportFiles = async (fileList: FileList | null) => {
+    if (!selectedClassId) {
+      message.warning('请先选择班级');
+      return;
+    }
+    if (!fileList || fileList.length === 0) {
+      return;
+    }
+
+    const files = Array.from(fileList);
+    const { excels, images } = partitionImportFiles(files);
+    const unknown = files.length - excels.length - images.length;
+
+    if (unknown > 0) {
+      message.error('仅支持 .xlsx 表格或 jpg/png 等人脸图片');
+      return;
+    }
+    if (excels.length > 0 && images.length > 0) {
+      message.error('请勿同时选择 Excel 与图片，请分开导入');
+      return;
+    }
+    if (excels.length > 1) {
+      message.error('Excel 导入每次仅支持一个 .xlsx 文件');
+      return;
+    }
+    if (excels.length === 1) {
+      await handleImportExcel(excels[0]);
+      return;
+    }
+    if (images.length > 0) {
+      await handleImportImages(images);
+      return;
+    }
+    message.error('未选择可导入的文件');
+  };
 
   // 筛选当前班级的学生
   const currentClassStudents = students.filter(
     (s) => s.classId === selectedClassId &&
     (s.name.includes(searchText) || s.studentId.includes(searchText))
-  )
+  );
 
   // 统计信息
   const stats = {
@@ -389,7 +539,7 @@ const ClassManager = () => {
     totalStudents: students.length,
     faceRegisteredCount: students.filter((s) => s.faceRegistered).length,
     faceNotRegisteredCount: students.filter((s) => !s.faceRegistered).length,
-  }
+  };
 
   return (
     <div>
@@ -504,8 +654,31 @@ const ClassManager = () => {
               <Button type="primary" icon={<PlusOutlined />} onClick={handleAddStudent}>
                 添加学生
               </Button>
-              <Button icon={<ImportOutlined />}>批量导入</Button>
-              <Button icon={<ExportOutlined />}>导出</Button>
+              <Button
+                icon={<ImportOutlined />}
+                loading={importing}
+                onClick={handleBatchImportClick}
+              >
+                批量导入
+              </Button>
+              <input
+                ref={importInputRef}
+                type="file"
+                multiple
+                accept=".xlsx,.xlsm,image/jpeg,image/png,image/webp,image/bmp,.jpg,.jpeg,.png,.webp,.bmp,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                style={{ display: 'none' }}
+                onChange={(e) => {
+                  void handleImportFiles(e.target.files);
+                  e.target.value = '';
+                }}
+              />
+              <Button
+                icon={<ExportOutlined />}
+                loading={exporting}
+                onClick={() => void handleExportStudents()}
+              >
+                导出
+              </Button>
             </Space>
           }
         >
@@ -544,7 +717,7 @@ const ClassManager = () => {
         </Form>
       </Modal>
     </div>
-  )
-}
+  );
+};
 
-export default ClassManager
+export default ClassManager;

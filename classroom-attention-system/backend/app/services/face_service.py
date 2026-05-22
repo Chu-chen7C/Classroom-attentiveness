@@ -4,20 +4,30 @@ import time
 import logging
 import os
 import json
+import threading
+from collections import deque
 from app.config import Config
 from app.paths import project_root, backend_dir
-from app.vision.camera_read import decode_base64_bgr
+from app.vision.camera_read import decode_payload_bgr
 from app.vision.geometry import iou, stabilize_face_boxes
 from app.vision.head_pose import analyze_attention_state
 from app.vision.head_angles import estimate_head_pose_degrees
+from app.services import attention_classifier_service as _attn_cls
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger('FaceService')
+_DEBUG_LOG_PATH = r'D:\专注度\debug-fdd326.log'
+
+# 线程锁保护模型初始化
+_init_lock = threading.Lock()
+_state_lock = threading.Lock()  # 保护全局可变状态
 
 _cascade_face = None
 _cascade_eye = None
 _cascade_profile = None
 _init_status = False
+
+# 受 _state_lock 保护的全局状态
 _track_state = {
     'last_ts': 0.0,
     'last_box': None,   # (x, y, w, h)
@@ -28,6 +38,10 @@ _state_tracker = {
     'next_id': 1,
     'tracks': {},
 }
+_monitor_identity = {
+    'session_key': None,
+    'started_ts': 0.0,
+}
 _classroom_stats_window = {
     'samples': [],
     'window_sec': float(getattr(Config, 'VISION_CLASSROOM_STATS_WINDOW_SEC', 5.0)),
@@ -37,23 +51,52 @@ _yolo_ready = False
 _yolo_names = {}
 _pose_model = None
 _pose_ready = False
+_embedding_service = None
+_embedding_ready = False
+_yunet_frame_cache = None
+_yunet_frame_cache_key = None
 _student_reid_bank = {}
 _student_spatial_anchor = {}
 _dnn_face_net = None
 _dnn_ready = False
+_system_load_cache = {
+    'cpu': 0.0,
+    'memory': 0.0,
+    'ts': 0.0,
+    'interval_sec': 2.0,
+}
+
+# 模型文件路径配置
+MODEL_PATHS = {
+    'yolo': os.path.join(backend_dir(), 'models', 'yolov8n-face.onnx'),
+    'pose': os.path.join(backend_dir(), 'models', 'yolov8n-pose.onnx'),
+}
+
+# 必需模型文件列表（初始化时必须存在）
+REQUIRED_MODELS = []  # 根据实际需求配置，空列表表示不强制检查
+
+
+def _validate_model_files():
+    """验证必需模型文件是否存在"""
+    missing = []
+    for name, path in REQUIRED_MODELS:
+        if not os.path.exists(path):
+            missing.append(f"{name}: {path}")
+    if missing:
+        raise FileNotFoundError(f"缺少必需模型文件:\n" + "\n".join(missing))
 _calibration = {
     'min_face_area_ratio': 0.0045,
-    'min_face_blur': 65.0,
-    'min_match_confidence': 0.06,
-    'min_match_margin': 0.045,
+    'min_face_blur': 48.0,
+    'min_match_confidence': 0.05,
+    'min_match_margin': 0.03,
     'reid_similarity': 0.86,
     'reid_margin': 0.045,
     'id_confirm_min_votes': 2,
-    'id_switch_min_votes': 3,
-    'id_lock_sec': 2.2,
+    'id_switch_min_votes': 4,
+    'id_lock_sec': 2.8,
     'spatial_gate': 0.22,
     'spatial_switch_gate': 0.16,
-    'cache_keep_sec': 4.5,
+    'cache_keep_sec': 5.2,
     'reid_update_min_conf': 0.18,
     'head_down_switch_extra_votes': 2,
     'live_face_conf_gate': 0.18,
@@ -65,13 +108,13 @@ _calibration_profiles = {
     'classroom_near': {
         'min_face_area_ratio': 0.0060,
         'min_face_blur': 62.0,
-        'min_match_confidence': 0.07,
-        'min_match_margin': 0.05,
+        'min_match_confidence': 0.08,
+        'min_match_margin': 0.055,
         'reid_similarity': 0.86,
         'reid_margin': 0.05,
         'id_confirm_min_votes': 2,
-        'id_switch_min_votes': 3,
-        'id_lock_sec': 2.0,
+        'id_switch_min_votes': 4,
+        'id_lock_sec': 2.4,
         'spatial_gate': 0.24,
         'spatial_switch_gate': 0.18,
     },
@@ -79,16 +122,16 @@ _calibration_profiles = {
     'classroom_mid': {
         'min_face_area_ratio': 0.0045,
         'min_face_blur': 65.0,
-        'min_match_confidence': 0.08,
-        'min_match_margin': 0.055,
+        'min_match_confidence': 0.06,
+        'min_match_margin': 0.03,
         'reid_similarity': 0.87,
         'reid_margin': 0.055,
         'id_confirm_min_votes': 2,
-        'id_switch_min_votes': 4,
-        'id_lock_sec': 2.4,
+        'id_switch_min_votes': 5,
+        'id_lock_sec': 2.8,
         'spatial_gate': 0.22,
         'spatial_switch_gate': 0.16,
-        'cache_keep_sec': 4.8,
+        'cache_keep_sec': 5.2,
         'reid_update_min_conf': 0.2,
         'head_down_switch_extra_votes': 2,
         'live_face_conf_gate': 0.2,
@@ -98,16 +141,16 @@ _calibration_profiles = {
     'classroom_far': {
         'min_face_area_ratio': 0.0030,
         'min_face_blur': 72.0,
-        'min_match_confidence': 0.11,
-        'min_match_margin': 0.07,
+        'min_match_confidence': 0.12,
+        'min_match_margin': 0.08,
         'reid_similarity': 0.90,
         'reid_margin': 0.07,
         'id_confirm_min_votes': 3,
-        'id_switch_min_votes': 5,
-        'id_lock_sec': 3.2,
+        'id_switch_min_votes': 6,
+        'id_lock_sec': 3.6,
         'spatial_gate': 0.18,
         'spatial_switch_gate': 0.12,
-        'cache_keep_sec': 5.5,
+        'cache_keep_sec': 6.0,
         'reid_update_min_conf': 0.24,
         'head_down_switch_extra_votes': 3,
         'live_face_conf_gate': 0.24,
@@ -116,12 +159,313 @@ _calibration_profiles = {
 }
 
 
+def _debug_log(message, data, hypothesis_id, run_id='pre-fix'):
+    # region agent log
+    try:
+        payload = {
+            'sessionId': 'fdd326',
+            'runId': run_id,
+            'hypothesisId': hypothesis_id,
+            'location': 'backend/app/services/face_service.py',
+            'message': message,
+            'data': data,
+            'timestamp': int(time.time() * 1000),
+        }
+        with open(_DEBUG_LOG_PATH, 'a', encoding='utf-8') as f:
+            f.write(json.dumps(payload, ensure_ascii=False) + '\n')
+    except Exception:
+        pass
+    # endregion
+
+
 def _normalize_vector(vec):
     arr = np.array(vec, dtype=np.float32)
     norm = float(np.linalg.norm(arr))
     if norm <= 1e-8:
         return arr.tolist()
     return (arr / norm).tolist()
+
+
+def _use_sface_pipeline():
+    if not bool(getattr(Config, 'FACE_USE_SFACE', True)):
+        return False
+    svc = _get_embedding_service()
+    return bool(svc and svc.has_recognizer())
+
+
+def _get_embedding_service():
+    global _embedding_service, _embedding_ready
+    if _embedding_service is not None:
+        return _embedding_service
+    with _init_lock:
+        if _embedding_service is not None:
+            return _embedding_service
+        try:
+            from app.services.face_embedding_service import get_face_embedding_service
+            _embedding_service = get_face_embedding_service()
+            _embedding_ready = bool(_embedding_service.is_ready())
+            if _embedding_ready:
+                logger.info("[FaceService] YuNet + SFace 深度特征链路已启用")
+            else:
+                logger.warning(
+                    "[FaceService] YuNet/SFace 未就绪，将回退 LBP 特征；"
+                    "请运行 backend/scripts/download_models.py"
+                )
+        except Exception as e:
+            logger.warning("[FaceService] 无法加载 FaceEmbeddingService: %s", e)
+            _embedding_service = None
+            _embedding_ready = False
+    return _embedding_service
+
+
+def _yunet_conf_threshold():
+    return float(getattr(Config, 'VISION_YUNET_FACE_CONF', 0.45))
+
+
+def _clear_yunet_frame_cache():
+    global _yunet_frame_cache, _yunet_frame_cache_key
+    _yunet_frame_cache = None
+    _yunet_frame_cache_key = None
+
+
+def reset_monitor_identity_state(session_key=None):
+    """新开监控会话时清空轨迹身份状态，避免沿用上次的投票/缓存。"""
+    global _monitor_identity
+    with _state_lock:
+        _state_tracker['tracks'] = {}
+        _state_tracker['next_id'] = 1
+        if hasattr(process_frame_for_monitoring, 'frame_no'):
+            process_frame_for_monitoring.frame_no = 0
+        _monitor_identity['session_key'] = session_key
+        _monitor_identity['started_ts'] = time.perf_counter()
+    _clear_yunet_frame_cache()
+    try:
+        _get_embedding_service()
+    except Exception:
+        pass
+    logger.info("[Monitor] identity state reset session=%s", session_key)
+
+
+def _ensure_monitor_session(session_key=None):
+    key = str(session_key) if session_key is not None else None
+    if key and key != _monitor_identity.get('session_key'):
+        reset_monitor_identity_state(key)
+    elif _monitor_identity.get('started_ts', 0.0) <= 0:
+        _monitor_identity['started_ts'] = time.perf_counter()
+
+
+def _in_fast_identity_bootstrap(now_ts=None):
+    started = float(_monitor_identity.get('started_ts', 0.0))
+    if started <= 0:
+        return False
+    if now_ts is None:
+        now_ts = time.perf_counter()
+    window = float(getattr(Config, 'FACE_MONITOR_FAST_BOOTSTRAP_SEC', 3.0))
+    return (now_ts - started) <= window
+
+
+def _yunet_detections_for_frame(image_bgr):
+    """同一监控帧内复用 YuNet 检测结果，避免每张脸重复推理。"""
+    global _yunet_frame_cache, _yunet_frame_cache_key
+    if image_bgr is None or image_bgr.size == 0:
+        return []
+    svc = _get_embedding_service()
+    if svc is None or not svc.is_ready():
+        return []
+    cache_key = (image_bgr.shape[0], image_bgr.shape[1], id(image_bgr))
+    if _yunet_frame_cache_key == cache_key and _yunet_frame_cache is not None:
+        return _yunet_frame_cache
+    dets = svc.detect_faces_with_rows(image_bgr, conf_threshold=_yunet_conf_threshold())
+    _yunet_frame_cache_key = cache_key
+    _yunet_frame_cache = dets
+    return dets
+
+
+def _sface_extract_for_bbox(image_bgr, face_bbox):
+    """在整帧图像上匹配 YuNet 框并提取 SFace 特征。"""
+    svc = _get_embedding_service()
+    if svc is None or not svc.is_ready() or image_bgr is None:
+        return None
+
+    x, y, w, h = map(int, face_bbox)
+    min_iou = float(getattr(Config, 'FACE_YUNET_MATCH_MIN_IOU', 0.22))
+    best_det = None
+    best_iou = 0.0
+    for det in _yunet_detections_for_frame(image_bgr):
+        db = det['bbox']
+        ov = iou((x, y, w, h), db)
+        if ov > best_iou:
+            best_iou = ov
+            best_det = det
+
+    if best_det is not None and best_iou >= min_iou:
+        return svc.process_face_from_row(image_bgr, best_det)
+    return svc.process_face(image_bgr, (x, y, w, h), landmarks=None)
+
+
+def _detect_faces_enrollment_robust(image_bgr):
+    """
+    录入专用：多策略检测人脸（YuNet 多阈值 / DNN / Haar 多尺度），适配大图与户外照片。
+    返回 (x, y, w, h) 或 None。
+    """
+    if image_bgr is None or image_bgr.size == 0:
+        return None
+
+    work = image_bgr
+    h, w = image_bgr.shape[:2]
+    scale = 1.0
+    max_side = max(h, w)
+    if max_side > 1280:
+        scale = 1280.0 / max_side
+        work = cv2.resize(image_bgr, (int(w * scale), int(h * scale)))
+
+    def _to_orig(box):
+        x, y, bw, bh = map(int, box)
+        if scale != 1.0:
+            inv = 1.0 / scale
+            x, y, bw, bh = int(x * inv), int(y * inv), int(bw * inv), int(bh * inv)
+        return (x, y, bw, bh)
+
+    candidates = []
+
+    svc = _get_embedding_service()
+    if svc is not None and svc.has_detector():
+        for thr in (0.22, 0.30, 0.40, 0.50):
+            for det in svc.detect_faces_with_rows(work, conf_threshold=thr):
+                candidates.append(_to_orig(det['bbox']))
+            if candidates:
+                break
+
+    if not candidates:
+        try:
+            _init_dnn_face_detector()
+        except Exception:
+            pass
+        if _dnn_ready:
+            for thr in (0.45, 0.55, 0.65):
+                for box in _detect_faces_dnn(work, conf_threshold=thr):
+                    candidates.append(_to_orig(box))
+                if candidates:
+                    break
+
+    if not candidates and _init_cascades():
+        gray = cv2.cvtColor(work, cv2.COLOR_BGR2GRAY)
+        enhanced = _adaptive_preprocess(gray)
+        for scale_factor, min_neighbors, min_size in (
+            (1.05, 3, (24, 24)),
+            (1.08, 4, (28, 28)),
+            (1.12, 5, (32, 32)),
+            (1.18, 4, (40, 40)),
+        ):
+            raw = _cascade_face.detectMultiScale(
+                enhanced,
+                scaleFactor=scale_factor,
+                minNeighbors=min_neighbors,
+                minSize=min_size,
+                flags=cv2.CASCADE_SCALE_IMAGE,
+            )
+            if len(raw) > 0:
+                for b in raw:
+                    candidates.append(_to_orig(tuple(map(int, b))))
+                break
+
+    if not candidates:
+        return None
+
+    return max(candidates, key=lambda b: b[2] * b[3])
+
+
+def _enrollment_extract_sface(image_bgr, face_bbox):
+    """在已知人脸框上提取 SFace 特征（录入）。"""
+    svc = _get_embedding_service()
+    if svc is None or not svc.has_recognizer() or face_bbox is None:
+        return None
+    x, y, w, h = map(int, face_bbox)
+    result = svc.process_face(image_bgr, (x, y, w, h), landmarks=None)
+    if result is None or not result.embedding:
+        return None
+    q = svc.quality_to_dict(result.quality)
+    if not q.get('ok') and float(q.get('score', 0)) >= 0.25:
+        q['ok'] = True
+        q['reason'] = 'enroll_relaxed'
+    return {
+        'ok': q.get('ok', False),
+        'features': result.embedding,
+        'quality': q,
+        'faceBox': [x, y, w, h],
+        'method': 'yunet_sface',
+    }
+
+
+def _sface_extract_from_image_data(image_data: str):
+    image = decode_payload_bgr(image_data)
+    if image is None:
+        return None, None
+    svc = _get_embedding_service()
+    if svc is None or not svc.has_recognizer():
+        return None, image
+
+    enroll_thr = float(getattr(Config, 'FACE_ENROLL_YUNET_CONF', 0.35))
+    result = svc.extract_best_from_image(image, conf_threshold=enroll_thr)
+    if result is not None:
+        return result, image
+
+    face_bbox = _detect_faces_enrollment_robust(image)
+    if face_bbox is None:
+        return None, image
+
+    meta = _enrollment_extract_sface(image, face_bbox)
+    if meta is None:
+        return None, image
+
+    class _Wrap:
+        pass
+
+    w = _Wrap()
+    w.embedding = meta['features']
+    w.quality = type('Q', (), {
+        'is_good_quality': meta['quality'].get('ok', True),
+        'score': meta['quality'].get('score', 0.5),
+        'reason': meta['quality'].get('reason', 'ok'),
+        'blur_score': meta['quality'].get('blur', 0),
+        'brightness_score': meta['quality'].get('brightness', 0),
+        'contrast_score': meta['quality'].get('contrast', 0),
+        'pose_score': meta['quality'].get('pose', 0),
+        'size_score': meta['quality'].get('size', 0),
+    })()
+    w.face_box = tuple(meta['faceBox'])
+    return w, image
+
+
+def _auto_gamma(gray):
+    mean_val = float(np.mean(gray))
+    if mean_val <= 1e-6:
+        return gray
+    gamma = float(np.clip(np.log(128.0 / mean_val), 0.3, 3.0))
+    if abs(gamma - 1.0) < 0.08:
+        return gray
+    inv_gamma = 1.0 / gamma
+    lut = np.array([((i / 255.0) ** inv_gamma) * 255 for i in range(256)], dtype=np.uint8)
+    return cv2.LUT(gray, lut)
+
+
+def _adaptive_preprocess(gray):
+    if gray is None or gray.size == 0:
+        return gray
+    mean_val = float(np.mean(gray))
+    std_val = float(np.std(gray))
+    if mean_val < 60:
+        gray = _auto_gamma(gray)
+    elif mean_val > 200:
+        gray = _auto_gamma(gray)
+    clip_limit = 2.0
+    if std_val < 35:
+        clip_limit = 3.5
+    elif std_val < 50:
+        clip_limit = 2.8
+    clahe = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=(8, 8))
+    gray = clahe.apply(gray)
+    return gray
 
 
 def _resample_vector(vec, target_dim):
@@ -189,76 +533,81 @@ def _apply_temporal_single_person_stabilization(boxes):
     解决人物运动时单人被误检为多人：
     - 若上一帧稳定为单人，当前帧突然多框，则优先保留最接近历史轨迹的一个框。
     - 对保留框做轻量平滑，降低跳变。
+    - 使用线程锁保护全局状态访问
     """
     now = time.perf_counter()
-    last_box = _track_state['last_box']
-    last_boxes = _track_state.get('last_boxes', [])
-    last_count = _track_state['last_count']
-    last_ts = _track_state['last_ts']
 
-    if not boxes:
-        # Brief detector dropouts are common in classroom streams; keep last stable boxes
-        # for a short grace window to avoid oscillating 0/1 face results.
-        hold_window_sec = 1.05
-        if last_boxes and (now - last_ts) <= hold_window_sec:
+    with _state_lock:
+        last_box = _track_state['last_box']
+        last_boxes = _track_state.get('last_boxes', [])
+        last_count = _track_state['last_count']
+        last_ts = _track_state['last_ts']
+
+        if not boxes:
+            # Brief detector dropouts are common in classroom streams; keep last stable boxes
+            # for a short grace window to avoid oscillating 0/1 face results.
+            hold_window_sec = _calibration.get('hold_window_sec', 1.05)
+            if last_boxes and (now - last_ts) <= hold_window_sec:
+                _track_state['last_ts'] = now
+                _track_state['last_count'] = len(last_boxes)
+                _track_state['last_box'] = last_boxes[0] if len(last_boxes) == 1 else None
+                _track_state['last_boxes'] = last_boxes[:]
+                return last_boxes[:]
+
             _track_state['last_ts'] = now
-            _track_state['last_count'] = len(last_boxes)
-            _track_state['last_box'] = last_boxes[0] if len(last_boxes) == 1 else None
-            _track_state['last_boxes'] = last_boxes[:]
-            return last_boxes[:]
+            _track_state['last_count'] = 0
+            _track_state['last_box'] = None
+            _track_state['last_boxes'] = []
+            return boxes
+
+        # 历史有效窗口：1.2s 内认为是连续视频流
+        recent_window = _calibration.get('recent_window_sec', 1.2)
+        recent = (now - last_ts) < recent_window and last_box is not None
+
+        selected = boxes
+        if recent and last_count > 0 and len(boxes) > (last_count + 1):
+            def min_dist_to_last(b):
+                cx = b[0] + b[2] / 2.0
+                cy = b[1] + b[3] / 2.0
+                if not last_boxes:
+                    return 0.0
+                dists = []
+                for lb in last_boxes:
+                    lcx = lb[0] + lb[2] / 2.0
+                    lcy = lb[1] + lb[3] / 2.0
+                    dists.append(((cx - lcx) ** 2 + (cy - lcy) ** 2) ** 0.5)
+                return min(dists)
+
+            selected = sorted(boxes, key=min_dist_to_last)[:max(1, last_count)]
+
+        if recent and last_count == 1 and len(selected) > 1:
+            lcx = last_box[0] + last_box[2] / 2.0
+            lcy = last_box[1] + last_box[3] / 2.0
+
+            def score(b):
+                cx = b[0] + b[2] / 2.0
+                cy = b[1] + b[3] / 2.0
+                center_dist = ((cx - lcx) ** 2 + (cy - lcy) ** 2) ** 0.5
+                area_ratio = abs((b[2] * b[3]) - (last_box[2] * last_box[3])) / max(1.0, (last_box[2] * last_box[3]))
+                return center_dist + area_ratio * 80.0
+
+            best = min(boxes, key=score)
+            selected = [best]
+
+        # 单框平滑，减少轻微抖动
+        smooth_alpha = _calibration.get('smooth_alpha', 0.65)
+        if len(selected) == 1 and recent and last_box is not None:
+            cx = int(round(last_box[0] * (1 - smooth_alpha) + selected[0][0] * smooth_alpha))
+            cy = int(round(last_box[1] * (1 - smooth_alpha) + selected[0][1] * smooth_alpha))
+            cw = int(round(last_box[2] * (1 - smooth_alpha) + selected[0][2] * smooth_alpha))
+            ch = int(round(last_box[3] * (1 - smooth_alpha) + selected[0][3] * smooth_alpha))
+            selected = [(cx, cy, cw, ch)]
 
         _track_state['last_ts'] = now
-        _track_state['last_count'] = 0
-        _track_state['last_box'] = None
-        _track_state['last_boxes'] = []
-        return boxes
-
-    # 历史有效窗口：1.2s 内认为是连续视频流
-    recent = (now - last_ts) < 1.2 and last_box is not None
-
-    selected = boxes
-    if recent and last_count > 0 and len(boxes) > (last_count + 1):
-        def min_dist_to_last(b):
-            cx = b[0] + b[2] / 2.0
-            cy = b[1] + b[3] / 2.0
-            if not last_boxes:
-                return 0.0
-            dists = []
-            for lb in last_boxes:
-                lcx = lb[0] + lb[2] / 2.0
-                lcy = lb[1] + lb[3] / 2.0
-                dists.append(((cx - lcx) ** 2 + (cy - lcy) ** 2) ** 0.5)
-            return min(dists)
-
-        selected = sorted(boxes, key=min_dist_to_last)[:max(1, last_count)]
-
-    if recent and last_count == 1 and len(selected) > 1:
-        lcx = last_box[0] + last_box[2] / 2.0
-        lcy = last_box[1] + last_box[3] / 2.0
-
-        def score(b):
-            cx = b[0] + b[2] / 2.0
-            cy = b[1] + b[3] / 2.0
-            center_dist = ((cx - lcx) ** 2 + (cy - lcy) ** 2) ** 0.5
-            area_ratio = abs((b[2] * b[3]) - (last_box[2] * last_box[3])) / max(1.0, (last_box[2] * last_box[3]))
-            return center_dist + area_ratio * 80.0
-
-        best = min(boxes, key=score)
-        selected = [best]
-
-    # 单框平滑，减少轻微抖动
-    if len(selected) == 1 and recent and last_box is not None:
-        cx = int(round(last_box[0] * 0.35 + selected[0][0] * 0.65))
-        cy = int(round(last_box[1] * 0.35 + selected[0][1] * 0.65))
-        cw = int(round(last_box[2] * 0.35 + selected[0][2] * 0.65))
-        ch = int(round(last_box[3] * 0.35 + selected[0][3] * 0.65))
-        selected = [(cx, cy, cw, ch)]
-
-    _track_state['last_ts'] = now
-    _track_state['last_count'] = len(selected)
-    _track_state['last_box'] = selected[0] if len(selected) == 1 else None
-    _track_state['last_boxes'] = selected[:]
-    return selected
+        _track_state['last_count'] = len(selected)
+        _track_state['last_box'] = selected[0] if len(selected) == 1 else None
+        _track_state['last_boxes'] = selected[:]
+        return selected
 
 
 def _center(box):
@@ -296,14 +645,32 @@ def _match_track_id(bbox, now_ts):
     _state_tracker['next_id'] += 1
     tracks[tid] = {
         'bbox': bx,
-        'stable_state': None,
-        'history': [],
-        'attention_ema': None,
         'eye_history': [],
         'last_seen': now_ts,
         'identity_cache': None,
     }
     return tid
+
+
+def _monitor_state_mode(state_buf):
+    """众数；平局时优先当前（最新）帧的状态。"""
+    states = list(state_buf)
+    if not states:
+        return 'looking_forward'
+    counts = {}
+    for s in states:
+        counts[s] = counts.get(s, 0) + 1
+    best_c = max(counts.values())
+    cand = [s for s in counts if counts[s] == best_c]
+    if len(cand) == 1:
+        return cand[0]
+    last = states[-1]
+    if last in cand:
+        return last
+    for s in reversed(states):
+        if s in cand:
+            return s
+    return states[-1]
 
 
 def _stabilize_face_state(bbox, raw_state, raw_score, raw_eye_status, now_ts):
@@ -322,12 +689,22 @@ def _stabilize_face_state(bbox, raw_state, raw_score, raw_eye_status, now_ts):
     track['bbox'] = smooth_bbox
     track['last_seen'] = now_ts
 
-    history = track.get('history', [])
-    history.append(raw_state)
-    hist_max = int(getattr(Config, 'VISION_TRACK_STATE_HISTORY', 7))
-    if len(history) > hist_max:
-        history = history[-hist_max:]
-    track['history'] = history
+    win = max(1, int(getattr(Config, 'VISION_MONITOR_AGG_FRAMES', 3)))
+    sb = track.get('monitor_score_buf')
+    stb = track.get('monitor_state_buf')
+    if (
+        not isinstance(sb, deque) or sb.maxlen != win
+        or not isinstance(stb, deque) or stb.maxlen != win
+    ):
+        track['monitor_score_buf'] = deque(maxlen=win)
+        track['monitor_state_buf'] = deque(maxlen=win)
+        sb = track['monitor_score_buf']
+        stb = track['monitor_state_buf']
+    sb.append(float(raw_score))
+    stb.append(raw_state)
+
+    agg_score = sum(sb) / max(1, len(sb))
+    agg_state = _monitor_state_mode(stb)
 
     eye_history = track.get('eye_history', [])
     eye_history.append(raw_eye_status)
@@ -336,34 +713,10 @@ def _stabilize_face_state(bbox, raw_state, raw_score, raw_eye_status, now_ts):
         eye_history = eye_history[-eye_max:]
     track['eye_history'] = eye_history
 
-    stable_state = track.get('stable_state')
-    counts = {}
-    for s in history:
-        counts[s] = counts.get(s, 0) + 1
-    top_state = max(counts.keys(), key=lambda k: counts[k]) if counts else raw_state
-    top_count = counts.get(top_state, 0)
-
-    if stable_state is None:
-        stable_state = top_state
-    elif top_state != stable_state:
-        # 闭眼状态切换需要更快响应，其他姿态切换要求更高一致性
-        quick_states = {'eyes_closed_both', 'eyes_closed_single'}
-        switch_threshold = 2 if (top_state in quick_states or stable_state in quick_states) else 4
-        if top_count >= switch_threshold:
-            stable_state = top_state
-    track['stable_state'] = stable_state
-
-    prev_ema = track.get('attention_ema')
-    if prev_ema is None:
-        attention_ema = float(raw_score)
-    else:
-        attention_ema = prev_ema * 0.62 + float(raw_score) * 0.38
-    track['attention_ema'] = attention_ema
-
     stable_eye = raw_eye_status
-    if stable_state == 'eyes_closed_both':
+    if agg_state == 'eyes_closed_both':
         stable_eye = 'both_closed'
-    elif stable_state == 'eyes_closed_single':
+    elif agg_state == 'eyes_closed_single':
         stable_eye = 'single_closed'
     elif eye_history:
         stable_eye = max(set(eye_history), key=eye_history.count)
@@ -376,8 +729,8 @@ def _stabilize_face_state(bbox, raw_state, raw_score, raw_eye_status, now_ts):
 
     return {
         'bbox': smooth_bbox,
-        'state': stable_state,
-        'attention_score': round(attention_ema, 2),
+        'state': agg_state,
+        'attention_score': round(agg_score, 2),
         'eye_status': stable_eye,
         'track_id': tid,
     }
@@ -477,7 +830,6 @@ def _init_yolov10():
         try:
             model_path = weight
             if os.path.exists(weight):
-                # Avoid potential Unicode path issues in some runtime environments.
                 import shutil
                 import tempfile
                 tmp_model = os.path.join(tempfile.gettempdir(), 'yolov10n_runtime.pt')
@@ -488,7 +840,8 @@ def _init_yolov10():
             _yolo_ready = True
             logger.info(f"[YOLOv10] initialized with weights: {model_path}")
             return True
-        except Exception:
+        except Exception as e:
+            logger.warning(f"[YOLOv10] failed to load {weight}: {e}")
             continue
     _yolo_ready = False
     logger.warning("[YOLOv10] initialization failed; fallback to face-only mode")
@@ -593,6 +946,12 @@ def _analyze_pose_keypoints(image_bgr):
         xyxy = result.boxes.xyxy.cpu().numpy()
         confs = result.boxes.conf.cpu().numpy()
         kxy = result.keypoints.xy.cpu().numpy()  # [n, 17, 2]
+        kconf = None
+        try:
+            if getattr(result.keypoints, 'conf', None) is not None:
+                kconf = result.keypoints.conf.cpu().numpy()
+        except Exception:
+            kconf = None
         out = []
         for i in range(len(xyxy)):
             x1, y1, x2, y2 = xyxy[i]
@@ -601,7 +960,8 @@ def _analyze_pose_keypoints(image_bgr):
             out.append({
                 'bbox': box,
                 'confidence': float(confs[i]),
-                'keypoints': pts
+                'keypoints': pts,
+                'keypoint_confidences': kconf[i].tolist() if kconf is not None and i < len(kconf) else []
             })
         return {'ready': True, 'persons': out}
     except Exception as e:
@@ -622,42 +982,87 @@ def _merge_person_pose(persons, pose_persons):
                 best_iou = ov
                 best_pose = pp
         item = dict(p)
-        if best_pose is not None and best_iou >= 0.15:
+        min_iou = float(getattr(Config, 'VISION_POSE_PERSON_MATCH_MIN_IOU', 0.25))
+        if best_pose is not None and best_iou >= min_iou:
             item['keypoints'] = best_pose.get('keypoints', [])
+            item['keypoint_confidences'] = best_pose.get('keypoint_confidences', [])
             item['pose_confidence'] = best_pose.get('confidence', 0.0)
         else:
             item['keypoints'] = []
+            item['keypoint_confidences'] = []
             item['pose_confidence'] = 0.0
         merged.append(item)
     return merged
 
 
-def _pose_behavior_flags(person_bbox, keypoints):
+def _pose_behavior_flags(person_bbox, keypoints, keypoint_confidences=None, pose_confidence=0.0):
     if not keypoints or len(keypoints) < 11:
         return {
             'handRaised': False,
             'headDownPose': False,
             'headUpPose': False,
-            'turningHeadPose': False
+            'turningHeadPose': False,
+            'poseReliable': False,
         }
+    pose_min_conf = float(getattr(Config, 'VISION_POSE_MIN_CONFIDENCE', 0.3))
+    kp_min_conf = float(getattr(Config, 'VISION_POSE_KEYPOINT_MIN_CONFIDENCE', 0.35))
+    if float(pose_confidence or 0.0) < pose_min_conf:
+        return {
+            'handRaised': False,
+            'headDownPose': False,
+            'headUpPose': False,
+            'turningHeadPose': False,
+            'poseReliable': False,
+        }
+
+    def _kp_conf(i):
+        if not keypoint_confidences or i >= len(keypoint_confidences):
+            return 0.0
+        try:
+            return float(keypoint_confidences[i])
+        except Exception:
+            return 0.0
+
+    def _is_valid(i):
+        if i >= len(keypoints):
+            return False
+        pt = keypoints[i]
+        if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+            return False
+        return _kp_conf(i) >= kp_min_conf
+
     # COCO indices: nose=0, l_shoulder=5, r_shoulder=6, l_wrist=9, r_wrist=10
-    nose = keypoints[0]
-    ls = keypoints[5]
-    rs = keypoints[6]
-    lw = keypoints[9]
-    rw = keypoints[10]
+    nose = keypoints[0] if _is_valid(0) else None
+    ls = keypoints[5] if _is_valid(5) else None
+    rs = keypoints[6] if _is_valid(6) else None
+    lw = keypoints[9] if _is_valid(9) else None
+    rw = keypoints[10] if _is_valid(10) else None
+
+    if ls is None or rs is None:
+        return {
+            'handRaised': False,
+            'headDownPose': False,
+            'headUpPose': False,
+            'turningHeadPose': False,
+            'poseReliable': False,
+        }
 
     sh_y = (ls[1] + rs[1]) / 2.0
     sh_x = (ls[0] + rs[0]) / 2.0
-    hand_raised = (lw[1] < sh_y - 10) or (rw[1] < sh_y - 10)
-    head_down = nose[1] > sh_y + 10
-    head_up = nose[1] < sh_y - 18
-    turning = abs(nose[0] - sh_x) > 28
+    wrist_offset = float(getattr(Config, 'VISION_HAND_RAISE_WRIST_OFFSET_PX', 16.0))
+    left_raise = bool(lw is not None and lw[1] < sh_y - wrist_offset)
+    right_raise = bool(rw is not None and rw[1] < sh_y - wrist_offset)
+    hand_raised = left_raise or right_raise
+    head_down = bool(nose is not None and nose[1] > sh_y + 10)
+    head_up = bool(nose is not None and nose[1] < sh_y - 18)
+    turning = bool(nose is not None and abs(nose[0] - sh_x) > 28)
+    pose_reliable = bool((lw is not None or rw is not None) and ls is not None and rs is not None)
     return {
         'handRaised': bool(hand_raised),
         'headDownPose': bool(head_down),
         'headUpPose': bool(head_up),
-        'turningHeadPose': bool(turning)
+        'turningHeadPose': bool(turning),
+        'poseReliable': pose_reliable,
     }
 
 
@@ -668,18 +1073,26 @@ def _find_person_for_face(face_bbox, persons):
     fc = (fx + fw / 2.0, fy + fh / 2.0)
     best = None
     best_score = -1.0
+    max_center_dist_ratio = float(getattr(Config, 'VISION_POSE_FACE_PERSON_MAX_CENTER_DIST_RATIO', 0.42))
     for p in persons:
         px, py, pw, ph = p['bbox']
         contains = (px <= fc[0] <= px + pw) and (py <= fc[1] <= py + ph)
-        if not contains:
-            continue
         overlap = iou(face_bbox, p['bbox'])
-        if overlap > best_score:
-            best_score = overlap
+        person_center = (px + pw / 2.0, py + ph / 2.0)
+        center_dist = ((fc[0] - person_center[0]) ** 2 + (fc[1] - person_center[1]) ** 2) ** 0.5
+        norm = max(1.0, float(max(pw, ph)))
+        center_ratio = center_dist / norm
+        if not contains and overlap <= 0.0:
+            continue
+        if center_ratio > max_center_dist_ratio:
+            continue
+        score = overlap * 0.8 + max(0.0, 1.0 - center_ratio) * 0.2
+        if score > best_score:
+            best_score = score
             best = p
-    if best is not None:
+    if best is not None and best_score > 0.01:
         return best
-    return min(persons, key=lambda p: abs((p['bbox'][0] + p['bbox'][2] / 2.0) - fc[0]))
+    return None
 
 
 def _compute_motion_score(current_gray, prev_gray):
@@ -711,6 +1124,11 @@ def _parse_registered_templates(known_entry):
     vectors = []
     quality_weights = []
 
+    if isinstance(known_entry, (bytearray, memoryview)):
+        try:
+            known_entry = bytes(known_entry)
+        except Exception:
+            return vectors, quality_weights
     if isinstance(known_entry, bytes):
         try:
             known_entry = known_entry.decode('utf-8')
@@ -864,12 +1282,22 @@ def _stabilize_identity_for_track(track_id, candidate_student, candidate_confide
         float(_calibration.get('min_match_confidence', 0.06)),
         float(_calibration.get('live_face_conf_gate', 0.18))
     )
+    fast_boot = _in_fast_identity_bootstrap(now_ts)
+    if fast_boot:
+        vote_conf_gate = min(vote_conf_gate, 0.10)
     candidate_confident = bool(candidate_student) and float(candidate_confidence) >= vote_conf_gate
 
     if candidate_student:
         sid = str(candidate_student.get('id', ''))
         if sid:
-            votes[sid] = votes.get(sid, 0) + (2 if candidate_confidence >= 0.2 else 1)
+            if fast_boot and float(candidate_confidence) >= float(
+                getattr(Config, 'FACE_MONITOR_FAST_CONFIRM_CONF', 0.22)
+            ):
+                vote_weight = 2
+            else:
+                vote_weight = 2 if candidate_confidence >= 0.2 else (1 if candidate_confidence >= vote_conf_gate else 0)
+            if vote_weight > 0:
+                votes[sid] = votes.get(sid, 0) + vote_weight
     # decay old votes slowly
     for sid in list(votes.keys()):
         votes[sid] = max(0, votes[sid] - 0.2)
@@ -881,6 +1309,16 @@ def _stabilize_identity_for_track(track_id, candidate_student, candidate_confide
     lock_sec = float(_calibration.get('id_lock_sec', 2.2))
     confirm_votes = int(_calibration.get('id_confirm_min_votes', 2))
     switch_votes = int(_calibration.get('id_switch_min_votes', 3))
+    if fast_boot:
+        confirm_votes = 1
+        fast_conf = float(getattr(Config, 'FACE_MONITOR_FAST_CONFIRM_CONF', 0.22))
+        if (
+            confirmed is None
+            and candidate_student
+            and float(candidate_confidence) >= fast_conf
+        ):
+            confirmed = candidate_student
+            state['confirmed_ts'] = now_ts
 
     if confirmed is None:
         if candidate_student:
@@ -969,6 +1407,20 @@ def update_calibration(data: dict):
     return get_calibration()
 
 
+def _get_system_load():
+    now = time.perf_counter()
+    cache = _system_load_cache
+    if (now - cache['ts']) >= cache.get('interval_sec', 2.0):
+        try:
+            import psutil
+            cache['cpu'] = psutil.cpu_percent(interval=0.0)
+            cache['memory'] = psutil.virtual_memory().percent
+        except Exception:
+            pass
+        cache['ts'] = now
+    return cache['cpu'], cache['memory']
+
+
 def _apply_startup_calibration_profile():
     global _calibration_profile
     profile = str(getattr(Config, 'RECOG_CALIBRATION_PROFILE', 'classroom_mid')).strip()
@@ -1010,6 +1462,9 @@ def _update_behavior_context(track_id, state, face_bbox, person_bbox, image_bgr,
             'prev_write_gray': None,
             'prev_upper_gray': None,
             'last_seen': now_ts,
+            'hand_raise_true_streak': 0,
+            'hand_raise_false_streak': 0,
+            'hand_raise_latched': False,
         }
     b = tr['behavior']
     b['last_seen'] = now_ts
@@ -1047,17 +1502,32 @@ def _update_behavior_context(track_id, state, face_bbox, person_bbox, image_bgr,
 
     down_duration = (now_ts - b['down_start']) if b.get('down_start') is not None else 0.0
     writing_active = b['writing_ema'] >= 0.038
-    hand_raised_motion = (state in ('head_up', 'looking_forward')) and (b['upper_motion_ema'] >= 0.048)
+    motion_threshold = float(getattr(Config, 'VISION_HAND_RAISE_MOTION_EMA_THRESHOLD', 0.06))
+    pose_flags = pose_flags or {}
+    # Keep motion branch available when pose is temporarily unavailable under load.
+    hand_raised_motion = (state in ('head_up', 'looking_forward')) and (b['upper_motion_ema'] >= motion_threshold)
 
     fx, fy, fw, fh = face_bbox
     rel_face_h = fh / float(max(1, ph))
     rel_face_y = (fy + fh / 2.0 - py) / float(max(1, ph))
-    pose_flags = pose_flags or {}
     sleeping_on_desk = (state == 'head_down' and rel_face_h < 0.24 and rel_face_y > 0.6 and not writing_active)
     if pose_flags.get('headDownPose', False) and not writing_active and rel_face_y > 0.56:
         sleeping_on_desk = True
 
-    hand_raised = bool(hand_raised_motion or pose_flags.get('handRaised', False))
+    hand_raised_raw = bool(hand_raised_motion or pose_flags.get('handRaised', False))
+    confirm_frames = max(1, int(getattr(Config, 'VISION_HAND_RAISE_CONFIRM_FRAMES', 2)))
+    release_frames = max(1, int(getattr(Config, 'VISION_HAND_RAISE_RELEASE_FRAMES', 2)))
+    if hand_raised_raw:
+        b['hand_raise_true_streak'] = int(b.get('hand_raise_true_streak', 0)) + 1
+        b['hand_raise_false_streak'] = 0
+    else:
+        b['hand_raise_false_streak'] = int(b.get('hand_raise_false_streak', 0)) + 1
+        b['hand_raise_true_streak'] = 0
+    if b['hand_raise_true_streak'] >= confirm_frames:
+        b['hand_raise_latched'] = True
+    elif b['hand_raise_false_streak'] >= release_frames:
+        b['hand_raise_latched'] = False
+    hand_raised = bool(b.get('hand_raise_latched', False))
 
     if down_duration >= 30.0:
         if sleeping_on_desk and not writing_active:
@@ -1130,15 +1600,11 @@ def _detect_faces_dnn(image_bgr, conf_threshold=None):
 
     h, w = image_bgr.shape[:2]
 
-    # 性能优化：根据图像大小和负载动态调整输入尺寸
-    import psutil
-    cpu_percent = psutil.cpu_percent(interval=0.05)
+    cpu_percent, _ = _get_system_load()
     high_load = cpu_percent > 75
 
-    # 动态调整输入尺寸
     input_size = (240, 240) if high_load else (300, 300)
 
-    # 高负载时提高置信度阈值
     if high_load:
         conf_threshold = max(conf_threshold, 0.65)
 
@@ -1184,13 +1650,19 @@ def _detect_faces_dnn(image_bgr, conf_threshold=None):
 
 
 def _detect_faces_robust(image_bgr):
-    # 性能优化：根据图像大小动态调整检测参数
     h, w = image_bgr.shape[:2]
 
-    # 根据负载和图像大小调整检测精度
-    import psutil
-    cpu_percent = psutil.cpu_percent(interval=0.05)  # 更短的时间间隔
+    cpu_percent, _ = _get_system_load()
     high_load = cpu_percent > 75
+
+    # 优先 YuNet（与 SFace 录入/监控统一）；快速启动阶段即使高负载也强制 YuNet
+    if _use_sface_pipeline() and (not high_load or _in_fast_identity_bootstrap()):
+        yunet_boxes = []
+        for det in _yunet_detections_for_frame(image_bgr):
+            x, y, wb, hb = det['bbox']
+            yunet_boxes.append((int(x), int(y), int(wb), int(hb)))
+        if yunet_boxes:
+            return stabilize_face_boxes(yunet_boxes, image_bgr.shape)
 
     # 动态调整检测比例
     detect_scale = 1.0
@@ -1208,12 +1680,11 @@ def _detect_faces_robust(image_bgr):
 
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
 
-    # 高负载时跳过CLAHE增强
     if high_load:
-        enhanced = gray
-    else:
         clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
         enhanced = clahe.apply(gray)
+    else:
+        enhanced = _adaptive_preprocess(gray)
 
     work = enhanced
     if detect_scale < 1.0:
@@ -1257,48 +1728,90 @@ def _detect_faces_robust(image_bgr):
 
 def _init_cascades():
     global _cascade_face, _cascade_eye, _cascade_profile, _init_status
-    
+
+    # 快速检查，避免不必要的锁竞争
     if _init_status and _cascade_face is not None:
         return True
-    
-    import os, shutil, tempfile
-    
-    def _load(path):
-        c = cv2.CascadeClassifier(path)
-        return c if not c.empty() else None
-    
-    temp_dir = tempfile.gettempdir()
-    
-    face_path = os.path.join(temp_dir, 'hc_face.xml')
-    if os.path.exists(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'):
-        shutil.copy2(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml', face_path)
-    _cascade_face = _load(face_path)
-    
-    eye_path = os.path.join(temp_dir, 'hc_eye.xml')
-    if os.path.exists(cv2.data.haarcascades + 'haarcascade_eye.xml'):
-        shutil.copy2(cv2.data.haarcascades + 'haarcascade_eye.xml', eye_path)
-    _cascade_eye = _load(eye_path)
-    
-    profile_path = os.path.join(temp_dir, 'hc_profile.xml')
-    if os.path.exists(cv2.data.haarcascades + 'haarcascade_profileface.xml'):
-        shutil.copy2(cv2.data.haarcascades + 'haarcascade_profileface.xml', profile_path)
-    _cascade_profile = _load(profile_path)
-    
-    _init_status = (_cascade_face is not None)
-    _init_dnn_face_detector()
-    
-    if _init_status:
-        logger.info("[Init] ✅ 人脸检测器初始化成功")
-    else:
-        logger.error("[Init] ❌ 人脸检测器初始化失败")
-    
-    return _init_status
+
+    # 线程安全初始化
+    with _init_lock:
+        # 双重检查
+        if _init_status and _cascade_face is not None:
+            return True
+
+        # 验证必需模型文件（如果配置了）
+        if REQUIRED_MODELS:
+            try:
+                _validate_model_files()
+            except FileNotFoundError as e:
+                logger.error(f"[Init] 模型文件校验失败: {e}")
+                raise RuntimeError(f"缺少必需模型文件，服务无法启动: {e}")
+
+        import shutil, tempfile
+
+        def _load(path):
+            if not os.path.exists(path):
+                logger.warning(f"[Init] 模型文件不存在: {path}")
+                return None
+            c = cv2.CascadeClassifier(path)
+            if c.empty():
+                logger.warning(f"[Init] 模型文件加载失败: {path}")
+                return None
+            return c
+
+        temp_dir = tempfile.gettempdir()
+
+        # 检查OpenCV级联分类器模型文件
+        cascade_base = cv2.data.haarcascades
+        required_cascades = [
+            ('haarcascade_frontalface_default.xml', 'hc_face.xml', '_cascade_face'),
+            ('haarcascade_eye.xml', 'hc_eye.xml', '_cascade_eye'),
+            ('haarcascade_profileface.xml', 'hc_profile.xml', '_cascade_profile'),
+        ]
+
+        all_cascades_found = True
+        for src_name, dst_name, var_name in required_cascades:
+            src_path = os.path.join(cascade_base, src_name)
+            dst_path = os.path.join(temp_dir, dst_name)
+
+            if os.path.exists(src_path):
+                try:
+                    shutil.copy2(src_path, dst_path)
+                except Exception as e:
+                    logger.warning(f"[Init] 复制模型文件失败 {src_name}: {e}")
+
+            classifier = _load(dst_path)
+            if var_name == '_cascade_face':
+                _cascade_face = classifier
+            elif var_name == '_cascade_eye':
+                _cascade_eye = classifier
+            elif var_name == '_cascade_profile':
+                _cascade_profile = classifier
+
+            if classifier is None and var_name == '_cascade_face':
+                all_cascades_found = False
+
+        _init_status = all_cascades_found
+
+        # 初始化DNN检测器（可选）
+        try:
+            _init_dnn_face_detector()
+        except Exception as e:
+            logger.warning(f"[Init] DNN检测器初始化失败（非必需）: {e}")
+
+        if _init_status:
+            logger.info("[Init] ✅ 人脸检测器初始化成功")
+        else:
+            logger.error("[Init] ❌ 人脸检测器初始化失败：缺少必需模型文件")
+            raise RuntimeError("人脸检测器初始化失败：缺少必需模型文件 haarcascade_frontalface_default.xml")
+
+        return _init_status
 
 
 def detect_faces(image_data: str) -> list:
     """检测图像中的人脸"""
     
-    image = decode_base64_bgr(image_data)
+    image = decode_payload_bgr(image_data)
     if image is None:
         return []
     
@@ -1321,70 +1834,99 @@ def detect_faces(image_data: str) -> list:
     return result
 
 
+def _extract_lbp_histogram_features(face_roi_gray):
+    face_resized = cv2.resize(face_roi_gray, (128, 128))
+    lbp = _compute_lbp(face_resized)
+    num_bins = 59
+    cell_size = 16
+    h, w = lbp.shape
+    n_rows = h // cell_size
+    n_cols = w // cell_size
+    cells = lbp[:n_rows * cell_size, :n_cols * cell_size].reshape(n_rows, cell_size, n_cols, cell_size)
+    cells = cells.transpose(0, 2, 1, 3).reshape(-1, cell_size * cell_size)
+    hists = np.zeros((cells.shape[0], num_bins), dtype=np.float64)
+    for i in range(cells.shape[0]):
+        hist, _ = np.histogram(cells[i], bins=num_bins, range=(0, num_bins + 1))
+        hist = hist.astype(np.float64)
+        s = hist.sum()
+        if s > 0:
+            hist = hist / s
+        hists[i] = hist
+    return hists.flatten().tolist()
+
+
+def _compute_multi_angle_features(face_roi_gray):
+    base_feat = _extract_lbp_histogram_features(face_roi_gray)
+    augmented = []
+    h, w = face_roi_gray.shape
+    center = (w / 2.0, h / 2.0)
+    for angle in (-6.0, 6.0):
+        m = cv2.getRotationMatrix2D(center, angle, 1.0)
+        rotated = cv2.warpAffine(face_roi_gray, m, (w, h), borderMode=cv2.BORDER_REPLICATE)
+        rot_feat = _extract_lbp_histogram_features(rotated)
+        augmented.append(rot_feat)
+    if not augmented:
+        return base_feat
+    all_feats = [base_feat] + augmented
+    min_len = min(len(f) for f in all_feats)
+    trimmed = [f[:min_len] for f in all_feats]
+    avg_feat = np.mean(trimmed, axis=0).tolist()
+    return avg_feat
+
+
 def extract_face_features(image_data: str) -> list:
-    """提取人脸特征（用于录入）"""
-    
-    image = decode_base64_bgr(image_data)
+    """提取人脸特征（录入/比对）— 优先 YuNet + SFace 对齐后 embedding。"""
+
+    if _use_sface_pipeline():
+        result, _ = _sface_extract_from_image_data(image_data)
+        if result is not None and result.embedding:
+            return result.embedding
+        return None
+
+    return _extract_face_features_lbp_legacy(image_data)
+
+
+def _extract_face_features_lbp_legacy(image_data: str) -> list:
+    image = decode_payload_bgr(image_data)
     if image is None:
         return None
-    
+
     if not _init_cascades():
         return None
-    
+
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    
-    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-    enhanced = clahe.apply(gray)
-    
+    enhanced = _adaptive_preprocess(gray)
+
     faces = _cascade_face.detectMultiScale(
         enhanced,
         scaleFactor=1.05,
         minNeighbors=4,
         minSize=(35, 35)
     )
-    
+
     if len(faces) == 0:
         return None
-    
+
     x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
-    
+
     pad_w = int(w * 0.2)
     pad_h = int(h * 0.2)
-    
+
     x1 = max(0, x - pad_w)
     y1 = max(0, y - pad_h)
     x2 = min(gray.shape[1], x + w + pad_w)
     y2 = min(gray.shape[0], y + h + pad_h)
-    
-    face_roi = gray[y1:y2, x1:x2]
-    
-    face_resized = cv2.resize(face_roi, (128, 128))
-    
-    lbp = _compute_lbp(face_resized)
-    
-    num_bins = 59
-    cell_size = 16
-    h, w = lbp.shape
-    features = []
-    
-    for row in range(0, h - cell_size + 1, cell_size):
-        for col in range(0, w - cell_size + 1, cell_size):
-            cell = lbp[row:row+cell_size, col:col+cell_size]
-            hist, _ = np.histogram(cell.ravel(), bins=num_bins, range=(0, num_bins+1))
-            hist = hist.astype(np.float64)
-            hist_sum = hist.sum()
-            if hist_sum > 0:
-                hist = hist / hist_sum
-            features.extend(hist.tolist())
-    
+
+    face_roi = enhanced[y1:y2, x1:x2]
+    features = _compute_multi_angle_features(face_roi)
+
     target_dim = Config.FACE_EMBEDDING_DIMENSION
     if len(features) > target_dim:
         features = features[:target_dim]
     elif len(features) < target_dim:
         features.extend([0.0] * (target_dim - len(features)))
-    
+
     features = _normalize_vector(features)
-    # Fuse face texture feature with upper-body appearance feature to reduce wrong-person mismatch.
     context_vec = _extract_identity_context_feature(image, (x, y, w, h), target_dim)
     fused = []
     for i in range(target_dim):
@@ -1396,49 +1938,81 @@ def extract_face_features(image_data: str) -> list:
 
 
 def extract_face_features_with_meta(image_data: str) -> dict:
-    image = decode_base64_bgr(image_data)
+    """提取人脸特征（含元信息）— 录入增强检测 + SFace/LBP。"""
+    image = decode_payload_bgr(image_data)
     if image is None:
         return {'ok': False, 'error': 'decode_failed'}
+
+    if _use_sface_pipeline():
+        meta = _enrollment_extract_sface(image, _detect_faces_enrollment_robust(image))
+        if meta is not None and meta.get('features'):
+            return meta
+        result, _ = _sface_extract_from_image_data(image_data)
+        if result is not None and result.embedding:
+            svc = _get_embedding_service()
+            q = svc.quality_to_dict(result.quality) if svc else {'ok': True, 'score': 0.5}
+            if not q.get('ok') and float(q.get('score', 0)) >= 0.25:
+                q['ok'] = True
+            x, y, w, h = result.face_box
+            return {
+                'ok': q['ok'],
+                'features': result.embedding,
+                'quality': q,
+                'faceBox': [int(x), int(y), int(w), int(h)],
+                'method': 'yunet_sface',
+            }
+        svc = _get_embedding_service()
+        if svc and not svc.has_detector():
+            err = 'no_face_detector_model'
+        elif svc and not svc.has_recognizer():
+            err = 'no_face_recognizer_model'
+        else:
+            err = 'no_face'
+        return {'ok': False, 'error': err}
+
     if not _init_cascades():
         return {'ok': False, 'error': 'cascade_not_ready'}
 
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-    enhanced = clahe.apply(gray)
-    faces = _cascade_face.detectMultiScale(
-        enhanced,
-        scaleFactor=1.05,
-        minNeighbors=4,
-        minSize=(35, 35)
-    )
-    if len(faces) == 0:
+    face_bbox = _detect_faces_enrollment_robust(image)
+    if face_bbox is None:
         return {'ok': False, 'error': 'no_face'}
-    x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
+
+    x, y, w, h = face_bbox
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    enhanced = _adaptive_preprocess(gray)
     pad_w = int(w * 0.2)
     pad_h = int(h * 0.2)
     x1 = max(0, x - pad_w)
     y1 = max(0, y - pad_h)
     x2 = min(gray.shape[1], x + w + pad_w)
     y2 = min(gray.shape[0], y + h + pad_h)
-    face_roi = gray[y1:y2, x1:x2]
-
+    face_roi = enhanced[y1:y2, x1:x2]
     q = _evaluate_face_roi_quality(face_roi, image.shape, (x, y, w, h))
-    feat = extract_face_features(image_data)
-    if feat is None:
-        return {'ok': False, 'error': 'feature_failed', 'quality': q}
+    features = _compute_multi_angle_features(face_roi)
+    target_dim = Config.FACE_EMBEDDING_DIMENSION
+    if len(features) > target_dim:
+        features = features[:target_dim]
+    elif len(features) < target_dim:
+        features.extend([0.0] * (target_dim - len(features)))
+    feat = [round(float(v), 6) for v in _normalize_vector(features)]
     return {
         'ok': q['ok'],
         'features': feat,
         'quality': q,
-        'faceBox': [int(x), int(y), int(w), int(h)]
+        'faceBox': [int(x), int(y), int(w), int(h)],
+        'method': 'lbp_legacy',
     }
 
 
-def extract_face_features_from_roi(face_roi) -> list:
+def extract_face_features_from_roi(face_roi, image_bgr=None, face_bbox=None) -> list:
     """
-    从已裁剪的人脸 ROI 直接提取特征（不再做级联检测）。
-    用于实时监控：避免在裁剪图上二次 detect 导致特征提取失败。
+    实时监控特征提取：整帧 YuNet 匹配 + SFace alignCrop（与录入一致）。
     """
+    if image_bgr is not None and face_bbox is not None and _use_sface_pipeline():
+        result = _sface_extract_for_bbox(image_bgr, tuple(map(int, face_bbox)))
+        if result is not None and result.embedding:
+            return result.embedding
+
     if face_roi is None or getattr(face_roi, "size", 0) == 0:
         return None
 
@@ -1447,68 +2021,49 @@ def extract_face_features_from_roi(face_roi) -> list:
     else:
         gray = face_roi
 
-    # 与 extract_face_features 保持一致：直接 resize -> LBP -> hist 拼接 -> 归一化
-    face_resized = cv2.resize(gray, (128, 128))
-    lbp = _compute_lbp(face_resized)
-
-    num_bins = 59
-    cell_size = 16
-    h, w = lbp.shape
-    features = []
-
-    for row in range(0, h - cell_size + 1, cell_size):
-        for col in range(0, w - cell_size + 1, cell_size):
-            cell = lbp[row : row + cell_size, col : col + cell_size]
-            hist, _ = np.histogram(cell.ravel(), bins=num_bins, range=(0, num_bins + 1))
-            hist = hist.astype(np.float64)
-            hist_sum = hist.sum()
-            if hist_sum > 0:
-                hist = hist / hist_sum
-            features.extend(hist.tolist())
-
+    gray = _adaptive_preprocess(gray)
+    features = _extract_lbp_histogram_features(gray)
     target_dim = Config.FACE_EMBEDDING_DIMENSION
     if len(features) > target_dim:
         features = features[:target_dim]
     elif len(features) < target_dim:
         features.extend([0.0] * (target_dim - len(features)))
+    return [round(float(x), 6) for x in _normalize_vector(features)]
 
-    total = sum(features)
-    if total > 0:
-        features = [f / total for f in features]
 
-    return [round(float(x), 6) for x in features]
+_UNIFORM_PATTERNS = frozenset({
+    0, 1, 2, 3, 4, 6, 7, 8, 12, 14, 15, 16, 24, 28, 30, 31,
+    32, 48, 56, 60, 63, 64, 96, 112, 120, 126, 127, 128, 129,
+    131, 135, 143, 159, 191, 192, 193, 195, 199, 207, 223, 224,
+    225, 227, 231, 239, 240, 241, 243, 247, 248, 249, 251, 252,
+    253, 254, 255
+})
+_UNIFORM_LUT = np.full(256, 58, dtype=np.uint8)
+_next = 0
+for _p in sorted(_UNIFORM_PATTERNS):
+    _UNIFORM_LUT[_p] = _next
+    _next += 1
 
 
 def _compute_lbp(gray_img):
     h, w = gray_img.shape
+    if h < 3 or w < 3:
+        return np.zeros_like(gray_img, dtype=np.uint8)
+
+    center = gray_img[1:-1, 1:-1].astype(np.int16)
+
+    offsets = [
+        (-1, -1), (0, -1), (1, -1),
+        (-1,  0),          (1,  0),
+        (-1,  1), (0,  1), (1,  1)
+    ]
+    code = np.zeros((h - 2, w - 2), dtype=np.uint8)
+    for i, (dy, dx) in enumerate(offsets):
+        neighbor = gray_img[1 + dy : h - 1 + dy, 1 + dx : w - 1 + dx]
+        code |= ((neighbor >= center).astype(np.uint8) << i)
+
     lbp = np.zeros_like(gray_img, dtype=np.uint8)
-    
-    offsets = [(-1, -1), (0, -1), (1, -1),
-               (-1,  0),          (1,  0),
-               (-1,  1), (0,  1), (1,  1)]
-    
-    uniform_patterns = {
-        0, 1, 2, 3, 4, 6, 7, 8, 12, 14, 15, 16, 24, 28, 30, 31,
-        32, 48, 56, 60, 63, 64, 96, 112, 120, 126, 127, 128, 129,
-        131, 135, 143, 159, 191, 192, 193, 195, 199, 207, 223, 224,
-        225, 227, 231, 239, 240, 241, 243, 247, 248, 249, 251, 252,
-        253, 254, 255
-    }
-    uniform_map = {}
-    next_val = 0
-    for p in sorted(uniform_patterns):
-        uniform_map[p] = next_val
-        next_val += 1
-    
-    for y in range(1, h - 1):
-        for x in range(1, w - 1):
-            center = gray_img[y, x]
-            code = 0
-            for i, (dy, dx) in enumerate(offsets):
-                if gray_img[y + dy, x + dx] >= center:
-                    code |= (1 << i)
-            lbp[y, x] = uniform_map.get(code, 58)
-    
+    lbp[1:-1, 1:-1] = _UNIFORM_LUT[code]
     return lbp
 
 
@@ -1522,78 +2077,48 @@ def recognize_face(image_data: str, known_features_list: list) -> dict:
     return recognize_face_from_features(current_features, known_features_list)
 
 
-def process_frame_for_monitoring(image_base64: str, students_data: list = None) -> dict:
+def process_frame_for_monitoring(image_base64, students_data: list = None, monitor_session_id=None) -> dict:
     """
     处理监控帧 - 完整的人物识别与状态分析
     返回每个检测到的人物的: 姓名、状态、专注度、跟踪框
     优化版本：根据配置动态调整处理精度
     """
+    _ensure_monitor_session(monitor_session_id)
 
     frame_start = time.perf_counter()
 
-    # 帧跳过机制：高负载时跳过部分帧以维持FPS
-    current_time = time.perf_counter()
-    if hasattr(process_frame_for_monitoring, 'last_frame_time'):
-        time_since_last = current_time - process_frame_for_monitoring.last_frame_time
-        min_interval = 1.0 / Config.VISION_TARGET_FPS
+    process_frame_for_monitoring.last_frame_time = time.perf_counter()
 
-        # 高负载时增加跳过概率
-        import psutil
-        cpu_percent = psutil.cpu_percent(interval=0.05)
-        high_load = cpu_percent > Config.VISION_HIGH_LOAD_CPU_THRESHOLD
+    cpu_percent, memory_percent = _get_system_load()
 
-        if high_load and time_since_last < min_interval * 0.7:
-            # 高负载且帧率过高时，返回缓存的结果或简化处理
-            if hasattr(process_frame_for_monitoring, 'last_result'):
-                cached_result = process_frame_for_monitoring.last_result.copy()
-                cached_result['processingTimeMs'] = round((time.perf_counter() - frame_start) * 1000, 1)
-                cached_result['skippedFrame'] = True
-                cached_result['fpsOptimization'] = 'high_load_skip'
-                return cached_result
-
-    process_frame_for_monitoring.last_frame_time = current_time
-
-    # 性能优化：根据系统负载动态调整处理精度
-    import psutil
-    cpu_percent = psutil.cpu_percent(interval=0.1)
-    memory_percent = psutil.virtual_memory().percent
-
-    # 使用配置文件中的阈值
     high_load = (cpu_percent > Config.VISION_HIGH_LOAD_CPU_THRESHOLD or
                  memory_percent > Config.VISION_HIGH_LOAD_MEMORY_THRESHOLD)
     medium_load = (cpu_percent > Config.VISION_MEDIUM_LOAD_CPU_THRESHOLD or
                    memory_percent > Config.VISION_MEDIUM_LOAD_MEMORY_THRESHOLD)
 
-    # 动态调整YOLO配置
+    yolo_imgsz = Config.VISION_YOLO_IMGSZ
+    yolo_conf = Config.VISION_YOLO_CONF
+    pose_imgsz = Config.VISION_POSE_IMGSZ
+    pose_conf = Config.VISION_POSE_CONF
     if high_load:
-        # 高性能模式：降低精度以提高FPS
-        Config.VISION_YOLO_CONF = 0.35
-        Config.VISION_YOLO_IMGSZ = 640
-        Config.VISION_POSE_CONF = 0.35
-        Config.VISION_POSE_IMGSZ = 640
+        yolo_conf = 0.35
+        yolo_imgsz = 640
+        pose_conf = 0.35
+        pose_imgsz = 640
     elif medium_load:
-        # 平衡模式
-        Config.VISION_YOLO_CONF = 0.25
-        Config.VISION_YOLO_IMGSZ = 800
-        Config.VISION_POSE_CONF = 0.25
-        Config.VISION_POSE_IMGSZ = 800
+        yolo_conf = 0.25
+        yolo_imgsz = 800
+        pose_conf = 0.25
+        pose_imgsz = 800
 
     default_stats = {
         'headDownRate': 0.0,
         'headUpRate': 0.0,
         'eyesClosedRate': 0.0,
         'turningHeadRate': 0.0,
-        'classroomStats': {
-            'windowSec': _classroom_stats_window.get('window_sec', 5.0),
-            'headDownRate': 0.0,
-            'headUpRate': 0.0,
-            'eyesClosedRate': 0.0,
-            'turningHeadRate': 0.0,
-            'sampleCount': 0,
-        },
     }
 
-    image = decode_base64_bgr(image_base64)
+    image = decode_payload_bgr(image_base64)
     if image is None:
         return {
             'faces': [],
@@ -1603,6 +2128,8 @@ def process_frame_for_monitoring(image_base64: str, students_data: list = None) 
             'processingTimeMs': 0,
             **default_stats
         }
+
+    _clear_yunet_frame_cache()
 
     if not _init_cascades():
         logger.warning("[Monitor] 级联分类器未初始化，尝试重新初始化...")
@@ -1656,6 +2183,11 @@ def process_frame_for_monitoring(image_base64: str, students_data: list = None) 
             feat = stu.get('face_features')
             if not feat:
                 continue
+            if isinstance(feat, (bytearray, memoryview)):
+                try:
+                    feat = bytes(feat)
+                except Exception:
+                    continue
             if isinstance(feat, bytes):
                 try:
                     feat = feat.decode('utf-8')
@@ -1679,15 +2211,31 @@ def process_frame_for_monitoring(image_base64: str, students_data: list = None) 
             for sid in list(_student_spatial_anchor.keys()):
                 if sid not in valid_ids:
                     _student_spatial_anchor.pop(sid, None)
+    _debug_log('monitor_students_templates_ready', {
+        'studentsDataCount': len(students_data or []),
+        'knownFeaturesCount': len(known_features_list),
+        'knownStudentInfoCount': len(known_students_info),
+        'reidBankCount': len(_student_reid_bank),
+        'spatialAnchorCount': len(_student_spatial_anchor),
+    }, 'H1')
     
     results = []
     total_attention = 0
     high_count = medium_count = low_count = 0
-    hand_raise_count = 0
-    writing_count = 0
-    long_head_down_count = 0
     
     now_ts = time.perf_counter()
+    frame_no = int(getattr(process_frame_for_monitoring, 'frame_no', 0)) + 1
+    process_frame_for_monitoring.frame_no = frame_no
+    fast_boot = _in_fast_identity_bootstrap(now_ts)
+    # 开监控前 3s：每帧都做身份识别，尽快显示姓名
+    if fast_boot:
+        recog_stride = max(1, int(getattr(Config, 'FACE_MONITOR_RECOG_STRIDE_BOOTSTRAP', 1)))
+    elif high_load:
+        recog_stride = 4
+    elif medium_load:
+        recog_stride = 3
+    else:
+        recog_stride = 2
     for face_box in faces:
         x, y, w, h = face_box['x'], face_box['y'], face_box['width'], face_box['height']
         pad_w = int(w * 0.2)
@@ -1701,19 +2249,31 @@ def process_frame_for_monitoring(image_base64: str, students_data: list = None) 
         face_gray_q = cv2.cvtColor(face_region, cv2.COLOR_BGR2GRAY) if len(face_region.shape) == 3 else face_region
         face_blur = float(cv2.Laplacian(face_gray_q, cv2.CV_64F).var()) if face_gray_q.size > 0 else 0.0
         face_area_ratio = float((w * h) / max(1.0, image.shape[0] * image.shape[1]))
-        allow_identity_match = (
-            face_blur >= float(_calibration.get('min_face_blur', 65.0)) and
-            face_area_ratio >= float(_calibration.get('min_face_area_ratio', 0.0045))
-        )
+        blur_thr = float(_calibration.get('min_face_blur', 65.0))
+        area_thr = float(_calibration.get('min_face_area_ratio', 0.0045))
+        if fast_boot:
+            blur_thr *= 0.72
+            area_thr *= 0.75
+        else:
+            # 监控中低头/写字时拉普拉斯模糊度常偏低，略放宽以免无法比对
+            blur_thr = min(blur_thr, 48.0)
+        allow_identity_match = (face_blur >= blur_thr and face_area_ratio >= area_thr)
+        identity_reject_reasons = []
+        if not known_features_list:
+            identity_reject_reasons.append('template_missing')
+        if face_blur < float(_calibration.get('min_face_blur', 65.0)):
+            identity_reject_reasons.append('low_blur')
+        if face_area_ratio < float(_calibration.get('min_face_area_ratio', 0.0045)):
+            identity_reject_reasons.append('small_face')
         
         attention_result = analyze_attention_state(
             face_region, image, face_box, cascade_eye=_cascade_eye
         )
+        raw_state = attention_result['state']
         attention_score = attention_result['attentionScore']
-        state = attention_result['state']
         stable = _stabilize_face_state(
             (x, y, w, h),
-            state,
+            raw_state,
             attention_score,
             attention_result.get('eyeStatus', 'open'),
             now_ts
@@ -1724,24 +2284,52 @@ def process_frame_for_monitoring(image_base64: str, students_data: list = None) 
         person_match = _find_person_for_face((sx, sy, sw, sh), scene_persons)
         pose_flags = _pose_behavior_flags(
             person_match['bbox'] if person_match else (sx, sy, sw, sh),
-            person_match.get('keypoints', []) if person_match else []
+            person_match.get('keypoints', []) if person_match else [],
+            keypoint_confidences=person_match.get('keypoint_confidences', []) if person_match else [],
+            pose_confidence=person_match.get('pose_confidence', 0.0) if person_match else 0.0,
         )
         behavior_ctx = _update_behavior_context(
             stable.get('track_id'),
-            state,
+            raw_state,
             (sx, sy, sw, sh),
             person_match['bbox'] if person_match else None,
             image,
             now_ts,
             pose_flags=pose_flags
         )
-        if behavior_ctx.get('handRaised'):
-            hand_raise_count += 1
-        if behavior_ctx.get('writingActive'):
-            writing_count += 1
-        if behavior_ctx.get('headDownDurationSec', 0.0) >= 30:
-            long_head_down_count += 1
-        
+
+        attention_source = 'heuristic'
+        behavior_cls = None
+        behavior_cls_conf = None
+        track_id = stable.get('track_id')
+        if track_id is not None and _attn_cls.is_enabled():
+            person_bbox_tuple = tuple(person_match['bbox']) if person_match else None
+            cls_result = _attn_cls.classify_track_roi(
+                image,
+                int(track_id),
+                (sx, sy, sw, sh),
+                person_bbox_tuple,
+                now_ts,
+                writing_active=bool(behavior_ctx.get('writingActive')),
+                sleeping_on_desk=bool(behavior_ctx.get('sleepingOnDesk')),
+                hand_raised=bool(behavior_ctx.get('handRaised')),
+                high_load=high_load,
+                frame_no=frame_no,
+            )
+            if cls_result:
+                blend = float(getattr(Config, 'ATTENTION_CLS_BLEND_WEIGHT', 1.0))
+                blend = max(0.0, min(1.0, blend))
+                cls_score = float(cls_result['attention_score'])
+                attention_score = round(
+                    blend * cls_score + (1.0 - blend) * float(attention_score),
+                    2,
+                )
+                if blend >= 0.5:
+                    state = cls_result.get('state_type', state)
+                behavior_cls = cls_result.get('behavior_cls')
+                behavior_cls_conf = cls_result.get('behavior_cls_conf')
+                attention_source = cls_result.get('attention_source', 'classifier')
+
         if attention_score >= 7.0:
             level = 'high'
             high_count += 1
@@ -1769,27 +2357,55 @@ def process_frame_for_monitoring(image_base64: str, students_data: list = None) 
             rx2 = min(image.shape[1], x + w + pad_w)
             ry2 = min(image.shape[0], y + h + pad_h)
 
-            recog_roi = image[ry1:ry2, rx1:rx2]
-            current_features = extract_face_features_from_roi(recog_roi)
-            recog_result = recognize_face_from_features(current_features, known_features_list)
-            
-            if recog_result.get('matched') and recog_result.get('matchIndex', -1) >= 0:
-                mi = recog_result['matchIndex']
-                if mi < len(known_students_info):
-                    candidate_student = known_students_info[mi]
-                    candidate_conf = float(recog_result.get('confidence', 0.0))
-                    face_recog_id = str(candidate_student.get('id', ''))
-                    tr = _state_tracker['tracks'].get(track_id) if track_id is not None else None
-                    if tr is not None and candidate_conf >= float(_calibration.get('live_face_conf_gate', 0.18)):
-                        tr['identity_cache'] = {
-                            'student': candidate_student,
-                            'ts': now_ts,
-                            'distance': recog_result.get('distance'),
-                            'confidence': recog_result.get('confidence', 0.0),
-                        }
-                        if person_match is not None and candidate_conf >= float(_calibration.get('reid_update_min_conf', 0.18)):
-                            tr['reid_embedding'] = _extract_reid_embedding(image, person_match['bbox'])
-                            _update_student_reid_bank(candidate_student['id'], tr['reid_embedding'])
+            tr = _state_tracker['tracks'].get(track_id) if track_id is not None else None
+            cache = tr.get('identity_cache') if tr else None
+            cache_keep = float(_calibration.get('cache_keep_sec', 4.5))
+            has_fresh_cache = bool(cache and (now_ts - cache.get('ts', 0.0)) <= cache_keep)
+            do_full_recognition = (
+                fast_boot
+                or (frame_no % recog_stride == 0)
+                or (not has_fresh_cache)
+            )
+
+            if do_full_recognition:
+                recog_roi = image[ry1:ry2, rx1:rx2]
+                current_features = extract_face_features_from_roi(recog_roi, image, (x, y, w, h))
+                recog_result = recognize_face_from_features(current_features, known_features_list)
+
+                if recog_result.get('matched') and recog_result.get('matchIndex', -1) >= 0:
+                    mi = recog_result['matchIndex']
+                    if mi < len(known_students_info):
+                        candidate_student = known_students_info[mi]
+                        candidate_conf = float(recog_result.get('confidence', 0.0))
+                        face_recog_id = str(candidate_student.get('id', ''))
+                        live_gate = float(_calibration.get('live_face_conf_gate', 0.18))
+                        if fast_boot:
+                            live_gate = min(live_gate, 0.12)
+                        if tr is not None and candidate_conf >= live_gate:
+                            tr['identity_cache'] = {
+                                'student': candidate_student,
+                                'ts': now_ts,
+                                'distance': recog_result.get('distance'),
+                                'confidence': recog_result.get('confidence', 0.0),
+                            }
+                            if person_match is not None and candidate_conf >= float(_calibration.get('reid_update_min_conf', 0.18)):
+                                tr['reid_embedding'] = _extract_reid_embedding(image, person_match['bbox'])
+                                _update_student_reid_bank(candidate_student['id'], tr['reid_embedding'])
+                else:
+                    reject_reason = str(recog_result.get('rejectReason') or '')
+                    if reject_reason:
+                        identity_reject_reasons.append(reject_reason)
+                _debug_log('monitor_face_recognition_attempt', {
+                    'frameNo': frame_no,
+                    'trackId': track_id,
+                    'allowIdentityMatch': bool(allow_identity_match),
+                    'doFullRecognition': bool(do_full_recognition),
+                    'faceMatched': bool(recog_result.get('matched')),
+                    'matchIndex': int(recog_result.get('matchIndex', -1)),
+                    'distance': recog_result.get('distance'),
+                    'distanceMargin': recog_result.get('distanceMargin'),
+                    'confidence': recog_result.get('confidence'),
+                }, 'H2')
 
         if track_id is not None:
             tr = _state_tracker['tracks'].get(track_id)
@@ -1822,8 +2438,28 @@ def process_frame_for_monitoring(image_base64: str, students_data: list = None) 
                 and reid_id is not None
                 and face_recog_id != reid_id
             ):
-                candidate_student = None
-                candidate_conf = 0.0
+                conflict_state = tr.get('identity_conflict') if tr else None
+                if not isinstance(conflict_state, dict):
+                    conflict_state = {'streak': 0}
+                conflict_state['streak'] = int(conflict_state.get('streak', 0)) + 1
+                if tr is not None:
+                    tr['identity_conflict'] = conflict_state
+                _debug_log('monitor_face_reid_conflict_drop', {
+                    'frameNo': frame_no,
+                    'trackId': track_id,
+                    'faceRecogId': face_recog_id,
+                    'reidId': reid_id,
+                    'candidateConfBeforeDrop': round(float(candidate_conf), 4),
+                    'conflictStreak': int(conflict_state.get('streak', 1)),
+                }, 'H3')
+                identity_reject_reasons.append('reid_conflict')
+                # Soften one-shot rejection: degrade confidence first, only drop after repeated conflicts.
+                candidate_conf *= 0.45
+                if int(conflict_state.get('streak', 1)) >= 3 or candidate_conf < 0.06:
+                    candidate_student = None
+                    candidate_conf = 0.0
+            elif tr is not None and isinstance(tr.get('identity_conflict'), dict):
+                tr['identity_conflict']['streak'] = 0
             student_info = _stabilize_identity_for_track(
                 track_id,
                 candidate_student,
@@ -1831,12 +2467,27 @@ def process_frame_for_monitoring(image_base64: str, students_data: list = None) 
                 now_ts,
                 face_bbox=(sx, sy, sw, sh),
                 image_shape=image.shape,
-                current_state=state
+                current_state=raw_state
             )
             is_registered = student_info is not None
         else:
             student_info = candidate_student
             is_registered = student_info is not None
+        if student_info is None and len(identity_reject_reasons) == 0:
+            identity_reject_reasons.append('unknown')
+        _debug_log('monitor_face_identity_decision', {
+            'frameNo': frame_no,
+            'trackId': track_id,
+            'allowIdentityMatch': bool(allow_identity_match),
+            'isRegistered': bool(is_registered),
+            'hasMatchedStudent': bool(student_info is not None),
+            'faceBlur': round(float(face_blur), 2),
+            'faceAreaRatio': round(float(face_area_ratio), 6),
+            'faceRecogId': face_recog_id,
+            'reidId': reid_id,
+            'candidateConf': round(float(candidate_conf), 4),
+            'rejectReasons': identity_reject_reasons,
+        }, 'H4')
         
         if is_registered and student_info:
             matched_student = {
@@ -1846,6 +2497,18 @@ def process_frame_for_monitoring(image_base64: str, students_data: list = None) 
             }
         else:
             matched_student = None
+
+        identity_match_source = 'none'
+        if matched_student:
+            sid = str(matched_student['id'])
+            fr = str(face_recog_id) if face_recog_id is not None else ''
+            rid = str(reid_id) if reid_id is not None else ''
+            if fr == sid:
+                identity_match_source = 'face'
+            elif rid == sid:
+                identity_match_source = 'reid'
+            else:
+                identity_match_source = 'cache'
 
         expression_map = {
             'looking_forward': 'neutral',
@@ -1867,6 +2530,12 @@ def process_frame_for_monitoring(image_base64: str, students_data: list = None) 
             'eyes_closed_single': 'sitting_upright',
             'talking': 'sitting_upright',
         }
+        if behavior_cls and attention_source.startswith('classifier'):
+            expression_type = _attn_cls.CLASS_TO_EXPRESSION.get(behavior_cls, expression_map.get(state, 'neutral'))
+            posture_type = _attn_cls.CLASS_TO_POSTURE.get(behavior_cls, posture_map.get(state, 'sitting_upright'))
+        else:
+            expression_type = expression_map.get(state, 'neutral')
+            posture_type = posture_map.get(state, 'sitting_upright')
 
         _kp = person_match.get('keypoints', []) if person_match else []
         _pitch, _yaw, _roll = estimate_head_pose_degrees(_kp)
@@ -1880,9 +2549,13 @@ def process_frame_for_monitoring(image_base64: str, students_data: list = None) 
             'eye_status': stable.get('eye_status', attention_result.get('eyeStatus', 'open')),
             'eye_count': attention_result.get('eyeCount', 0),
             'track_id': stable.get('track_id'),
-            'expression_type': expression_map.get(state, 'neutral'),
-            'posture_type': posture_map.get(state, 'sitting_upright'),
+            'expression_type': expression_type,
+            'posture_type': posture_type,
+            'behavior_cls': behavior_cls,
+            'behavior_cls_conf': behavior_cls_conf,
+            'attention_source': attention_source,
             'matched_student': matched_student,
+            'identity_match_source': identity_match_source,
             'behavior': behavior_ctx,
             'person_bbox': person_match['bbox'] if person_match else None,
             'pose_keypoints': _kp,
@@ -1894,17 +2567,16 @@ def process_frame_for_monitoring(image_base64: str, students_data: list = None) 
                 'allow_match': bool(allow_identity_match),
                 'face_blur': round(face_blur, 2),
                 'face_area_ratio': round(face_area_ratio, 6),
+                'reject_reasons': identity_reject_reasons,
             }
         })
     
+    _attn_cls.prune_stale_fusion_buffers(now_ts)
+
     total = len(results) if results else 1
     elapsed_ms = (time.perf_counter() - frame_start) * 1000
     frame_rates = _compute_frame_classroom_rates(results)
-    classroom_stats = _update_classroom_stats_window(frame_rates, now_ts)
-    down_up_ratio = round(
-        frame_rates['head_down_rate'] / max(1.0, frame_rates['head_up_rate']),
-        3
-    )
+    _update_classroom_stats_window(frame_rates, now_ts)
     
     result = {
         'faces': results[:Config.VISION_MAX_FACES_PER_FRAME],  # 限制每帧最大人脸数
@@ -1917,17 +2589,10 @@ def process_frame_for_monitoring(image_base64: str, students_data: list = None) 
         'headUpRate': frame_rates['head_up_rate'],
         'eyesClosedRate': frame_rates['eyes_closed_rate'],
         'turningHeadRate': frame_rates['turning_head_rate'],
-        'classroomStats': classroom_stats,
-        'headDownHeadUpRatio': down_up_ratio,
-        'handRaiseRate': round(hand_raise_count / total * 100, 1) if results else 0.0,
-        'writingRate': round(writing_count / total * 100, 1) if results else 0.0,
-        'longHeadDownRate': round(long_head_down_count / total * 100, 1) if results else 0.0,
-        'yoloReady': bool(scene_info.get('ready', False)),
-        'poseReady': bool(pose_info.get('ready', False)),
-        'personDetections': len(scene_persons),
         'processingTimeMs': round(elapsed_ms, 1),
         'fpsOptimization': 'normal',
-        'skippedFrame': False
+        'skippedFrame': False,
+        'attentionClassifier': _attn_cls.get_status(),
     }
 
     # 缓存结果用于可能的帧跳过
@@ -1936,60 +2601,173 @@ def process_frame_for_monitoring(image_base64: str, students_data: list = None) 
     return result
 
 
+def _recognition_threshold_for_dim(feature_dim: int) -> float:
+    """
+    SFace 128D 应使用约 0.40 的余弦距离阈值。
+    若 .env 仍保留旧 LBP 的 0.85，自动纠正，避免「距离总通过、区分度总失败」。
+    """
+    cfg_thr = float(getattr(Config, 'FACE_RECOGNITION_THRESHOLD', 0.40))
+    if feature_dim <= 256:
+        if cfg_thr > 0.55:
+            return 0.42
+        return max(0.30, min(0.55, cfg_thr))
+    return cfg_thr if cfg_thr >= 0.50 else 0.85
+
+
 def recognize_face_from_features(current_features, known_features_list: list) -> dict:
     """
     使用已提取的人脸特征向量进行比对（不再触发级联检测）。
+    对 L2 归一化向量使用余弦距离，比欧氏距离更稳定。
+    多模板取最佳匹配，加权质量分数。
     """
     if current_features is None:
         return {'matched': False, 'error': '未检测到人脸'}
 
+    cur_arr = np.array(current_features, dtype=np.float32)
+    cur_norm = float(np.linalg.norm(cur_arr))
+    if cur_norm <= 1e-8:
+        return {'matched': False, 'error': '零向量'}
+    cur_normed = cur_arr / cur_norm
+    feat_dim = int(len(cur_normed))
+
+    gallery_dim = None
+    for known in known_features_list:
+        vecs, _ = _parse_registered_templates(known)
+        if vecs and len(vecs[0]) > 0:
+            gallery_dim = len(vecs[0])
+            break
+    if gallery_dim is not None and abs(gallery_dim - feat_dim) > 64:
+        return {
+            'matched': False,
+            'rejectReason': 'feature_version_mismatch',
+            'error': f'特征维度不一致(库{gallery_dim} vs 当前{feat_dim})，请重新录入人脸',
+            'features': current_features,
+        }
+
     best_match = -1
-    best_distance = float('inf')
-    second_distance = float('inf')
+    best_sim = -1.0
+    second_sim = -1.0
 
     for idx, known in enumerate(known_features_list):
         template_vectors, quality_weights = _parse_registered_templates(known)
         if len(template_vectors) == 0:
             continue
 
-        cand_best = float('inf')
+        cand_best_sim = -1.0
         for i, known_vec in enumerate(template_vectors):
-            min_len = min(len(current_features), len(known_vec))
-            if min_len <= 0:
+            k_arr = np.array(known_vec, dtype=np.float32)
+            k_norm = float(np.linalg.norm(k_arr))
+            if k_norm <= 1e-8:
                 continue
-            raw_dist = float(
-                np.linalg.norm(
-                    np.array(current_features[:min_len]) - np.array(known_vec[:min_len])
-                )
-            )
-            # Better templates (higher quality) get slightly stronger voting power.
+            k_normed = k_arr / k_norm
+            min_len = min(len(cur_normed), len(k_normed))
+            sim = float(np.dot(cur_normed[:min_len], k_normed[:min_len]))
             q = quality_weights[i] if i < len(quality_weights) else 1.0
-            weighted_dist = raw_dist / max(0.75, (0.85 + 0.15 * q))
-            if weighted_dist < cand_best:
-                cand_best = weighted_dist
+            weighted_sim = sim * max(0.75, (0.85 + 0.15 * q))
+            if weighted_sim > cand_best_sim:
+                cand_best_sim = weighted_sim
 
-        if cand_best < best_distance:
-            second_distance = best_distance
-            best_distance = cand_best
+        if cand_best_sim > best_sim:
+            second_sim = best_sim
+            best_sim = cand_best_sim
             best_match = idx
-        elif cand_best < second_distance:
-            second_distance = cand_best
+        elif cand_best_sim > second_sim:
+            second_sim = cand_best_sim
 
-    threshold = Config.FACE_RECOGNITION_THRESHOLD
-    margin = second_distance - best_distance if second_distance < float('inf') else 1.0
-    # Stricter anti-misrecognition: require both threshold pass and enough gap from second-best.
-    min_margin = max(0.035, threshold * 0.08)
+    best_distance = 1.0 - best_sim
+    second_distance = 1.0 - second_sim if second_sim >= 0 else float('inf')
+    margin = best_sim - second_sim if second_sim >= 0 else 1.0
+    distance_gap = (
+        float(second_distance - best_distance)
+        if second_distance < float('inf')
+        else 1.0
+    )
+
+    threshold = _recognition_threshold_for_dim(feat_dim)
+    gallery_size = max(1, len(known_features_list))
+    small_gallery_size = int(getattr(Config, 'FACE_RECOGNITION_SMALL_GALLERY_SIZE', 8))
+    is_small_gallery = gallery_size <= max(1, small_gallery_size)
+    # Small galleries (e.g., 2 enrolled students) naturally produce smaller top-2 gaps.
+    # Avoid over-strict fixed margin causing all matches to be rejected as "unknown".
+    margin_scale = float(
+        getattr(
+            Config,
+            'FACE_RECOGNITION_MARGIN_SCALE_SMALL_GALLERY' if is_small_gallery else 'FACE_RECOGNITION_MARGIN_SCALE_LARGE_GALLERY',
+            0.35 if is_small_gallery else 0.6
+        )
+    )
+    dynamic_floor = float(
+        getattr(
+            Config,
+            'FACE_RECOGNITION_MIN_MARGIN_FLOOR_SMALL' if is_small_gallery else 'FACE_RECOGNITION_MIN_MARGIN_FLOOR_LARGE',
+            0.008 if is_small_gallery else 0.02
+        )
+    )
+    margin_threshold_factor = float(getattr(Config, 'FACE_RECOGNITION_MIN_MARGIN_THRESHOLD_FACTOR', 0.02))
+    min_margin = max(dynamic_floor, threshold * max(0.0, margin_threshold_factor))
     min_confidence = float(_calibration.get('min_match_confidence', 0.06))
-    min_margin = max(min_margin, float(_calibration.get('min_match_margin', 0.045)))
-    matched = (best_distance < threshold) and (margin >= min_margin)
+    if _in_fast_identity_bootstrap():
+        min_confidence = min(min_confidence, 0.04)
+        min_margin = max(min_margin * 0.55, dynamic_floor)
+    min_margin = max(min_margin, float(_calibration.get('min_match_margin', 0.045)) * margin_scale)
+    if is_small_gallery:
+        min_margin = min(min_margin, 0.012)
+
+    matched_by_distance_margin = (best_distance < threshold) and (margin >= min_margin)
+    matched = matched_by_distance_margin
+    reject_reason = None
+
+    # 仅一名学生已录入：不做 top2 区分度拦截
+    if best_match >= 0 and gallery_size == 1 and best_distance < threshold:
+        matched = True
+        reject_reason = None
+    # 小班级：距离领先第二名足够明显即可（低头/侧脸时 margin 常偏小）
+    elif best_match >= 0 and is_small_gallery and best_distance < threshold:
+        if distance_gap >= 0.02 or margin >= min_margin:
+            matched = True
+            reject_reason = None
+        elif best_distance <= threshold * 0.72:
+            matched = True
+            reject_reason = None
+    # 高置信匹配：直接通过，避免误报「区分度不足」
+    elif best_match >= 0 and best_distance < threshold * 0.68:
+        matched = True
+        reject_reason = None
 
     if matched:
         confidence = round(max(0, (threshold - best_distance) / threshold), 4)
+        _debug_log('recognize_gate_pre_confidence', {
+            'bestDistance': round(float(best_distance), 6),
+            'secondDistance': round(float(second_distance), 6) if second_distance < float('inf') else None,
+            'margin': round(float(margin), 6),
+            'threshold': round(float(threshold), 6),
+            'minMargin': round(float(min_margin), 6),
+            'minConfidence': round(float(min_confidence), 6),
+            'matchedByDistanceMargin': bool(matched_by_distance_margin),
+            'confidenceBeforeGate': float(confidence),
+        }, 'H5')
         if confidence < min_confidence:
             matched = False
             confidence = 0.0
+            reject_reason = 'low_confidence'
     else:
         confidence = 0.0
+        if best_distance >= threshold:
+            reject_reason = 'distance_too_far'
+        elif margin < min_margin:
+            reject_reason = 'margin_too_small'
+        else:
+            reject_reason = 'distance_or_margin'
+        _debug_log('recognize_gate_rejected', {
+            'bestDistance': round(float(best_distance), 6),
+            'secondDistance': round(float(second_distance), 6) if second_distance < float('inf') else None,
+            'margin': round(float(margin), 6),
+            'threshold': round(float(threshold), 6),
+            'minMargin': round(float(min_margin), 6),
+            'minConfidence': round(float(min_confidence), 6),
+            'matchedByDistanceMargin': bool(matched_by_distance_margin),
+            'rejectReason': reject_reason,
+        }, 'H5')
     return {
         'matched': matched,
         'matchIndex': best_match if matched else -1,
@@ -1997,15 +2775,20 @@ def recognize_face_from_features(current_features, known_features_list: list) ->
         'secondDistance': round(second_distance, 6) if second_distance < float('inf') else None,
         'distanceMargin': round(margin, 6),
         'confidence': confidence,
+        'rejectReason': reject_reason,
         'features': current_features,
     }
 
 
 def get_performance_stats():
+    svc = _get_embedding_service()
+    sface_ready = bool(svc and svc.is_ready())
     return {
         'cascade_initialized': _init_status,
         'yolo_ready': _yolo_ready,
-        'status': 'ready' if _init_status else 'not_initialized'
+        'sface_ready': sface_ready,
+        'face_pipeline': 'yunet_sface' if sface_ready else 'lbp_legacy',
+        'status': 'ready' if (_init_status or sface_ready) else 'not_initialized'
     }
 
 

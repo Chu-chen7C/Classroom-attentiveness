@@ -1,16 +1,45 @@
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, request, jsonify, g, send_file
+from io import BytesIO
 import base64
+import os
 import json
 import cv2
 import numpy as np
-from app.database import execute_query, execute_one, execute_insert, execute_update
+import datetime
+from app.database import execute_query, execute_one, execute_insert, execute_update, transaction
 from app.utils.auth import token_required, teacher_required
+from app.paths import resolve_under_backend
 
 student_bp = Blueprint('student', __name__)
 
+# #region agent log
+def _agent_debug_log(location: str, message: str, data: dict, hypothesis_id: str):
+    import json as _json
+    import time as _time
+    try:
+        payload = {
+            'sessionId': '322159',
+            'location': location,
+            'message': message,
+            'data': data,
+            'hypothesisId': hypothesis_id,
+            'timestamp': int(_time.time() * 1000),
+        }
+        with open(r'd:\专注度\.cursor\debug-322159.log', 'a', encoding='utf-8') as f:
+            f.write(_json.dumps(payload, ensure_ascii=False) + '\n')
+    except Exception:
+        pass
+# #endregion
+
 MAX_ENROLL_INPUT_IMAGES = 12
-MAX_ENROLL_EXPANDED_IMAGES = 28
-TEMPLATE_TARGET_COUNT = 8
+MAX_BATCH_IMAGE_FILES = 80
+MAX_ENROLL_EXPANDED_IMAGES = 36
+TEMPLATE_TARGET_COUNT = 10
+# 批量图片导入：须检测到清晰人脸且有效特征样本足够，否则不创建/更新学生
+MIN_BATCH_FACE_OK_SAMPLES = 1
+MIN_BATCH_FACE_QUALITY_SCORE = 0.30
+MIN_BATCH_FACE_TEMPLATES_SINGLE_IMAGE = 1
+MIN_BATCH_FACE_TEMPLATES_MULTI_IMAGE = 2
 
 def _decode_base64_image(image_b64: str):
     try:
@@ -31,31 +60,81 @@ def _encode_base64_image(image_bgr):
     return f"data:image/jpeg;base64,{b64}"
 
 
-def _generate_augmented_images(image_b64: str):
+def _persist_enroll_face_image(student_id: int, image_b64: str) -> str:
+    """
+    Save one enrollment image to disk and return public path ("/uploads/faces/...jpg").
+    """
+    img = _decode_base64_image(image_b64)
+    if img is None or getattr(img, "size", 0) == 0:
+        raise ValueError("invalid_image_payload")
+
+    # Public URL path stored in DB
+    ts = datetime.datetime.now().strftime('%Y%m%d%H%M%S')
+    rel_url = f"/uploads/faces/{student_id}_{ts}.jpg"
+
+    # Disk path under backend/uploads/faces/
+    disk_dir = resolve_under_backend('uploads', 'faces')
+    os.makedirs(disk_dir, exist_ok=True)
+    disk_path = resolve_under_backend('uploads', 'faces', f"{student_id}_{ts}.jpg")
+
+    ok, buf = cv2.imencode('.jpg', img, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+    if not ok:
+        raise RuntimeError("encode_failed")
+    with open(disk_path, 'wb') as f:
+        f.write(buf.tobytes())
+    return rel_url
+
+
+def _generate_augmented_images(image_b64: str, max_variants: int = 5):
     """
     Create mild variations to improve enrollment robustness under surveillance shifts:
-    slight brightness/contrast/rotation changes only.
+    slight brightness/contrast/rotation/gamma changes for lighting robustness.
+
+    Args:
+        image_b64: Base64 encoded image
+        max_variants: Maximum number of variants to generate (default 5 for speed)
     """
     img = _decode_base64_image(image_b64)
     if img is None or img.size == 0:
         return [image_b64]
 
-    variants = [img]
+    variants = [img]  # Always include original
     h, w = img.shape[:2]
 
-    # 1) slight brightness/contrast shift
+    # 1) slight brightness/contrast shift (most important for lighting)
     light = cv2.convertScaleAbs(img, alpha=1.06, beta=8)
-    dark = cv2.convertScaleAbs(img, alpha=0.94, beta=-6)
-    variants.extend([light, dark])
+    variants.append(light)
 
-    # 2) slight pose perturbation via tiny rotation
-    center = (w / 2.0, h / 2.0)
-    for angle in (-4.0, 4.0):
-        m = cv2.getRotationMatrix2D(center, angle, 1.0)
-        rot = cv2.warpAffine(
-            img, m, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
-        )
-        variants.append(rot)
+    if max_variants > 2:
+        dark = cv2.convertScaleAbs(img, alpha=0.94, beta=-6)
+        variants.append(dark)
+
+    # 2) gamma correction for different lighting conditions
+    if max_variants > 3:
+        for gamma in (0.8, 1.25):
+            if len(variants) >= max_variants:
+                break
+            inv_g = 1.0 / gamma
+            lut = np.array([((i / 255.0) ** inv_g) * 255 for i in range(256)], dtype=np.uint8)
+            gamma_img = cv2.LUT(img, lut)
+            variants.append(gamma_img)
+
+    # 3) slight pose perturbation via tiny rotation (only if we have budget)
+    if max_variants > 5:
+        center = (w / 2.0, h / 2.0)
+        for angle in (-4.0, 4.0):
+            if len(variants) >= max_variants:
+                break
+            m = cv2.getRotationMatrix2D(center, angle, 1.0)
+            rot = cv2.warpAffine(
+                img, m, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+            )
+            variants.append(rot)
+
+    # 4) mild Gaussian blur (least important, only if budget allows)
+    if len(variants) < max_variants:
+        blur = cv2.GaussianBlur(img, (3, 3), 0.8)
+        variants.append(blur)
 
     outputs = []
     for v in variants:
@@ -107,6 +186,214 @@ def _select_diverse_templates(samples, target_count):
     return selected
 
 
+def _file_storage_to_base64(file_storage):
+    """将上传的图片文件转为 data URL base64。"""
+    try:
+        data = file_storage.read()
+        if not data:
+            return None
+        arr = np.frombuffer(data, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is None or getattr(img, 'size', 0) == 0:
+            return None
+        return _encode_base64_image(img)
+    except Exception:
+        return None
+
+
+def _prepare_face_enrollment(images: list, strict_batch: bool = False):
+    """
+    提取并校验人脸特征（不写库）。
+    strict_batch=True 时：无人脸/质量不足/有效模板不够则直接失败，不允许降级使用低质量样本。
+    返回 (prep_dict, None) 或 (None, (error_body, status_code))。
+    """
+    from app.services.face_service import extract_face_features_with_meta
+
+    if not images:
+        return None, ({'error': '无有效图像数据', 'code': 400}, 400)
+
+    input_count = len(images)
+    images = images[:MAX_ENROLL_INPUT_IMAGES]
+    expanded_images = []
+    failed_images = []
+
+    variants_per_image = max(3, min(6, 12 // max(len(images), 1)))
+    for idx, img in enumerate(images):
+        try:
+            augmented = _generate_augmented_images(img, max_variants=variants_per_image)
+            expanded_images.extend(augmented)
+            if len(expanded_images) >= MAX_ENROLL_EXPANDED_IMAGES:
+                break
+        except Exception as e:
+            failed_images.append({'index': idx, 'reason': f'图像增强失败: {str(e)}'})
+            continue
+
+    expanded_images = expanded_images[:MAX_ENROLL_EXPANDED_IMAGES]
+    expanded_images = list(dict.fromkeys(expanded_images))
+
+    if len(expanded_images) == 0:
+        return None, ({
+            'error': '所有图像处理失败，请检查图像质量',
+            'failedDetails': failed_images,
+            'code': 400,
+        }, 400)
+
+    samples = []
+    rejected_details = []
+    for idx, img in enumerate(expanded_images):
+        try:
+            meta = extract_face_features_with_meta(img)
+            if not meta.get('features'):
+                rejected_details.append({
+                    'index': idx,
+                    'reason': str(meta.get('error') or '未检测到人脸'),
+                })
+                continue
+            q_meta = meta.get('quality') or {}
+            quality_score = float(q_meta.get('score', 0.0) if isinstance(q_meta, dict) else 0.0)
+            face_ok = bool(meta.get('ok', False))
+            samples.append({
+                'features': meta['features'],
+                'quality': quality_score,
+                'ok': face_ok,
+                'sourceIndex': idx,
+            })
+        except Exception as e:
+            rejected_details.append({'index': idx, 'reason': f'特征提取异常: {str(e)}'})
+            continue
+
+    if len(samples) == 0:
+        hint = '未检测到人脸，请使用正面、清晰、光线充足的照片'
+        reasons = {str(r.get('reason', '')) for r in rejected_details}
+        if 'no_face_detector_model' in reasons or 'no_face_recognizer_model' in reasons:
+            hint = (
+                '人脸模型未就绪，请先在 backend 目录执行: python scripts/download_models.py，'
+                '然后重启后端并重新录入'
+            )
+        return None, ({
+            'error': hint,
+            'rejectedCount': len(rejected_details),
+            'rejectedDetails': rejected_details[:5],
+            'code': 400,
+        }, 400)
+
+    samples.sort(key=lambda s: s['quality'], reverse=True)
+    top_samples = samples[:min(16, len(samples))]
+    valid_samples = [s for s in top_samples if s['ok']]
+
+    if strict_batch:
+        if len(valid_samples) < MIN_BATCH_FACE_OK_SAMPLES:
+            return None, ({
+                'error': '未检测到清晰有效的人脸，无法录入该学生',
+                'rejectedCount': len(rejected_details),
+                'code': 400,
+            }, 400)
+        min_templates = (
+            MIN_BATCH_FACE_TEMPLATES_SINGLE_IMAGE
+            if input_count < 2
+            else MIN_BATCH_FACE_TEMPLATES_MULTI_IMAGE
+        )
+        valid_samples = _select_diverse_templates(valid_samples, TEMPLATE_TARGET_COUNT)
+        if len(valid_samples) < min_templates:
+            return None, ({
+                'error': (
+                    f'有效人脸特征不足（需至少 {min_templates} 个合格样本'
+                    f'{"，建议上传多张清晰正面照" if input_count < 2 else ""}）'
+                ),
+                'code': 400,
+            }, 400)
+        best_quality = max(float(s.get('quality', 0.0)) for s in valid_samples)
+        if best_quality < MIN_BATCH_FACE_QUALITY_SCORE:
+            return None, ({
+                'error': (
+                    f'人脸质量过低（{best_quality:.2f}），请更换更清晰、正面的照片'
+                ),
+                'code': 400,
+            }, 400)
+    else:
+        if len(valid_samples) == 0:
+            valid_samples = top_samples[:min(4, len(top_samples))]
+        valid_samples = _select_diverse_templates(valid_samples, TEMPLATE_TARGET_COUNT)
+
+    feat_arr = np.array([s['features'] for s in valid_samples], dtype=np.float32)
+    features = np.mean(feat_arr, axis=0).tolist()
+    norm = float(np.linalg.norm(np.array(features)))
+    if norm > 1e-8:
+        features = (np.array(features) / norm).tolist()
+
+    rejected_count = len(rejected_details)
+    template_payload = {
+        'version': 3,
+        'method': 'yunet_sface_multi_template',
+        'prototype': [round(float(x), 6) for x in features],
+        'templates': [
+            {
+                'vector': [round(float(v), 6) for v in s['features']],
+                'quality': round(float(s.get('quality', 0.0)), 4),
+            }
+            for s in valid_samples
+        ],
+        'quality': {
+            'sampleCount': len(valid_samples),
+            'rejectedSamples': rejected_count,
+            'inputImageCount': input_count,
+            'expandedImageCount': len(expanded_images),
+            'avgSampleQuality': round(float(np.mean([s.get('quality', 0.0) for s in valid_samples])), 4),
+            'bestSampleQuality': round(float(max([s.get('quality', 0.0) for s in valid_samples])), 4),
+        },
+    }
+
+    return {
+        'features_bytes': json.dumps(template_payload, ensure_ascii=False).encode('utf-8'),
+        'features': features,
+        'valid_samples': valid_samples,
+        'rejected_count': rejected_count,
+        'input_image_count': input_count,
+        'source_image_b64': images[0],
+    }, None
+
+
+def _persist_face_enrollment(student_id: int, classroom_id: int, prep: dict):
+    """将已通过校验的人脸特征写入数据库。"""
+    try:
+        image_path = _persist_enroll_face_image(int(student_id), prep['source_image_b64'])
+    except Exception:
+        image_path = None
+
+    with transaction() as cursor:
+        cursor.execute(
+            """UPDATE Students
+               SET face_registered = 1, face_features = ?, face_image_path = ?, updated_at = GETDATE()
+               WHERE id = ?""",
+            (prep['features_bytes'], image_path, int(student_id)),
+        )
+    from app.routes.face import invalidate_students_cache
+    invalidate_students_cache(classroom_id)
+
+
+def _enroll_face_for_student(student_id: int, classroom_id: int, images: list, strict_batch: bool = False):
+    """录入人脸特征，返回 (success_dict, error_response_tuple)。"""
+    prep, err_tuple = _prepare_face_enrollment(images, strict_batch=strict_batch)
+    if err_tuple:
+        return None, err_tuple
+
+    try:
+        _persist_face_enrollment(student_id, classroom_id, prep)
+    except Exception as e:
+        return None, ({'error': f'人脸注册失败: {str(e)}', 'code': 500}, 500)
+
+    valid_samples = prep['valid_samples']
+    return {
+        'message': '人脸录入成功',
+        'features': prep['features'][:10],
+        'featureCount': len(prep['features']),
+        'sampleCount': len(valid_samples),
+        'rejectedSamples': prep['rejected_count'],
+        'templateCount': len(valid_samples),
+        'inputImageCount': prep['input_image_count'],
+    }, None
+
+
 @student_bp.route('', methods=['GET'])
 @token_required
 def list_students():
@@ -116,8 +403,9 @@ def list_students():
 
     students = execute_query(
         """SELECT s.id, s.student_number, s.real_name, s.seat_row, s.seat_col,
-                  s.face_registered, s.join_time
+                  s.face_registered, s.join_time, c.name as class_name
            FROM Students s
+           JOIN Classrooms c ON s.classroom_id = c.id
            WHERE s.classroom_id = ?
            ORDER BY s.real_name""",
         (int(classroom_id),)
@@ -129,6 +417,8 @@ def list_students():
             'id': str(s['id']),
             'studentId': s['student_number'],
             'name': s['real_name'],
+            'classId': classroom_id,
+            'className': s['class_name'],
             'seatRow': s['seat_row'],
             'seatCol': s['seat_col'],
             'faceRegistered': bool(s['face_registered']),
@@ -178,6 +468,311 @@ def add_student():
     return jsonify({'id': str(student_id), 'message': '学生添加成功'}), 201
 
 
+@student_bp.route('/import', methods=['POST'])
+@teacher_required
+def import_students():
+    """
+    批量导入学生（XLSX）。
+    仅当文件中所有行均为「学号+姓名」（数字+中文/字母）时才写入；否则整批拒绝。
+    """
+    classroom_id = request.form.get('classroomId')
+    if not classroom_id:
+        return jsonify({'error': '缺少 classroomId 参数', 'code': 400}), 400
+
+    try:
+        classroom_id_int = int(classroom_id)
+    except (ValueError, TypeError):
+        return jsonify({'error': 'classroomId 格式无效', 'code': 400}), 400
+
+    classroom = execute_one("SELECT id FROM Classrooms WHERE id = ?", (classroom_id_int,))
+    if not classroom:
+        return jsonify({'error': '班级不存在', 'code': 404}), 404
+
+    upload = request.files.get('file')
+    if not upload or not upload.filename:
+        return jsonify({'error': '请上传 Excel 文件', 'code': 400}), 400
+
+    file_bytes = upload.read()
+    if not file_bytes:
+        return jsonify({'error': '文件为空', 'code': 400}), 400
+
+    # 用原始文件名判断扩展名（secure_filename 会去掉中文，导致「学生名单.xlsx」变成「xlsx」）
+    raw_ext = os.path.splitext(upload.filename)[1].lower()
+    is_xlsx_ext = raw_ext in ('.xlsx', '.xlsm')
+    is_xlsx_zip = len(file_bytes) >= 4 and file_bytes[:4] == b'PK\x03\x04'
+    if not is_xlsx_ext and not is_xlsx_zip:
+        return jsonify({
+            'error': '仅支持 .xlsx 格式文件（请用 Excel 另存为「Excel 工作簿 (*.xlsx)」）',
+            'code': 400,
+        }), 400
+
+    from app.utils.student_import import parse_students_from_xlsx
+
+    students, errors = parse_students_from_xlsx(file_bytes)
+    if errors:
+        return jsonify({
+            'error': '导入失败：文件中存在不符合「学号+姓名」格式的数据',
+            'code': 400,
+            'details': errors[:50],
+            'errorCount': len(errors),
+        }), 400
+
+    if not students:
+        return jsonify({'error': '未找到可导入的学生数据', 'code': 400}), 400
+
+    existing_rows = execute_query(
+        "SELECT student_number FROM Students WHERE classroom_id = ?",
+        (classroom_id_int,),
+    )
+    existing_numbers = {r['student_number'] for r in existing_rows}
+
+    duplicate_in_class = []
+    for s in students:
+        if s['studentId'] in existing_numbers:
+            duplicate_in_class.append(s['studentId'])
+    if duplicate_in_class:
+        return jsonify({
+            'error': '导入失败：以下学号在班级中已存在',
+            'code': 409,
+            'details': duplicate_in_class[:20],
+        }), 409
+
+    try:
+        with transaction() as cursor:
+            for s in students:
+                cursor.execute(
+                    """INSERT INTO Students (classroom_id, student_number, real_name)
+                       VALUES (?, ?, ?)""",
+                    (classroom_id_int, s['studentId'], s['name']),
+                )
+            cursor.execute(
+                "UPDATE Classrooms SET student_count = student_count + ? WHERE id = ?",
+                (len(students), classroom_id_int),
+            )
+        from app.routes.face import invalidate_students_cache
+        invalidate_students_cache(classroom_id_int)
+    except Exception as e:
+        print(f"[ImportStudents] 事务失败: {e}")
+        return jsonify({'error': f'批量导入失败: {str(e)}', 'code': 500}), 500
+
+    return jsonify({
+        'message': f'成功导入 {len(students)} 名学生',
+        'importedCount': len(students),
+    }), 201
+
+
+@student_bp.route('/import/images', methods=['POST'])
+@teacher_required
+def import_students_from_images():
+    """
+    按图片文件名批量导入学生并录入人脸。
+    文件名须为「学号+姓名」（数字+中文），同一学号+姓名的多张图合并为一名学生。
+    不符合命名规则的图片跳过，不影响其它有效图片。
+    """
+    from collections import defaultdict
+    from app.utils.student_import import IMAGE_EXTENSIONS, parse_id_name_from_stem
+
+    classroom_id = request.form.get('classroomId')
+    if not classroom_id:
+        return jsonify({'error': '缺少 classroomId 参数', 'code': 400}), 400
+
+    try:
+        classroom_id_int = int(classroom_id)
+    except (ValueError, TypeError):
+        return jsonify({'error': 'classroomId 格式无效', 'code': 400}), 400
+
+    classroom = execute_one("SELECT id FROM Classrooms WHERE id = ?", (classroom_id_int,))
+    if not classroom:
+        return jsonify({'error': '班级不存在', 'code': 404}), 404
+
+    uploads = request.files.getlist('images')
+    if not uploads:
+        single = request.files.get('file')
+        uploads = [single] if single and single.filename else []
+
+    if not uploads:
+        return jsonify({'error': '请上传图片文件', 'code': 400}), 400
+
+    if len(uploads) > MAX_BATCH_IMAGE_FILES:
+        return jsonify({
+            'error': f'单次最多上传 {MAX_BATCH_IMAGE_FILES} 张图片',
+            'code': 400,
+        }), 400
+
+    grouped = defaultdict(list)
+    skipped = []
+    id_name_conflicts = {}
+
+    for f in uploads:
+        if not f or not f.filename:
+            continue
+        fname = f.filename
+        ext = os.path.splitext(fname)[1].lower()
+        if ext not in IMAGE_EXTENSIONS:
+            skipped.append(f'{fname}：不支持的图片格式')
+            continue
+
+        stem = os.path.splitext(fname)[0]
+        parsed, err = parse_id_name_from_stem(stem)
+        if err:
+            skipped.append(f'{fname}：{err}')
+            continue
+
+        b64 = _file_storage_to_base64(f)
+        if not b64:
+            skipped.append(f'{fname}：无法读取图片或图片损坏')
+            continue
+
+        sid = parsed['studentId']
+        name = parsed['name']
+        key = (sid, name)
+        if sid in id_name_conflicts and id_name_conflicts[sid] != name:
+            skipped.append(f'{fname}：学号 {sid} 对应多个不同姓名，已跳过')
+            continue
+        id_name_conflicts[sid] = name
+        grouped[key].append(b64)
+
+    if not grouped:
+        return jsonify({
+            'error': '没有可导入的有效图片（文件名须为学号+姓名，如 20210001张三.jpg）',
+            'code': 400,
+            'skipped': skipped[:50],
+            'skippedCount': len(skipped),
+        }), 400
+
+    existing_rows = execute_query(
+        """SELECT id, student_number, real_name FROM Students WHERE classroom_id = ?""",
+        (classroom_id_int,),
+    )
+    by_number = {r['student_number']: r for r in existing_rows}
+
+    processed_students = 0
+    processed_images = 0
+    face_failures = []
+    new_student_count = 0
+
+    for (sid, name), images in grouped.items():
+        row = by_number.get(sid)
+        if row and row['real_name'] != name:
+            skipped.append(f'学号 {sid}：班级中已存在姓名「{row["real_name"]}」，与文件名「{name}」不一致')
+            continue
+
+        # 先校验人脸：未通过则不创建学生、不写入库
+        prep, err_tuple = _prepare_face_enrollment(images, strict_batch=True)
+        if err_tuple:
+            err_body, _status = err_tuple
+            face_failures.append(f'学号 {sid}（{name}）：{err_body.get("error", "人脸录入失败")}')
+            continue
+
+        try:
+            created_new = False
+            with transaction() as cursor:
+                if row:
+                    db_id = int(row['id'])
+                else:
+                    cursor.execute(
+                        """INSERT INTO Students (classroom_id, student_number, real_name)
+                           OUTPUT INSERTED.id VALUES (?, ?, ?)""",
+                        (classroom_id_int, sid, name),
+                    )
+                    inserted = cursor.fetchone()
+                    db_id = int(inserted[0])
+                    by_number[sid] = {'id': db_id, 'student_number': sid, 'real_name': name}
+                    created_new = True
+
+                try:
+                    image_path = _persist_enroll_face_image(db_id, prep['source_image_b64'])
+                except Exception:
+                    image_path = None
+
+                cursor.execute(
+                    """UPDATE Students
+                       SET face_registered = 1, face_features = ?, face_image_path = ?, updated_at = GETDATE()
+                       WHERE id = ?""",
+                    (prep['features_bytes'], image_path, db_id),
+                )
+
+            if created_new:
+                new_student_count += 1
+            processed_students += 1
+            processed_images += len(images)
+        except Exception as e:
+            face_failures.append(f'学号 {sid}（{name}）：保存失败 {e}')
+            continue
+
+    if new_student_count > 0:
+        execute_update(
+            "UPDATE Classrooms SET student_count = student_count + ? WHERE id = ?",
+            (new_student_count, classroom_id_int),
+        )
+
+    if processed_students > 0:
+        from app.routes.face import invalidate_students_cache
+        invalidate_students_cache(classroom_id_int)
+
+    if processed_students == 0:
+        return jsonify({
+            'error': '未能成功导入任何学生',
+            'code': 400,
+            'skipped': (skipped + face_failures)[:50],
+            'skippedCount': len(skipped) + len(face_failures),
+        }), 400
+
+    return jsonify({
+        'message': f'成功导入 {processed_students} 名学生，录入 {processed_images} 张人脸图片',
+        'importedCount': processed_students,
+        'imageCount': processed_images,
+        'newStudentCount': new_student_count,
+        'skipped': (skipped + face_failures)[:50],
+        'skippedCount': len(skipped) + len(face_failures),
+    }), 201
+
+
+@student_bp.route('/export', methods=['GET'])
+@teacher_required
+def export_students():
+    """导出班级学生名单为 Excel（文件名：班级名称+学生名单.xlsx）。"""
+    classroom_id = request.args.get('classroomId')
+    if not classroom_id:
+        return jsonify({'error': '缺少 classroomId 参数', 'code': 400}), 400
+
+    try:
+        classroom_id_int = int(classroom_id)
+    except (ValueError, TypeError):
+        return jsonify({'error': 'classroomId 格式无效', 'code': 400}), 400
+
+    classroom = execute_one(
+        "SELECT id, name, teacher_id FROM Classrooms WHERE id = ?",
+        (classroom_id_int,),
+    )
+    if not classroom:
+        return jsonify({'error': '班级不存在', 'code': 404}), 404
+
+    if classroom['teacher_id'] != g.current_user['user_id']:
+        return jsonify({'error': '无权限导出该班级学生名单', 'code': 403}), 403
+
+    students = execute_query(
+        """SELECT student_number, real_name, face_registered, join_time
+           FROM Students
+           WHERE classroom_id = ?
+           ORDER BY student_number""",
+        (classroom_id_int,),
+    )
+
+    from app.utils.student_export import build_students_xlsx
+
+    content, filename = build_students_xlsx(classroom['name'], students)
+    file_buffer = BytesIO(content)
+    file_buffer.seek(0)
+
+    return send_file(
+        file_buffer,
+        mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        as_attachment=True,
+        download_name=filename,
+    )
+
+
 @student_bp.route('/<int:student_id>', methods=['PUT'])
 @teacher_required
 def update_student(student_id):
@@ -209,6 +804,21 @@ def update_student(student_id):
     return jsonify({'message': '学生信息更新成功'})
 
 
+def _delete_student_related_rows(cursor, student_id: int) -> dict:
+    """按外键依赖顺序删除学生关联数据，返回各表删除行数。"""
+    counts = {}
+    tables = (
+        ('BehaviorDetail', 'DELETE FROM BehaviorDetail WHERE student_id = ?'),
+        ('AttentionData', 'DELETE FROM AttentionData WHERE student_id = ?'),
+        ('FocusStatDaily', 'DELETE FROM FocusStatDaily WHERE student_id = ?'),
+        ('AttentionStateTimeline', 'DELETE FROM AttentionStateTimeline WHERE student_id = ?'),
+    )
+    for name, sql in tables:
+        cursor.execute(sql, (student_id,))
+        counts[name] = cursor.rowcount
+    return counts
+
+
 @student_bp.route('/<int:student_id>', methods=['DELETE'])
 @teacher_required
 def delete_student(student_id):
@@ -216,21 +826,52 @@ def delete_student(student_id):
     if not student:
         return jsonify({'error': '学生不存在', 'code': 404}), 404
 
-    execute_update("DELETE FROM StudentAnswers WHERE student_id = ?", (student_id,))
-    execute_update("DELETE FROM AttentionData WHERE student_id = ?", (student_id,))
-    execute_update("DELETE FROM Students WHERE id = ?", (student_id,))
-    execute_update(
-        "UPDATE Classrooms SET student_count = GREATEST(student_count - 1, 0) WHERE id = ?",
-        (student['classroom_id'],)
+    # #region agent log
+    _agent_debug_log(
+        'student.py:delete_student:entry',
+        'delete student requested',
+        {'studentId': student_id, 'classroomId': student.get('classroom_id')},
+        'H1',
     )
+    # #endregion
 
-    return jsonify({'message': '学生已删除'})
+    try:
+        with transaction() as cursor:
+            deleted_counts = _delete_student_related_rows(cursor, student_id)
+            cursor.execute("DELETE FROM Students WHERE id = ?", (student_id,))
+            deleted_counts['Students'] = cursor.rowcount
+            cursor.execute(
+                "UPDATE Classrooms SET student_count = GREATEST(student_count - 1, 0) WHERE id = ?",
+                (student['classroom_id'],)
+            )
+        # #region agent log
+        _agent_debug_log(
+            'student.py:delete_student:success',
+            'delete student completed',
+            {'studentId': student_id, 'deletedCounts': deleted_counts},
+            'H1',
+        )
+        # #endregion
+        from app.routes.face import invalidate_students_cache
+        invalidate_students_cache(int(student['classroom_id']))
+        return jsonify({'message': '学生已删除'})
+    except Exception as e:
+        # #region agent log
+        _agent_debug_log(
+            'student.py:delete_student:error',
+            'delete student failed',
+            {'studentId': student_id, 'error': str(e)},
+            'H1',
+        )
+        # #endregion
+        print(f"[DeleteStudent] 事务失败: {e}")
+        return jsonify({'error': f'删除学生失败: {str(e)}', 'code': 500}), 500
 
 
 @student_bp.route('/face/register', methods=['POST'])
 @teacher_required
 def register_face():
-    data = request.get_json()
+    data = request.get_json() or {}
     student_id = data.get('studentId')
     face_image_base64 = data.get('image')
     face_images = data.get('images')
@@ -249,111 +890,51 @@ def register_face():
 
     print(f"[FaceReg] 收到注册请求: studentId={student_id}, images={len(images)}")
 
-    student = execute_one("SELECT * FROM Students WHERE id = ?", (int(student_id),))
+    try:
+        student = execute_one("SELECT * FROM Students WHERE id = ?", (int(student_id),))
+    except (ValueError, TypeError):
+        return jsonify({'error': 'studentId格式无效', 'code': 400}), 400
     if not student:
         return jsonify({'error': '学生不存在', 'code': 404}), 404
+    classroom_id = int(student['classroom_id'])
 
-    from app.services.face_service import extract_face_features_with_meta
-    expanded_images = []
-    for img in images:
-        expanded_images.extend(_generate_augmented_images(img))
-        if len(expanded_images) >= MAX_ENROLL_EXPANDED_IMAGES:
-            break
-    expanded_images = expanded_images[:MAX_ENROLL_EXPANDED_IMAGES]
-
-    samples = []
-    rejected = 0
-    for img in expanded_images:
-        meta = extract_face_features_with_meta(img)
-        if not meta.get('features'):
-            rejected += 1
-            continue
-        quality_score = float(meta.get('quality', {}).get('score', 0.0))
-        samples.append({
-            'features': meta['features'],
-            'quality': quality_score,
-            'ok': bool(meta.get('ok', False))
-        })
-    if len(samples) == 0:
-        return jsonify({'error': '未检测到有效人脸，请确保面部清晰、正对摄像头、光线充足', 'code': 400}), 400
-
-    # Prefer high-quality + diverse templates for stronger cross-scene recognition.
-    samples.sort(key=lambda s: s['quality'], reverse=True)
-    top_samples = samples[:min(16, len(samples))]
-    valid_samples = [s for s in top_samples if s['ok']]
-    if len(valid_samples) == 0:
-        valid_samples = top_samples[:min(4, len(top_samples))]
-    valid_samples = _select_diverse_templates(valid_samples, TEMPLATE_TARGET_COUNT)
-
-    feat_arr = np.array([s['features'] for s in valid_samples], dtype=np.float32)
-    features = np.mean(feat_arr, axis=0).tolist()
-    norm = float(np.linalg.norm(np.array(features)))
-    if norm > 1e-8:
-        features = (np.array(features) / norm).tolist()
-
-    template_payload = {
-        'version': 2,
-        'method': 'multi_template_enroll',
-        'prototype': [round(float(x), 6) for x in features],
-        'templates': [
-            {
-                'vector': [round(float(v), 6) for v in s['features']],
-                'quality': round(float(s.get('quality', 0.0)), 4)
-            }
-            for s in valid_samples
-        ],
-        'quality': {
-            'sampleCount': len(valid_samples),
-            'rejectedSamples': rejected,
-            'inputImageCount': len(images),
-            'expandedImageCount': len(expanded_images),
-            'avgSampleQuality': round(float(np.mean([s.get('quality', 0.0) for s in valid_samples])), 4),
-            'bestSampleQuality': round(float(max([s.get('quality', 0.0) for s in valid_samples])), 4),
-        }
-    }
-    features_bytes = json.dumps(template_payload, ensure_ascii=False).encode('utf-8')
-
-    image_path = f"/uploads/faces/{student_id}_{__import__('datetime').datetime.now().strftime('%Y%m%d%H%M%S')}.jpg"
-
-    execute_update(
-        """UPDATE Students
-           SET face_registered = 1, face_features = ?, face_image_path = ?, updated_at = GETDATE()
-           WHERE id = ?""",
-        (features_bytes, image_path, int(student_id))
-    )
-
-    print(f"[FaceReg] 注册成功: studentId={student_id}, featureDim={len(features)}")
-    return jsonify({
-        'message': '人脸录入成功',
-        'features': features[:10],
-        'featureCount': len(features),
-        'sampleCount': len(valid_samples),
-        'rejectedSamples': rejected,
-        'templateCount': len(valid_samples),
-        'expandedImageCount': len(expanded_images),
-    })
+    ok_payload, err_tuple = _enroll_face_for_student(int(student_id), classroom_id, images)
+    if err_tuple:
+        err_body, status = err_tuple
+        return jsonify(err_body), status
+    return jsonify(ok_payload)
 
 
 @student_bp.route('/face/delete', methods=['POST'])
 @teacher_required
 def delete_face():
-    data = request.get_json()
+    data = request.get_json() or {}
     student_id = data.get('studentId')
 
     if not student_id:
         return jsonify({'error': '缺少 studentId 参数', 'code': 400}), 400
 
-    student = execute_one("SELECT id FROM Students WHERE id = ?", (int(student_id),))
+    try:
+        parsed_student_id = int(student_id)
+    except (ValueError, TypeError):
+        return jsonify({'error': 'studentId格式无效', 'code': 400}), 400
+
+    student = execute_one("SELECT id FROM Students WHERE id = ?", (parsed_student_id,))
     if not student:
         return jsonify({'error': '学生不存在', 'code': 404}), 404
+
+    student_row = execute_one("SELECT classroom_id FROM Students WHERE id = ?", (parsed_student_id,))
 
     execute_update(
         """UPDATE Students
            SET face_registered = 0, face_features = NULL,
                face_image_path = NULL, updated_at = GETDATE()
            WHERE id = ?""",
-        (int(student_id),)
+        (parsed_student_id,)
     )
+    if student_row and student_row.get('classroom_id') is not None:
+        from app.routes.face import invalidate_students_cache
+        invalidate_students_cache(int(student_row['classroom_id']))
 
     return jsonify({'message': '人脸数据已删除'})
 

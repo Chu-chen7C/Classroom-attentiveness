@@ -1,5 +1,7 @@
-from flask import Blueprint, request, jsonify, g
+from flask import Blueprint, request, jsonify, g, send_file
 from datetime import datetime
+from io import StringIO, BytesIO
+import csv
 from app.database import execute_query, execute_one, execute_insert, execute_update
 from app.utils.auth import token_required, teacher_required
 
@@ -90,7 +92,8 @@ def update_classroom(classroom_id):
     params = []
     updatable = {
         'name': 'name', 'description': 'description',
-        'courseType': 'course_type', 'status': 'status'
+        'courseType': 'course_type', 'status': 'status',
+        'startTime': 'start_time'
     }
 
     for key, col in updatable.items():
@@ -116,10 +119,33 @@ def delete_classroom(classroom_id):
     if classroom['teacher_id'] != g.current_user['user_id']:
         return jsonify({'error': '无权限删除此班级', 'code': 403}), 403
 
+    # 先删除关联的历史数据（按依赖顺序）
+    # 1. 删除行为详情数据
+    execute_update(
+        "DELETE FROM BehaviorDetail WHERE classroom_id = ?",
+        (classroom_id,)
+    )
+    # 2. 删除专注度统计数据
+    execute_update(
+        "DELETE FROM FocusStatDaily WHERE classroom_id = ?",
+        (classroom_id,)
+    )
+    # 3. 删除专注度数据
+    execute_update(
+        "DELETE FROM AttentionData WHERE classroom_id = ?",
+        (classroom_id,)
+    )
+    # 4. 删除课堂会话数据
+    execute_update(
+        "DELETE FROM ClassSessions WHERE classroom_id = ?",
+        (classroom_id,)
+    )
+    # 5. 删除学生数据
     execute_update("DELETE FROM Students WHERE classroom_id = ?", (classroom_id,))
+    # 6. 最后删除班级
     execute_update("DELETE FROM Classrooms WHERE id = ?", (classroom_id,))
 
-    return jsonify({'message': '班级已删除'})
+    return jsonify({'message': '班级及相关数据已删除'})
 
 
 @classroom_bp.route('/stats/overview', methods=['GET'])
@@ -178,6 +204,89 @@ def get_overview_stats():
             'avgAttentionScore': float(r['avg_attention_score']) if r['avg_attention_score'] else 0
         } for r in recent_sessions]
     })
+
+
+@classroom_bp.route('/<int:classroom_id>/report/export', methods=['GET'])
+@teacher_required
+def export_classroom_report(classroom_id):
+    classroom = execute_one("SELECT * FROM Classrooms WHERE id = ?", (classroom_id,))
+    if not classroom:
+        return jsonify({'error': '班级不存在', 'code': 404}), 404
+    if classroom['teacher_id'] != g.current_user['user_id']:
+        return jsonify({'error': '无权限导出该班级报告', 'code': 403}), 403
+
+    start_date = request.args.get('startDate')
+    end_date = request.args.get('endDate')
+
+    date_filter_sql = ""
+    date_filter_params = []
+    if start_date:
+        date_filter_sql += " AND ast.start_time >= ?"
+        date_filter_params.append(start_date)
+    if end_date:
+        date_filter_sql += " AND ast.start_time < DATEADD(day, 1, ?)"
+        date_filter_params.append(end_date)
+
+    summary = execute_one(
+        f"""SELECT COUNT(*) AS total_records,
+                  AVG(ast.attention_score) AS avg_score,
+                  SUM(CASE WHEN ast.attention_score >= 7 THEN 1 ELSE 0 END) AS high_count,
+                  SUM(CASE WHEN ast.attention_score >= 4 AND ast.attention_score < 7 THEN 1 ELSE 0 END) AS medium_count,
+                  SUM(CASE WHEN ast.attention_score < 4 THEN 1 ELSE 0 END) AS low_count
+           FROM AttentionStateTimeline ast
+           WHERE ast.classroom_id = ? {date_filter_sql}""",
+        tuple([classroom_id, *date_filter_params])
+    )
+
+    students = execute_query(
+        f"""SELECT s.student_number, s.real_name,
+                  AVG(ast.attention_score) AS avg_score,
+                  COUNT(*) AS record_count
+           FROM Students s
+           LEFT JOIN AttentionStateTimeline ast ON ast.student_id = s.id
+                 AND ast.classroom_id = ? {date_filter_sql}
+           WHERE s.classroom_id = ?
+           GROUP BY s.student_number, s.real_name
+           ORDER BY avg_score DESC""",
+        tuple([classroom_id, *date_filter_params, classroom_id])
+    )
+
+    csv_buffer = StringIO()
+    writer = csv.writer(csv_buffer)
+    writer.writerow(['课堂优化报告'])
+    writer.writerow(['班级名称', classroom['name']])
+    writer.writerow(['导出时间', datetime.now().strftime('%Y-%m-%d %H:%M:%S')])
+    writer.writerow(['时间范围', f"{start_date or '全部'} ~ {end_date or '全部'}"])
+    writer.writerow([])
+    writer.writerow(['核心统计'])
+    total_records = summary['total_records'] or 0
+    writer.writerow(['总记录数', total_records])
+    writer.writerow(['平均专注度', round(float(summary['avg_score']), 2) if summary and summary['avg_score'] else 0])
+    writer.writerow(['高专注人数', summary['high_count'] or 0])
+    writer.writerow(['中专注人数', summary['medium_count'] or 0])
+    writer.writerow(['低专注人数', summary['low_count'] or 0])
+    writer.writerow([])
+    writer.writerow(['学生明细'])
+    writer.writerow(['学号', '姓名', '平均专注度', '记录数'])
+    for stu in students:
+        writer.writerow([
+            stu['student_number'],
+            stu['real_name'],
+            round(float(stu['avg_score']), 2) if stu['avg_score'] else 0,
+            stu['record_count'],
+        ])
+
+    content = csv_buffer.getvalue().encode('utf-8-sig')
+    file_buffer = BytesIO(content)
+    file_buffer.seek(0)
+    filename = f"课堂优化报告_{classroom_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+
+    return send_file(
+        file_buffer,
+        mimetype='text/csv',
+        as_attachment=True,
+        download_name=filename
+    )
 
 
 def _format_datetime(dt):

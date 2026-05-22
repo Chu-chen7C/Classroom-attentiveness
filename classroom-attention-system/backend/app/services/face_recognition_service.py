@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from app.config import Config
 from app.paths import project_root, backend_dir
 from app.vision.camera_read import decode_base64_bgr
-from app.vision.geometry import iou, stabilize_face_boxes
+from app.vision.geometry import iou, stabilize_face_boxes, deduplicate_boxes, IOUTracker
 from app.vision.head_pose import analyze_attention_state
 from app.vision.head_angles import estimate_head_pose_degrees
 
@@ -19,7 +19,7 @@ logger = logging.getLogger('FaceRecognitionService')
 
 @dataclass
 class FaceDetectionConfig:
-    """Configuration for face detection parameters"""
+    """Configuration for face detection parameters - 优化版本减少ID切换"""
     min_face_area_ratio: float = 0.0045
     min_face_blur: float = 65.0
     min_match_confidence: float = 0.06
@@ -27,15 +27,18 @@ class FaceDetectionConfig:
     reid_similarity: float = 0.86
     reid_margin: float = 0.045
     id_confirm_min_votes: int = 2
-    id_switch_min_votes: int = 3
-    id_lock_sec: float = 2.2
-    spatial_gate: float = 0.22
-    spatial_switch_gate: float = 0.16
-    cache_keep_sec: float = 4.5
-    reid_update_min_conf: float = 0.18
-    head_down_switch_extra_votes: int = 2
-    live_face_conf_gate: float = 0.18
+    id_switch_min_votes: int = 4
+    id_lock_sec: float = 3.0
+    spatial_gate: float = 0.30
+    spatial_switch_gate: float = 0.20
+    cache_keep_sec: float = 5.0
+    reid_update_min_conf: float = 0.15
+    head_down_switch_extra_votes: int = 3
+    live_face_conf_gate: float = 0.15
     face_reid_consistency_required: int = 1
+    max_track_age: int = 5
+    min_track_hits: int = 3
+    use_kalman_filter: bool = True
 
 
 @dataclass
@@ -103,6 +106,13 @@ class FaceRecognitionService:
             'next_id': 1,
             'tracks': {},
         }
+
+        # IOU跟踪器 - 减少ID切换
+        self._iou_tracker = IOUTracker(
+            max_age=self.config.max_track_age,
+            min_hits=self.config.min_track_hits,
+            iou_threshold=0.3
+        )
 
         # Classroom statistics
         self._classroom_stats_window = {
@@ -408,20 +418,30 @@ class FaceRecognitionService:
         }
 
     def _detect_faces_robust(self, image_bgr: np.ndarray) -> List[Tuple[int, int, int, int]]:
-        """Robust face detection using multiple methods"""
+        """
+        优化的人脸检测 - 优先使用DNN，级联作为补充
+        减少重复计算，提升检测准确率
+        """
+        h, w = image_bgr.shape[:2]
+
+        dnn_boxes = self._detect_faces_dnn(image_bgr)
+        if dnn_boxes:
+            boxes = stabilize_face_boxes(dnn_boxes, image_bgr.shape)
+            if len(boxes) >= 1:
+                return boxes
+
         gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
         clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
         enhanced = clahe.apply(gray)
 
-        h, w = enhanced.shape[:2]
         detect_scale = 1.0
         wide_px = int(Config.VISION_FACE_DETECT_WIDE_PX)
         med_px = int(Config.VISION_FACE_DETECT_MED_PX)
 
         if w > wide_px:
-            detect_scale = 0.65
+            detect_scale = 0.5
         elif w > med_px:
-            detect_scale = 0.8
+            detect_scale = 0.65
 
         work = enhanced
         if detect_scale < 1.0:
@@ -429,9 +449,9 @@ class FaceRecognitionService:
 
         raw = self._cascade_face.detectMultiScale(
             work,
-            scaleFactor=1.08,
-            minNeighbors=6,
-            minSize=(28, 28),
+            scaleFactor=1.1,
+            minNeighbors=4,
+            minSize=(24, 24),
             flags=cv2.CASCADE_SCALE_IMAGE
         )
 
@@ -443,11 +463,9 @@ class FaceRecognitionService:
 
         boxes = stabilize_face_boxes(boxes, image_bgr.shape)
 
-        if len(boxes) == 0 or len(boxes) >= 4:
-            dnn_boxes = self._detect_faces_dnn(image_bgr)
-            dnn_boxes = stabilize_face_boxes(dnn_boxes, image_bgr.shape)
-            if dnn_boxes:
-                boxes = dnn_boxes
+        if dnn_boxes and boxes:
+            all_boxes = list(dnn_boxes) + list(boxes)
+            boxes = deduplicate_boxes(all_boxes, iou_threshold=0.5)
 
         return boxes
 

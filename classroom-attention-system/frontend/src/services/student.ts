@@ -1,4 +1,4 @@
-import { api } from './api'
+import { api } from './api';
 
 export interface Student {
     id: string
@@ -11,7 +11,7 @@ export interface Student {
 }
 
 export async function getStudents(classroomId: string): Promise<Student[]> {
-    return api.get(`/students?classroomId=${classroomId}`)
+  return api.get(`/students?classroomId=${classroomId}`);
 }
 
 export async function addStudent(data: {
@@ -21,21 +21,105 @@ export async function addStudent(data: {
     seatRow?: number
     seatCol?: number
 }): Promise<{ id: string; message: string }> {
-    return api.post('/students', data)
+  return api.post('/students', data);
 }
 
 export async function updateStudent(
-    id: string,
-    data: Partial<Student>
+  id: string,
+  data: Partial<Student>
 ): Promise<{ message: string }> {
-    return api.put(`/students/${id}`, data)
+  return api.put(`/students/${id}`, data);
 }
 
 export async function deleteStudent(id: string): Promise<{ message: string }> {
-    return api.delete(`/students/${id}`)
+  return api.delete(`/students/${id}`);
 }
 
-export async function registerFace(studentId: string, image: string | string[]): Promise<{
+export async function batchImportStudents(
+  classroomId: string,
+  file: File
+): Promise<{ message: string; importedCount: number }> {
+  const formData = new FormData();
+  formData.append('classroomId', classroomId);
+  formData.append('file', file);
+  return api.post('/students/import', formData);
+}
+
+export interface BatchImportImagesResult {
+  message: string
+  importedCount: number
+  imageCount: number
+  newStudentCount?: number
+  skipped?: string[]
+  skippedCount?: number
+}
+
+function getApiBase(path: string): string {
+  if (import.meta.env.DEV) {
+    return `/api${path}`;
+  }
+  return `${import.meta.env.VITE_API_URL || 'http://localhost:5000'}${path}`;
+}
+
+/** 导出学生名单 Excel，文件名为「班级名称+学生名单.xlsx」 */
+export async function exportStudentsExcel(
+  classroomId: string,
+  fallbackClassName?: string
+): Promise<void> {
+  const url = getApiBase(`/students/export?classroomId=${encodeURIComponent(classroomId)}`);
+  const resp = await fetch(url, { credentials: 'include' });
+  if (!resp.ok) {
+    let err: { error?: string } = { error: '导出失败' };
+    try {
+      err = await resp.json();
+    } catch {
+      /* ignore */
+    }
+    throw err;
+  }
+
+  const blob = await resp.blob();
+  let filename = fallbackClassName ? `${fallbackClassName}学生名单.xlsx` : '学生名单.xlsx';
+
+  const disposition = resp.headers.get('Content-Disposition');
+  if (disposition) {
+    const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+    const plainMatch = disposition.match(/filename="?([^";]+)"?/i);
+    if (utf8Match?.[1]) {
+      filename = decodeURIComponent(utf8Match[1]);
+    } else if (plainMatch?.[1]) {
+      filename = plainMatch[1];
+    }
+  }
+
+  const objectUrl = window.URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = objectUrl;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.URL.revokeObjectURL(objectUrl);
+}
+
+export async function batchImportStudentsFromImages(
+  classroomId: string,
+  files: File[],
+  options: { timeoutMs?: number } = {}
+): Promise<BatchImportImagesResult> {
+  const formData = new FormData();
+  formData.append('classroomId', classroomId);
+  files.forEach((f) => formData.append('images', f));
+  return api.post('/students/import/images', formData, {
+    timeoutMs: options.timeoutMs ?? 300000,
+  });
+}
+
+export async function registerFace(
+  studentId: string,
+  image: string | string[],
+  options: { timeoutMs?: number } = {}
+): Promise<{
     message: string
     features: number[]
     featureCount: number
@@ -43,12 +127,12 @@ export async function registerFace(studentId: string, image: string | string[]):
     rejectedSamples?: number
     templateCount?: number
 }> {
-    if (Array.isArray(image)) {
-        return api.post('/students/face/register', { studentId, images: image })
-    }
-    return api.post('/students/face/register', { studentId, image })
+  if (Array.isArray(image)) {
+    return api.post('/students/face/register', { studentId, images: image }, { timeoutMs: options.timeoutMs });
+  }
+  return api.post('/students/face/register', { studentId, image }, { timeoutMs: options.timeoutMs });
 }
 
 export async function deleteFace(studentId: string): Promise<{ message: string }> {
-    return api.post('/students/face/delete', { studentId })
+  return api.post('/students/face/delete', { studentId });
 }

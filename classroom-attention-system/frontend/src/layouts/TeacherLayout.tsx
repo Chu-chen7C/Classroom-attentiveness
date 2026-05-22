@@ -1,4 +1,5 @@
-import { Layout, Menu, Avatar, Dropdown, Badge, Space, Typography } from 'antd'
+import { Layout, Menu, Avatar, Dropdown, Badge, Space, Typography } from 'antd';
+import { useEffect, useState } from 'react';
 import {
   DashboardOutlined,
   TeamOutlined,
@@ -6,18 +7,20 @@ import {
   LogoutOutlined,
   BellOutlined,
   SettingOutlined,
-} from '@ant-design/icons'
-import HistoryIcon from '../assets/历史数据.svg'
-import MonitorIcon from '../assets/监控.svg'
-import MonitorServiceIcon from '../assets/监控服务.svg'
-import FaceIcon from '../assets/录入人脸.svg'
-import ReportIcon from '../assets/报告.svg'
-import { Outlet, useLocation, useNavigate } from 'react-router-dom'
-import type { User } from '../types'
-import Particles from '../components/Particles'
+} from '@ant-design/icons';
+import HistoryIcon from '../assets/历史数据.svg';
+import MonitorIcon from '../assets/监控.svg';
+import MonitorDataIcon from '../assets/数据.svg';
+import MonitorServiceIcon from '../assets/监控服务.svg';
+import FaceIcon from '../assets/录入人脸.svg';
+import ReportIcon from '../assets/报告.svg';
+import { Outlet, useLocation, useNavigate } from 'react-router-dom';
+import type { User } from '../types';
+import Particles from '../components/Particles';
+import CameraMonitor from '../pages/teacher/CameraMonitor';
 
-const { Header, Sider, Content } = Layout
-const { Text } = Typography
+const { Header, Sider, Content } = Layout;
+const { Text } = Typography;
 
 interface TeacherLayoutProps {
   user: User
@@ -25,8 +28,16 @@ interface TeacherLayoutProps {
 }
 
 const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
-  const location = useLocation()
-  const navigate = useNavigate()
+  const location = useLocation();
+  const navigate = useNavigate();
+  const [monitorActivated, setMonitorActivated] = useState(false);
+  const isMonitorRoute = location.pathname === '/monitor';
+
+  useEffect(() => {
+    if (isMonitorRoute && !monitorActivated) {
+      setMonitorActivated(true);
+    }
+  }, [isMonitorRoute, monitorActivated]);
 
   const menuItems = [
     {
@@ -51,13 +62,8 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
     },
     {
       key: '/realtime',
-      icon: <img src={MonitorIcon} style={{ width: 32, height: 32, filter: 'brightness(0) invert(1)' }} />,
-      label: '实时监控',
-    },
-    {
-      key: '/quiz',
-      icon: <img src={MonitorIcon} style={{ width: 32, height: 32, filter: 'brightness(0) invert(1)' }} />,
-      label: '答题管理',
+      icon: <img src={MonitorDataIcon} style={{ width: 32, height: 32, filter: 'brightness(0) invert(1)' }} />,
+      label: '实时监控数据',
     },
     {
       key: '/history',
@@ -69,7 +75,7 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
       icon: <img src={ReportIcon} style={{ width: 32, height: 32, filter: 'brightness(0) invert(1)' }} />,
       label: '报告导出',
     },
-  ]
+  ];
 
   const userMenuItems = [
     {
@@ -91,19 +97,19 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
       label: '退出登录',
       danger: true,
     },
-  ]
+  ];
 
   const handleMenuClick = ({ key }: { key: string }) => {
     if (key === 'logout') {
-      onLogout()
+      onLogout();
     } else if (key === 'profile') {
       // 处理个人中心
     } else if (key === 'settings') {
       // 处理设置
     } else {
-      navigate(key)
+      navigate(key);
     }
-  }
+  };
 
   return (
     <Layout style={{ minHeight: '100vh', background: '#f8fafc' }}>
@@ -155,7 +161,10 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
           }
           .main-grid-bg {
             position: relative;
-            background: linear-gradient(45deg, #3498db, #2ecc71) !important;
+            background:
+              linear-gradient(125deg, rgba(56, 189, 248, 0.22) 0%, transparent 52%),
+              linear-gradient(235deg, rgba(125, 211, 252, 0.28) 0%, transparent 48%),
+              linear-gradient(180deg, rgba(224, 242, 254, 0.95) 0%, rgba(240, 249, 255, 0.92) 45%, rgba(219, 234, 254, 0.88) 100%) !important;
             box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1);
             overflow: hidden;
           }
@@ -165,8 +174,8 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
             width: 100%;
             height: 100%;
             background-image:
-              linear-gradient(90deg, rgba(255, 255, 255, 0.1) 1px, transparent 1px),
-              linear-gradient(rgba(255, 255, 255, 0.1) 1px, transparent 1px);
+              linear-gradient(90deg, rgba(255, 255, 255, 0.18) 1px, transparent 1px),
+              linear-gradient(rgba(255, 255, 255, 0.14) 1px, transparent 1px);
             background-size: 20px 20px;
             pointer-events: none;
             z-index: 0;
@@ -177,7 +186,10 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
           }
           .content-grid-bg {
             position: relative;
-            background: linear-gradient(45deg, #3498db, #2ecc71) !important;
+            background:
+              linear-gradient(125deg, rgba(56, 189, 248, 0.2) 0%, transparent 52%),
+              linear-gradient(235deg, rgba(125, 211, 252, 0.26) 0%, transparent 48%),
+              linear-gradient(180deg, rgba(255, 255, 255, 0.38) 0%, rgba(224, 242, 254, 0.96) 36%, rgba(219, 234, 254, 0.92) 100%) !important;
             box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1) !important;
             border-radius: 10px !important;
             overflow: hidden;
@@ -188,8 +200,8 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
             width: 100%;
             height: 100%;
             background-image:
-              linear-gradient(90deg, rgba(255, 255, 255, 0.1) 1px, transparent 1px),
-              linear-gradient(rgba(255, 255, 255, 0.1) 1px, transparent 1px);
+              linear-gradient(90deg, rgba(255, 255, 255, 0.18) 1px, transparent 1px),
+              linear-gradient(rgba(255, 255, 255, 0.14) 1px, transparent 1px);
             background-size: 20px 20px;
             pointer-events: none;
             z-index: 0;
@@ -277,24 +289,9 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
           theme="dark"
         />
 
-        {/* 底部信息 */}
-        <div
-          style={{
-            position: 'absolute',
-            bottom: 0,
-            left: 0,
-            right: 0,
-            padding: '16px 20px',
-            borderTop: '1px solid rgba(255,255,255,0.1)',
-          }}
-        >
-          <Text style={{ color: 'rgba(255,255,255,0.5)', fontSize: 12 }}>
-            © 2024 课堂专注度系统
-          </Text>
-        </div>
       </Sider>
 
-      <Layout className="main-grid-bg" style={{ background: 'transparent' }}>
+      <Layout className="main-grid-bg">
         {/* 粒子背景 */}
         <div style={{ position: 'relative', width: '100%', height: 72 }}>
           <Particles
@@ -357,10 +354,10 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
                   transition: 'all 0.3s',
                 }}
                 onMouseEnter={(e) => {
-                  e.currentTarget.style.background = '#e6f7ff'
+                  e.currentTarget.style.background = '#e6f7ff';
                 }}
                 onMouseLeave={(e) => {
-                  e.currentTarget.style.background = '#f8fafc'
+                  e.currentTarget.style.background = '#f8fafc';
                 }}
               >
                 <BellOutlined style={{ fontSize: 18, color: '#666' }} />
@@ -385,10 +382,10 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
                   transition: 'all 0.3s',
                 }}
                 onMouseEnter={(e) => {
-                  e.currentTarget.style.background = '#e6f7ff'
+                  e.currentTarget.style.background = '#e6f7ff';
                 }}
                 onMouseLeave={(e) => {
-                  e.currentTarget.style.background = '#f8fafc'
+                  e.currentTarget.style.background = '#f8fafc';
                 }}
               >
                 <Avatar
@@ -397,11 +394,11 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
                     background: 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)',
                   }}
                 >
-                  {user.name.charAt(0)}
+                  {(user.name || user.username || 'U').charAt(0)}
                 </Avatar>
                 <div>
                   <div style={{ fontSize: 14, fontWeight: 600, color: '#1a1a2e' }}>
-                    {user.name}
+                    {user.name || user.username || '未知用户'}
                   </div>
                   <div style={{ fontSize: 12, color: '#999' }}>
                     {user.role === 'teacher' ? '教师' : '学生'}
@@ -418,16 +415,22 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
           style={{
             margin: 24,
             padding: 28,
-            background: 'transparent',
             minHeight: 280,
             boxShadow: 'none',
           }}
         >
-          <Outlet />
+          {(monitorActivated || isMonitorRoute) && (
+            <div style={{ display: isMonitorRoute ? 'block' : 'none' }}>
+              <CameraMonitor />
+            </div>
+          )}
+          <div style={{ display: isMonitorRoute ? 'none' : 'block' }}>
+            <Outlet />
+          </div>
         </Content>
       </Layout>
     </Layout>
-  )
-}
+  );
+};
 
-export default TeacherLayout
+export default TeacherLayout;
