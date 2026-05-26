@@ -20,7 +20,7 @@
 ### 后端
 - **框架**：Flask + Flask-SocketIO
 - **数据库**：SQL Server
-- **AI 模型**：YOLOv8 + MediaPipe Pose
+- **AI 模型**：YOLO11n-pose（人体+姿态）+ YuNet/SFace（人脸）+ YOLO11n-cls（专注分类，自训练）
 - **语言**：Python 3.8+
 
 ### 前端
@@ -177,12 +177,23 @@ npm run dev
 
 ### AI 模型配置
 
-系统使用以下预训练模型（已在 `backend/models/` 目录）：
+监控与训练统一使用 **YOLO11n**（Ultralytics，见 `docs/yolo11-training.md`）：
 
-- `yolov10n.pt` - YOLOv10 目标检测模型
-- `yolov8n-pose.pt` - YOLOv8 姿态估计模型
+| 文件 | 用途 |
+|------|------|
+| `yolo11n-pose.pt` | 实时监控：人体框 + 17 关键点 |
+| `yolo11n-cls.pt` | 专注四分类训练基座 |
+| `yolo11n.pt` | 课堂行为 8 类检测训练基座 |
+| `face_detection_yunet_2023mar.onnx` | 人脸检测 |
+| `face_recognition_sface_2021dec.onnx` | 人脸识别 |
 
-首次运行时会自动下载所需模型。
+```bash
+cd backend
+python scripts/download_models.py          # YuNet + SFace
+python scripts/download_models.py --yolo11 # 可选：预下载 YOLO11n 到 models/
+```
+
+首次监控运行时 Ultralytics 也会自动下载缺失的 `.pt` 权重。
 
 ## API 文档
 

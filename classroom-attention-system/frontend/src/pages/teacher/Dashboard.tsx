@@ -1,6 +1,6 @@
  
 import { useState, useEffect } from 'react';
-import { Row, Col, Card, Button, List, Progress, Space, Avatar, Badge, Empty, Spin, message } from 'antd';
+import { Row, Col, Card, Button, List, Progress, Space, Avatar, Badge, Empty, Spin, message, Alert } from 'antd';
 import {
   PlayCircleOutlined,
   ArrowRightOutlined,
@@ -25,9 +25,11 @@ import {
   type OverallStats,
   type FocusStatDailyRow,
 } from '../../services/attention';
+import { useAttentionScoring } from '../../hooks/useAttentionScoring';
 
 const Dashboard = () => {
   const navigate = useNavigate();
+  const { scoreColor } = useAttentionScoring();
   const [currentClassroom, setCurrentClassroom] = useState<Classroom | null>(null);
   const [attentionStats, setAttentionStats] = useState({
     avgScore: 0,
@@ -36,6 +38,8 @@ const Dashboard = () => {
     lowRate: 0,
   });
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [rankLoading, setRankLoading] = useState(false);
   const [topStudents, setTopStudents] = useState<Array<{
     studentNumber: string
     name: string
@@ -46,9 +50,18 @@ const Dashboard = () => {
   const [focusDailyRows, setFocusDailyRows] = useState<FocusStatDailyRow[]>([]);
 
   useEffect(() => {
-    async function fetchData() {
+    let cancelled = false;
+
+    async function fetchDashboard() {
+      setLoading(true);
+      setLoadError(null);
       try {
-        const stats = await getOverviewStats();
+        const [stats, classrooms] = await Promise.all([
+          getOverviewStats(),
+          getClassrooms(),
+        ]);
+        if (cancelled) return;
+
         const high = stats.highAttentionRate || 0;
         setAttentionStats({
           avgScore: stats.avgAttentionScore || 0,
@@ -57,7 +70,6 @@ const Dashboard = () => {
           lowRate: Math.max(0, 100 - high - Math.max(0, 100 - high * 2)),
         });
 
-        const classrooms = await getClassrooms();
         if (classrooms.length > 0) {
           const latest = classrooms[0];
           setCurrentClassroom({
@@ -66,29 +78,51 @@ const Dashboard = () => {
             teacherName: '',
             startTime: latest.startTime || new Date().toLocaleString(),
           });
+          setLoading(false);
 
-          try {
-            const historyData = await getHistoryReview(Number(latest.id));
-            setOverallStats(historyData.overallStats);
-            setTopStudents(historyData.overallStats?.topStudents?.slice(0, 5) || []);
-          } catch {
-            console.warn('[Dashboard] 无法获取排名数据');
-          }
-
-          try {
-            const fd = await getFocusStatDaily(Number(latest.id), 14);
-            setFocusDailyRows(fd.records || []);
-          } catch {
-            setFocusDailyRows([]);
-          }
+          setRankLoading(true);
+          void Promise.allSettled([
+            getHistoryReview(Number(latest.id), { days: 7 }),
+            getFocusStatDaily(Number(latest.id), 14),
+          ]).then(([historyResult, focusResult]) => {
+            if (cancelled) return;
+            if (historyResult.status === 'fulfilled') {
+              setOverallStats(historyResult.value.overallStats);
+              setTopStudents(historyResult.value.overallStats?.topStudents?.slice(0, 5) || []);
+            } else {
+              console.warn('[Dashboard] 无法获取排名数据', historyResult.reason);
+              setOverallStats(null);
+              setTopStudents([]);
+            }
+            if (focusResult.status === 'fulfilled') {
+              setFocusDailyRows(focusResult.value.records || []);
+            } else {
+              setFocusDailyRows([]);
+            }
+            setRankLoading(false);
+          });
+        } else {
+          setCurrentClassroom(null);
+          setOverallStats(null);
+          setTopStudents([]);
+          setFocusDailyRows([]);
+          setLoading(false);
         }
       } catch (err) {
+        if (cancelled) return;
         console.error('获取仪表盘数据失败:', err);
-      } finally {
+        setLoadError('加载首页数据失败，请确认已登录且后端服务正常');
+        message.error('加载首页概览失败');
         setLoading(false);
+        setRankLoading(false);
       }
     }
-    fetchData();
+
+    void fetchDashboard();
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const quickActions = [
@@ -160,6 +194,24 @@ const Dashboard = () => {
       <div style={{ textAlign: 'center', padding: 120 }}>
         <Spin size="large" />
         <div style={{ marginTop: 16, color: '#999' }}>加载仪表盘数据中...</div>
+      </div>
+    );
+  }
+
+  if (loadError) {
+    return (
+      <div style={{ padding: 48 }}>
+        <Alert
+          type="error"
+          showIcon
+          message="首页概览加载失败"
+          description={loadError}
+          action={
+            <Button size="small" onClick={() => window.location.reload()}>
+              重新加载
+            </Button>
+          }
+        />
       </div>
     );
   }
@@ -304,7 +356,9 @@ const Dashboard = () => {
                       lineHeight: 1,
                     }}
                   >
-                    {stat.precision ? stat.value.toFixed(stat.precision) : stat.value}
+                    {typeof stat.value === 'number' && stat.precision
+                      ? stat.value.toFixed(stat.precision)
+                      : stat.value ?? '—'}
                     <span style={{ fontSize: 16, fontWeight: 400, marginLeft: 4 }}>
                       {stat.suffix}
                     </span>
@@ -434,9 +488,12 @@ const Dashboard = () => {
               </Space>
             }
             extra={
-              <Button type="link" onClick={() => navigate('/history')} style={{ color: '#667eea' }}>
-                查看全部
-              </Button>
+              <Space>
+                {rankLoading && <Spin size="small" />}
+                <Button type="link" onClick={() => navigate('/history')} style={{ color: '#667eea' }}>
+                  查看全部
+                </Button>
+              </Space>
             }
             style={{ borderRadius: 16, border: 'none' }}
             styles={{ header: { borderBottom: '1px solid #f0f0f0', padding: '16px 24px' }, body: { padding: 16 } }}
@@ -476,12 +533,12 @@ const Dashboard = () => {
                     />
                     <div
                       style={{
-                        color: item.avgScore >= 7 ? '#52c41a' : item.avgScore >= 4 ? '#faad14' : '#f5222d',
+                        color: scoreColor(item.avgScore),
                         fontWeight: 700,
                         fontSize: 18,
                       }}
                     >
-                      {item.avgScore.toFixed(1)}分
+                      {Number(item.avgScore ?? 0).toFixed(1)}分
                     </div>
                   </List.Item>
                 )}

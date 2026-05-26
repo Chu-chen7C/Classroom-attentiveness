@@ -119,9 +119,38 @@ class Config:
     EXPRESSION_WEIGHT = float(os.getenv('EXPRESSION_WEIGHT', '0.45'))
     POSTURE_WEIGHT = float(os.getenv('POSTURE_WEIGHT', '0.55'))
 
-    # Attention level thresholds
-    HIGH_ATTENTION_MIN = int(os.getenv('HIGH_ATTENTION_MIN', '8'))
-    MEDIUM_ATTENTION_MIN = int(os.getenv('MEDIUM_ATTENTION_MIN', '5'))
+    # Attention level thresholds (0–10，全系统统一：监控/API/SQL/报表)
+    HIGH_ATTENTION_MIN = float(os.getenv('HIGH_ATTENTION_MIN', '6.5'))
+    MEDIUM_ATTENTION_MIN = float(os.getenv('MEDIUM_ATTENTION_MIN', '3.5'))
+
+    # 窗内 αᵢ 加权专注度：A(t) = S₀ + Σ αᵢ·fᵢ(t)
+    ATTENTION_FUSION_BASE_SCORE = float(os.getenv('ATTENTION_FUSION_BASE_SCORE', '6.8'))
+    ATTENTION_ALPHA_ATTENTIVE = float(os.getenv('ATTENTION_ALPHA_ATTENTIVE', '2.8'))
+    ATTENTION_ALPHA_HEAD_DOWN = float(os.getenv('ATTENTION_ALPHA_HEAD_DOWN', '-0.3'))
+    ATTENTION_ALPHA_HEAD_DOWN_WRITING = float(os.getenv('ATTENTION_ALPHA_HEAD_DOWN_WRITING', '1.8'))
+    ATTENTION_ALPHA_CHAT = float(os.getenv('ATTENTION_ALPHA_CHAT', '-2.2'))
+    ATTENTION_ALPHA_OTHER = float(os.getenv('ATTENTION_ALPHA_OTHER', '0.0'))
+    ATTENTION_BOOST_HAND_RAISE = float(os.getenv('ATTENTION_BOOST_HAND_RAISE', '0.5'))
+    ATTENTION_CAP_SLEEPING = float(os.getenv('ATTENTION_CAP_SLEEPING', '2.5'))
+
+    # 眼部状态对专注度的修正（替代模糊表情模块）
+    ATTENTION_EYE_OPEN_BOOST = float(os.getenv('ATTENTION_EYE_OPEN_BOOST', '0.35'))
+    ATTENTION_EYE_CLOSED_CAP = float(os.getenv('ATTENTION_EYE_CLOSED_CAP', '3.5'))
+    ATTENTION_EYE_PARTIAL_CAP = float(os.getenv('ATTENTION_EYE_PARTIAL_CAP', '4.8'))
+    # 明确低头时专注度分数上限（与展示一致）
+    ATTENTION_SCORE_CAP_HEAD_DOWN = float(os.getenv('ATTENTION_SCORE_CAP_HEAD_DOWN', '6.4'))
+
+    # 实时监控数据页：拉取最近 N 分钟内每位已录入学生的最新一条记录
+    REALTIME_DATA_WINDOW_MINUTES = int(os.getenv('REALTIME_DATA_WINDOW_MINUTES', '30'))
+
+    # 智谱 GLM 大模型 — 实时监控互动建议
+    AI_SUGGESTION_ENABLED = os.getenv('AI_SUGGESTION_ENABLED', 'true').lower() in ('1', 'true', 'yes')
+    AI_SUGGESTION_INTERVAL_MINUTES = int(os.getenv('AI_SUGGESTION_INTERVAL_MINUTES', '5'))
+    GLM_API_KEY = os.getenv('GLM_API_KEY', '')
+    GLM_API_BASE = os.getenv('GLM_API_BASE', 'https://open.bigmodel.cn/api/paas/v4')
+    GLM_MODEL = os.getenv('GLM_MODEL', 'glm-4.5-air')
+    GLM_TEMPERATURE = float(os.getenv('GLM_TEMPERATURE', '0.6'))
+    GLM_REQUEST_TIMEOUT_SEC = int(os.getenv('GLM_REQUEST_TIMEOUT_SEC', '90'))
 
     # Camera and calibration settings
     CAMERA_DISTANCE_M = float(os.getenv('CAMERA_DISTANCE_M', '10.0'))
@@ -132,14 +161,26 @@ class Config:
     FLASK_HOST = os.getenv('FLASK_HOST', '0.0.0.0')
     FLASK_PORT = int(os.getenv('FLASK_PORT', '5000'))
 
-    # Vision and inference settings
-    VISION_YOLO_IMGSZ = int(os.getenv('VISION_YOLO_IMGSZ', '640'))
-    VISION_YOLO_CONF = float(os.getenv('VISION_YOLO_CONF', '0.25'))
-    VISION_YOLO_IOU = float(os.getenv('VISION_YOLO_IOU', '0.45'))
-    VISION_YOLO_USE_TRACK = os.getenv('VISION_YOLO_USE_TRACK', 'true').lower() in ('1', 'true', 'yes')
-    VISION_POSE_IMGSZ = int(os.getenv('VISION_POSE_IMGSZ', '640'))
-    VISION_POSE_CONF = float(os.getenv('VISION_POSE_CONF', '0.25'))
-    VISION_POSE_IOU = float(os.getenv('VISION_POSE_IOU', '0.45'))
+    # Vision and inference settings（方案 A：YOLO11n-pose 统一人体+姿态）
+    VISION_POSE_MODEL = os.getenv('VISION_POSE_MODEL', 'yolo11n-pose.pt').strip()
+    VISION_POSE_IMGSZ = int(
+        os.getenv('VISION_POSE_IMGSZ') or os.getenv('VISION_YOLO_IMGSZ', '640')
+    )
+    VISION_POSE_CONF = float(
+        os.getenv('VISION_POSE_CONF') or os.getenv('VISION_YOLO_CONF', '0.25')
+    )
+    VISION_POSE_IOU = float(
+        os.getenv('VISION_POSE_IOU') or os.getenv('VISION_YOLO_IOU', '0.45')
+    )
+    VISION_POSE_USE_TRACK = os.getenv(
+        'VISION_POSE_USE_TRACK',
+        os.getenv('VISION_YOLO_USE_TRACK', 'true'),
+    ).lower() in ('1', 'true', 'yes')
+    # 已废弃：仅作 .env 向后兼容，新配置请使用 VISION_POSE_*
+    VISION_YOLO_IMGSZ = VISION_POSE_IMGSZ
+    VISION_YOLO_CONF = VISION_POSE_CONF
+    VISION_YOLO_IOU = VISION_POSE_IOU
+    VISION_YOLO_USE_TRACK = VISION_POSE_USE_TRACK
     VISION_POSE_PERSON_MATCH_MIN_IOU = float(os.getenv('VISION_POSE_PERSON_MATCH_MIN_IOU', '0.25'))
     VISION_POSE_MIN_CONFIDENCE = float(os.getenv('VISION_POSE_MIN_CONFIDENCE', '0.3'))
     VISION_POSE_KEYPOINT_MIN_CONFIDENCE = float(os.getenv('VISION_POSE_KEYPOINT_MIN_CONFIDENCE', '0.35'))
@@ -155,7 +196,11 @@ class Config:
     VISION_TRACK_STATE_HISTORY = int(os.getenv('VISION_TRACK_STATE_HISTORY', '7'))
     VISION_TRACK_EYE_HISTORY = int(os.getenv('VISION_TRACK_EYE_HISTORY', '5'))
     # 监控 API 每人脸轨迹上聚合的帧数（分数取算术平均，离散状态取众数）
-    VISION_MONITOR_AGG_FRAMES = int(os.getenv('VISION_MONITOR_AGG_FRAMES', '3'))
+    VISION_MONITOR_AGG_FRAMES = int(os.getenv('VISION_MONITOR_AGG_FRAMES', '6'))
+    VISION_BEHAVIOR_STABILIZE_FRAMES = int(os.getenv('VISION_BEHAVIOR_STABILIZE_FRAMES', '7'))
+    VISION_BEHAVIOR_SWITCH_RATIO = float(os.getenv('VISION_BEHAVIOR_SWITCH_RATIO', '0.55'))
+    VISION_TRACK_MATCH_SCORE = float(os.getenv('VISION_TRACK_MATCH_SCORE', '0.32'))
+    VISION_POSE_FACE_PERSON_MIN_IOU = float(os.getenv('VISION_POSE_FACE_PERSON_MIN_IOU', '0.12'))
 
     # 课堂行为分类器（人体 ROI + 3 秒时序融合）
     ATTENTION_CLS_ENABLED = os.getenv('ATTENTION_CLS_ENABLED', 'true').lower() in ('1', 'true', 'yes')
@@ -169,7 +214,102 @@ class Config:
     ATTENTION_CLS_FRAME_STRIDE = int(os.getenv('ATTENTION_CLS_FRAME_STRIDE', '1'))
     ATTENTION_CLS_FRAME_STRIDE_HIGH_LOAD = int(os.getenv('ATTENTION_CLS_FRAME_STRIDE_HIGH_LOAD', '3'))
     # 分类器与启发式融合权重（1.0=完全使用分类器结果）
-    ATTENTION_CLS_BLEND_WEIGHT = float(os.getenv('ATTENTION_CLS_BLEND_WEIGHT', '1.0'))
+    ATTENTION_CLS_BLEND_WEIGHT = float(os.getenv('ATTENTION_CLS_BLEND_WEIGHT', '0.55'))
+    # 几何判定低头时，分类器融合权重上限（避免「认真听课」覆盖低头）
+    ATTENTION_CLS_BLEND_WEIGHT_HEAD_DOWN = float(
+        os.getenv('ATTENTION_CLS_BLEND_WEIGHT_HEAD_DOWN', '0.15')
+    )
+    ATTENTION_CLS_CHAT_CONF_THRESHOLD = float(os.getenv('ATTENTION_CLS_CHAT_CONF_THRESHOLD', '0.42'))
+
+    # head_pose：眼部开闭 + 头部朝向（pitch/骨架优先，避免误判抬头为低头）
+    HEAD_POSE_EYE_CLOSED_BLUR_MAX = float(os.getenv('HEAD_POSE_EYE_CLOSED_BLUR_MAX', '85'))
+    # 俯视摄像头安装俯角补偿（度）；正视屏幕/抬头看镜头时 pitch 常虚高
+    HEAD_PITCH_CAMERA_BIAS = float(os.getenv('HEAD_PITCH_CAMERA_BIAS', '8.0'))
+    HEAD_PITCH_DOWN_DEG = float(os.getenv('HEAD_PITCH_DOWN_DEG', '10.0'))
+    # 躯干低头软阈值（配合「眼不可见」或骨架）
+    HEAD_PITCH_DOWN_SOFT_DEG = float(os.getenv('HEAD_PITCH_DOWN_SOFT_DEG', '7.0'))
+    HEAD_PITCH_UP_DEG = float(os.getenv('HEAD_PITCH_UP_DEG', '-12.0'))
+    HEAD_YAW_SIDE_DEG = float(os.getenv('HEAD_YAW_SIDE_DEG', '18.0'))
+    # 鼻点相对肩中心横向偏移 / 肩宽，超过该比例判为转头
+    HEAD_TURN_NOSE_OFFSET_RATIO = float(os.getenv('HEAD_TURN_NOSE_OFFSET_RATIO', '0.28'))
+    HEAD_POSE_HEAD_DOWN_ASPECT_MIN = float(os.getenv('HEAD_POSE_HEAD_DOWN_ASPECT_MIN', '0.88'))
+    HEAD_DOWN_FACE_REL_Y_IN_PERSON = float(os.getenv('HEAD_DOWN_FACE_REL_Y_IN_PERSON', '0.60'))
+    HEAD_DOWN_FACE_REL_Y_SOFT = float(os.getenv('HEAD_DOWN_FACE_REL_Y_SOFT', '0.54'))
+    HEAD_POSE_NOSE_BELOW_SHOULDER_PX = float(os.getenv('HEAD_POSE_NOSE_BELOW_SHOULDER_PX', '12.0'))
+    # 鼻点低于肩线 = 肩宽 × 该比例（替代纯固定像素，远景更灵敏）
+    HEAD_NOSE_BELOW_SHOULDER_RATIO = float(os.getenv('HEAD_NOSE_BELOW_SHOULDER_RATIO', '0.06'))
+    # 肩-髋躯干前倾：头在躯干上段比例超过该值视为俯身
+    HEAD_TRUNK_BOW_RATIO_MIN = float(os.getenv('HEAD_TRUNK_BOW_RATIO_MIN', '0.28'))
+    # 无骨架时：脸框宽高比 / 框位推断低头
+    HEAD_DOWN_FACE_ASPECT_MIN = float(os.getenv('HEAD_DOWN_FACE_ASPECT_MIN', '0.94'))
+    HEAD_DOWN_FACE_BOX_ASPECT_MIN = float(os.getenv('HEAD_DOWN_FACE_BOX_ASPECT_MIN', '1.02'))
+    HEAD_POSE_SCORE_EYE_CLOSED = float(os.getenv('HEAD_POSE_SCORE_EYE_CLOSED', '3.5'))
+    HEAD_POSE_SCORE_EYE_PARTIAL = float(os.getenv('HEAD_POSE_SCORE_EYE_PARTIAL', '4.8'))
+    HEAD_POSE_SCORE_HEAD_DOWN = float(os.getenv('HEAD_POSE_SCORE_HEAD_DOWN', '6.2'))
+    HEAD_POSE_SCORE_HEAD_UP = float(os.getenv('HEAD_POSE_SCORE_HEAD_UP', '6.5'))
+    HEAD_POSE_SCORE_LOOKING_SIDE = float(os.getenv('HEAD_POSE_SCORE_LOOKING_SIDE', '6.8'))
+    HEAD_POSE_SCORE_FORWARD = float(os.getenv('HEAD_POSE_SCORE_FORWARD', '9.0'))
+
+    # EAR 眼部检测（MediaPipe，不可用时回退 Haar）
+    EYE_EAR_ENABLED = os.getenv('EYE_EAR_ENABLED', 'true').lower() in ('1', 'true', 'yes')
+    EYE_EAR_BOTH_CLOSED_THRESHOLD = float(os.getenv('EYE_EAR_BOTH_CLOSED_THRESHOLD', '0.18'))
+    EYE_EAR_SINGLE_CLOSED_THRESHOLD = float(os.getenv('EYE_EAR_SINGLE_CLOSED_THRESHOLD', '0.21'))
+
+    # 行为时序计时（秒）
+    BEHAVIOR_HEAD_DOWN_DURATION_SEC = float(os.getenv('BEHAVIOR_HEAD_DOWN_DURATION_SEC', '3.0'))
+    BEHAVIOR_EYE_CLOSED_DURATION_SEC = float(os.getenv('BEHAVIOR_EYE_CLOSED_DURATION_SEC', '2.0'))
+    BEHAVIOR_CHAT_SIDE_DURATION_SEC = float(os.getenv('BEHAVIOR_CHAT_SIDE_DURATION_SEC', '1.0'))
+    ATTENTION_SCORE_CAP_CHAT = float(os.getenv('ATTENTION_SCORE_CAP_CHAT', '5.5'))
+    BEHAVIOR_STILLNESS_DURATION_SEC = float(os.getenv('BEHAVIOR_STILLNESS_DURATION_SEC', '4.0'))
+    BEHAVIOR_STILLNESS_PX = float(os.getenv('BEHAVIOR_STILLNESS_PX', '5.0'))
+
+    # 写字场景判定（姿态 + 腕部区域 + 微动）
+    WRITING_CONFIRM_DURATION_SEC = float(os.getenv('WRITING_CONFIRM_DURATION_SEC', '1.5'))
+    WRITING_FRAME_SCORE_THRESHOLD = float(os.getenv('WRITING_FRAME_SCORE_THRESHOLD', '0.45'))
+    WRITING_DESK_BAND_Y_MIN = float(os.getenv('WRITING_DESK_BAND_Y_MIN', '0.55'))
+    WRITING_DESK_BAND_Y_MAX = float(os.getenv('WRITING_DESK_BAND_Y_MAX', '0.88'))
+    WRITING_PITCH_MILD_MIN_DEG = float(os.getenv('WRITING_PITCH_MILD_MIN_DEG', '10.0'))
+    WRITING_PITCH_MILD_MAX_DEG = float(os.getenv('WRITING_PITCH_MILD_MAX_DEG', '35.0'))
+    WRITING_FACE_REL_Y_MIN = float(os.getenv('WRITING_FACE_REL_Y_MIN', '0.52'))
+    WRITING_MICRO_MOTION_AMP_MIN = float(os.getenv('WRITING_MICRO_MOTION_AMP_MIN', '3.0'))
+    WRITING_MICRO_MOTION_AMP_MAX = float(os.getenv('WRITING_MICRO_MOTION_AMP_MAX', '45.0'))
+    WRITING_DESK_MOTION_EMA_MIN = float(os.getenv('WRITING_DESK_MOTION_EMA_MIN', '0.038'))
+    WRITING_SCORE_FLOOR = float(os.getenv('WRITING_SCORE_FLOOR', '7.0'))
+
+    # 课堂行为 YOLO 检测器（阶段 B：笔/本/举手/头姿/睡觉/手机）
+    BEHAVIOR_DET_ENABLED = os.getenv('BEHAVIOR_DET_ENABLED', 'true').lower() in ('1', 'true', 'yes')
+    BEHAVIOR_DET_MODEL_PATH = os.getenv('BEHAVIOR_DET_MODEL_PATH', '').strip()
+    BEHAVIOR_DET_IMGSZ = int(os.getenv('BEHAVIOR_DET_IMGSZ', '960'))
+    BEHAVIOR_DET_IMGSZ_HIGH_LOAD = int(os.getenv('BEHAVIOR_DET_IMGSZ_HIGH_LOAD', '640'))
+    BEHAVIOR_DET_CONF = float(os.getenv('BEHAVIOR_DET_CONF', '0.35'))
+    BEHAVIOR_DET_IOU = float(os.getenv('BEHAVIOR_DET_IOU', '0.45'))
+    BEHAVIOR_DET_PERSON_MATCH_MIN_IOU = float(os.getenv('BEHAVIOR_DET_PERSON_MATCH_MIN_IOU', '0.14'))
+    BEHAVIOR_DET_PEN_BOOK_WRITING_BOOST = float(os.getenv('BEHAVIOR_DET_PEN_BOOK_WRITING_BOOST', '0.22'))
+
+    # 行为证据策略：骨架优先 + 写字/玩手机需检测到物体
+    BEHAVIOR_POSE_FIRST_HEAD_DOWN = os.getenv('BEHAVIOR_POSE_FIRST_HEAD_DOWN', 'true').lower() in ('1', 'true', 'yes')
+    BEHAVIOR_CHAT_REQUIRE_POSE_YAW = os.getenv('BEHAVIOR_CHAT_REQUIRE_POSE_YAW', 'true').lower() in ('1', 'true', 'yes')
+    BEHAVIOR_HAND_RAISE_REQUIRE_POSE = os.getenv('BEHAVIOR_HAND_RAISE_REQUIRE_POSE', 'true').lower() in ('1', 'true', 'yes')
+    BEHAVIOR_REQUIRE_PEN_FOR_WRITING = os.getenv('BEHAVIOR_REQUIRE_PEN_FOR_WRITING', 'true').lower() in ('1', 'true', 'yes')
+    BEHAVIOR_REQUIRE_PHONE_FOR_PHONE = os.getenv('BEHAVIOR_REQUIRE_PHONE_FOR_PHONE', 'true').lower() in ('1', 'true', 'yes')
+    BEHAVIOR_PHONE_USE_DURATION_SEC = float(os.getenv('BEHAVIOR_PHONE_USE_DURATION_SEC', '1.2'))
+    ATTENTION_CLS_BLEND_WEIGHT_POSE_RELIABLE = float(os.getenv('ATTENTION_CLS_BLEND_WEIGHT_POSE_RELIABLE', '0.38'))
+    ATTENTION_SCORE_CAP_PHONE = float(os.getenv('ATTENTION_SCORE_CAP_PHONE', '4.5'))
+
+    # 监控帧质量 / 误检过滤（手挡镜头、失焦）
+    MONITOR_FRAME_QUALITY_ENABLED = os.getenv('MONITOR_FRAME_QUALITY_ENABLED', 'true').lower() in ('1', 'true', 'yes')
+    MONITOR_FRAME_MIN_LAPLACIAN = float(os.getenv('MONITOR_FRAME_MIN_LAPLACIAN', '22.0'))
+    MONITOR_FRAME_MIN_LUMA = float(os.getenv('MONITOR_FRAME_MIN_LUMA', '18.0'))
+    MONITOR_FRAME_MAX_LUMA = float(os.getenv('MONITOR_FRAME_MAX_LUMA', '238.0'))
+    MONITOR_FRAME_MIN_STD = float(os.getenv('MONITOR_FRAME_MIN_STD', '8.0'))
+    MONITOR_MAX_LOW_TEXTURE_BLOCK_RATIO = float(os.getenv('MONITOR_MAX_LOW_TEXTURE_BLOCK_RATIO', '0.82'))
+    MONITOR_BLOCK_LAPLACIAN_MIN = float(os.getenv('MONITOR_BLOCK_LAPLACIAN_MIN', '18.0'))
+    MONITOR_FACE_MIN_YUNET_SCORE = float(os.getenv('MONITOR_FACE_MIN_YUNET_SCORE', '0.52'))
+    MONITOR_FACE_MIN_BLUR = float(os.getenv('MONITOR_FACE_MIN_BLUR', '58.0'))
+    MONITOR_FACE_MIN_ASPECT = float(os.getenv('MONITOR_FACE_MIN_ASPECT', '0.62'))
+    MONITOR_FACE_MAX_ASPECT = float(os.getenv('MONITOR_FACE_MAX_ASPECT', '1.55'))
+    MONITOR_FACE_REQUIRE_LANDMARKS = os.getenv('MONITOR_FACE_REQUIRE_LANDMARKS', 'true').lower() in ('1', 'true', 'yes')
+    MONITOR_RESULT_HOLD_SEC = float(os.getenv('MONITOR_RESULT_HOLD_SEC', '1.2'))
 
     # 跟踪优化参数 - 减少ID切换
     VISION_TRACK_MAX_AGE = int(os.getenv('VISION_TRACK_MAX_AGE', '7'))
@@ -191,7 +331,7 @@ class Config:
     VISION_SKIP_FRAMES_ON_HIGH_LOAD = int(os.getenv('VISION_SKIP_FRAMES_ON_HIGH_LOAD', '3'))
 
     # Database performance settings
-    MONITOR_PERSIST_MIN_INTERVAL_SEC = float(os.getenv('MONITOR_PERSIST_MIN_INTERVAL_SEC', '1.5'))
+    MONITOR_PERSIST_MIN_INTERVAL_SEC = float(os.getenv('MONITOR_PERSIST_MIN_INTERVAL_SEC', '0.8'))
 
     # Connection pool settings
     DB_POOL_SIZE = int(os.getenv('DB_POOL_SIZE', '10'))
@@ -218,9 +358,9 @@ class Config:
                 raise ConfigValidationError("HIGH_ATTENTION_MIN must be greater than MEDIUM_ATTENTION_MIN")
 
             # Validate vision settings
-            ConfigValidator.validate_positive(cls.VISION_YOLO_IMGSZ, "VISION_YOLO_IMGSZ")
-            ConfigValidator.validate_range(cls.VISION_YOLO_CONF, 0.0, 1.0, "VISION_YOLO_CONF")
-            ConfigValidator.validate_range(cls.VISION_YOLO_IOU, 0.0, 1.0, "VISION_YOLO_IOU")
+            ConfigValidator.validate_positive(cls.VISION_POSE_IMGSZ, "VISION_POSE_IMGSZ")
+            ConfigValidator.validate_range(cls.VISION_POSE_CONF, 0.0, 1.0, "VISION_POSE_CONF")
+            ConfigValidator.validate_range(cls.VISION_POSE_IOU, 0.0, 1.0, "VISION_POSE_IOU")
 
             # Validate performance settings
             ConfigValidator.validate_range(cls.VISION_HIGH_LOAD_CPU_THRESHOLD, 50.0, 95.0, "VISION_HIGH_LOAD_CPU_THRESHOLD")
@@ -235,6 +375,9 @@ class Config:
             ConfigValidator.validate_range(cls.ATTENTION_CLS_CONF_THRESHOLD, 0.0, 1.0, "ATTENTION_CLS_CONF_THRESHOLD")
             ConfigValidator.validate_positive(cls.ATTENTION_CLS_FUSION_WINDOW_SEC, "ATTENTION_CLS_FUSION_WINDOW_SEC")
             ConfigValidator.validate_range(cls.ATTENTION_CLS_BLEND_WEIGHT, 0.0, 1.0, "ATTENTION_CLS_BLEND_WEIGHT")
+            ConfigValidator.validate_range(cls.HIGH_ATTENTION_MIN, 0.0, 10.0, "HIGH_ATTENTION_MIN")
+            ConfigValidator.validate_range(cls.MEDIUM_ATTENTION_MIN, 0.0, 10.0, "MEDIUM_ATTENTION_MIN")
+            ConfigValidator.validate_range(cls.ATTENTION_FUSION_BASE_SCORE, 0.0, 10.0, "ATTENTION_FUSION_BASE_SCORE")
 
             # Validate CORS origins
             ConfigValidator.validate_cors_origins(cls.CORS_ORIGINS, "CORS_ORIGINS")
@@ -275,8 +418,9 @@ class Config:
             },
             'cors_origins': cls.CORS_ORIGINS,
             'vision_settings': {
-                'yolo_imgsz': cls.VISION_YOLO_IMGSZ,
+                'pose_model': cls.VISION_POSE_MODEL,
                 'pose_imgsz': cls.VISION_POSE_IMGSZ,
+                'pose_use_track': cls.VISION_POSE_USE_TRACK,
                 'face_detection_threshold': cls.VISION_DNN_FACE_CONF,
                 'use_gpu': cls.VISION_USE_GPU,
                 'device': cls.VISION_DEVICE

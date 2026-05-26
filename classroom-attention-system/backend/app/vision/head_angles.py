@@ -29,21 +29,38 @@ def estimate_head_pose_degrees(keypoints: List[Any]) -> Tuple[Optional[float], O
     Returns (pitch_deg, yaw_deg, roll_deg); any component may be None if not estimable.
     """
     nose = _pt(keypoints, 0)
+    le = _pt(keypoints, 1)
+    re = _pt(keypoints, 2)
     ls = _pt(keypoints, 5)
     rs = _pt(keypoints, 6)
-    if nose is None or ls is None or rs is None:
+    if ls is None or rs is None:
         return None, None, None
 
     sx = (ls[0] + rs[0]) / 2.0
     sy = (ls[1] + rs[1]) / 2.0
     sh_w = max(abs(rs[0] - ls[0]), 35.0)
 
-    nx, ny = nose[0], nose[1]
-    dx = nx - sx
-    yaw_rad = math.atan2(dx, sh_w * 0.88)
-    yaw_deg = max(-88.0, min(88.0, math.degrees(yaw_rad) * 1.38))
+    # 俯仰用双眼中心（比单鼻点稳，减少「抬头看摄像头」被算成低头）
+    if le is not None and re is not None:
+        fx, fy = (le[0] + re[0]) / 2.0, (le[1] + re[1]) / 2.0
+    elif nose is not None:
+        fx, fy = nose[0], nose[1]
+    else:
+        return None, None, None
 
-    dy = ny - sy
+    dx = fx - sx
+    yaw_rad = math.atan2(dx, sh_w * 0.82)
+    yaw_deg = max(-88.0, min(88.0, math.degrees(yaw_rad) * 1.52))
+
+    # 耳点可见时融合，提高「左右看」偏航灵敏度
+    le_ear = _pt(keypoints, 3)
+    re_ear = _pt(keypoints, 4)
+    if le_ear is not None and re_ear is not None:
+        ear_dx = (le_ear[0] + re_ear[0]) / 2.0 - sx
+        ear_yaw = math.degrees(math.atan2(ear_dx, sh_w * 0.85)) * 1.35
+        yaw_deg = max(-88.0, min(88.0, 0.55 * yaw_deg + 0.45 * ear_yaw))
+
+    dy = fy - sy
     pitch_rad = math.atan2(dy, sh_w * 0.92)
     pitch_deg = max(-80.0, min(80.0, math.degrees(pitch_rad) * 1.22))
 

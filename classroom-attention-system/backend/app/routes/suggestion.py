@@ -3,8 +3,89 @@ from datetime import datetime
 from app.database import execute_query, execute_one, execute_insert, execute_update
 from app.utils.auth import token_required, teacher_required
 from app.services.suggestion_service import generate_suggestions, evaluate_suggestion_effect
+from app.services.ai_suggestion_service import (
+    ai_suggestions_enabled,
+    generate_ai_suggestions,
+    should_refresh_ai_suggestions,
+    mark_ai_generated,
+)
+from app.config import Config
 
 suggestion_bp = Blueprint('suggestion', __name__)
+
+_PRIORITY_UI_MAP = {
+    'P0': 'high',
+    'P1': 'high',
+    'P2': 'medium',
+    'P3': 'low',
+}
+
+
+def _priority_to_ui(priority: str) -> str:
+    return _PRIORITY_UI_MAP.get((priority or '').upper(), 'medium')
+
+
+def _serialize_suggestion_row(s: dict) -> dict:
+    return {
+        'id': str(s['id']),
+        'sessionId': s['session_id'],
+        'classroomId': str(s['classroom_id']),
+        'type': s['suggestion_type'],
+        'title': s['title'],
+        'description': s['description'],
+        'durationMinutes': s['duration_minutes'],
+        'materials': s['materials'],
+        'priority': _priority_to_ui(s['priority']),
+        'priorityCode': s['priority'],
+        'status': s['status'],
+        'triggerCondition': s['trigger_condition'],
+        'beforeAttentionRate': float(s['before_attention_rate']) if s['before_attention_rate'] else None,
+        'afterAttentionRate': float(s['after_attention_rate']) if s['after_attention_rate'] else None,
+        'effect': s['effect'],
+        'createdAt': _fmt(s['created_at']),
+        'executedAt': _fmt(s['executed_at']),
+        'source': 'ai' if (s.get('trigger_condition') or '').startswith('[AI]') else 'rules',
+    }
+
+
+def _dismiss_pending_for_classroom(classroom_id: int) -> None:
+    execute_update(
+        """UPDATE InteractionSuggestions
+           SET status = 'dismissed'
+           WHERE classroom_id = ? AND status = 'pending'""",
+        (classroom_id,),
+    )
+
+
+def _save_suggestions(classroom_id, session_id, stats, suggestions, *, ai_tag: bool = False):
+    saved_ids = []
+    for sug in suggestions:
+        trigger = sug.get('triggerCondition') or ''
+        if ai_tag and not trigger.startswith('[AI]'):
+            trigger = f'[AI] {trigger}'
+        sug_id = execute_insert(
+            """INSERT INTO InteractionSuggestions
+               (session_id, classroom_id, suggestion_type, title, description,
+                duration_minutes, materials, trigger_condition, priority, status,
+                before_attention_rate)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)""",
+            (
+                session_id,
+                int(classroom_id) if classroom_id else None,
+                sug['type'],
+                sug['title'],
+                sug['description'],
+                sug['durationMinutes'],
+                sug.get('materials', ''),
+                trigger,
+                sug['priority'],
+                stats.get('avgScore', 0),
+            ),
+        )
+        saved_ids.append(str(sug_id))
+        sug['id'] = str(sug_id)
+        sug['priority'] = _priority_to_ui(sug['priority'])
+    return saved_ids
 
 
 @suggestion_bp.route('', methods=['GET'])
@@ -28,37 +109,19 @@ def list_suggestions():
             conditions.append("sug.status = ?")
             params.append(status_filter)
 
+        # 仅返回 AI 生成的建议（trigger_condition 以 [AI] 标记）
+        conditions.append("sug.trigger_condition LIKE '[AI]%'")
+
         where_clause = " AND ".join(conditions) if conditions else "1=1"
 
         suggestions = execute_query(
             f"""SELECT sug.* FROM InteractionSuggestions sug
                 WHERE {where_clause}
                 ORDER BY sug.created_at DESC""",
-            tuple(params)
+            tuple(params),
         )
 
-        result = []
-        for s in suggestions:
-            result.append({
-                'id': str(s['id']),
-                'sessionId': s['session_id'],
-                'classroomId': str(s['classroom_id']),
-                'type': s['suggestion_type'],
-                'title': s['title'],
-                'description': s['description'],
-                'durationMinutes': s['duration_minutes'],
-                'materials': s['materials'],
-                'priority': s['priority'],
-                'status': s['status'],
-                'triggerCondition': s['trigger_condition'],
-                'beforeAttentionRate': float(s['before_attention_rate']) if s['before_attention_rate'] else None,
-                'afterAttentionRate': float(s['after_attention_rate']) if s['after_attention_rate'] else None,
-                'effect': s['effect'],
-                'createdAt': _fmt(s['created_at']),
-                'executedAt': _fmt(s['executed_at'])
-            })
-
-        return jsonify(result)
+        return jsonify([_serialize_suggestion_row(s) for s in suggestions or []])
     except Exception as e:
         return jsonify({'error': f'获取建议列表失败: {str(e)}', 'code': 500}), 500
 
@@ -66,43 +129,105 @@ def list_suggestions():
 @suggestion_bp.route('/generate', methods=['POST'])
 @teacher_required
 def generate():
-    data = request.get_json()
+    data = request.get_json() or {}
     classroom_id = data.get('classroomId')
     session_id = data.get('sessionId')
-    stats = data.get('stats')
+    force = bool(data.get('force', False))
+    use_ai = data.get('useAi', True)
 
+    if not classroom_id:
+        return jsonify({'error': '缺少 classroomId', 'code': 400}), 400
+
+    classroom_id_int = int(classroom_id)
+
+    if use_ai:
+        if not force and not should_refresh_ai_suggestions(classroom_id_int, force=False):
+            existing = execute_query(
+                """SELECT sug.* FROM InteractionSuggestions sug
+                   WHERE sug.classroom_id = ? AND sug.status = 'pending'
+                     AND sug.trigger_condition LIKE '[AI]%'
+                   ORDER BY sug.created_at DESC""",
+                (classroom_id_int,),
+            )
+            if existing:
+                return jsonify({
+                    'suggestions': [_serialize_suggestion_row(s) for s in existing],
+                    'count': len(existing),
+                    'source': 'ai',
+                    'skipped': True,
+                    'refreshIntervalMinutes': int(getattr(Config, 'AI_SUGGESTION_INTERVAL_MINUTES', 5)),
+                    'message': '距上次 AI 生成未满刷新间隔，返回当前待处理建议',
+                })
+
+        ai_result = generate_ai_suggestions(classroom_id_int, force=force)
+        if ai_result.get('skipped'):
+            existing = execute_query(
+                """SELECT sug.* FROM InteractionSuggestions sug
+                   WHERE sug.classroom_id = ? AND sug.status = 'pending'
+                     AND sug.trigger_condition LIKE '[AI]%'
+                   ORDER BY sug.created_at DESC""",
+                (classroom_id_int,),
+            )
+            return jsonify({
+                'suggestions': [_serialize_suggestion_row(s) for s in existing or []],
+                'count': len(existing or []),
+                'source': 'ai',
+                'skipped': True,
+                'refreshIntervalMinutes': int(getattr(Config, 'AI_SUGGESTION_INTERVAL_MINUTES', 5)),
+            })
+
+        suggestions = ai_result.get('suggestions') or []
+        stats = ai_result.get('contextSummary') or {}
+        source = ai_result.get('source', 'ai')
+
+        if suggestions:
+            _dismiss_pending_for_classroom(classroom_id_int)
+            mark_ai_generated(classroom_id_int)
+            saved_ids = _save_suggestions(
+                classroom_id_int,
+                session_id,
+                stats,
+                suggestions,
+                ai_tag=(source == 'ai'),
+            )
+        elif force:
+            _dismiss_pending_for_classroom(classroom_id_int)
+            saved_ids = []
+        else:
+            saved_ids = []
+
+        return jsonify({
+            'suggestions': suggestions,
+            'savedIds': saved_ids,
+            'count': len(suggestions),
+            'source': source,
+            'model': ai_result.get('model'),
+            'generatedAt': ai_result.get('generatedAt'),
+            'contextSummary': stats,
+            'message': ai_result.get('message'),
+            'refreshIntervalMinutes': int(getattr(Config, 'AI_SUGGESTION_INTERVAL_MINUTES', 5)),
+        })
+
+    stats = data.get('stats')
     if not stats:
         from app.routes.attention import _get_classroom_summary
-        if classroom_id:
-            stats = _get_classroom_summary(int(classroom_id))
-        else:
-            stats = {'avgScore': 5, 'highRate': 30, 'mediumRate': 35, 'lowRate': 35}
+        stats = _get_classroom_summary(classroom_id_int)
+    else:
+        stats = dict(stats)
 
     suggestions = generate_suggestions(stats)
-
-    saved_ids = []
-    for sug in suggestions:
-        sug_id = execute_insert(
-            """INSERT INTO InteractionSuggestions
-               (session_id, classroom_id, suggestion_type, title, description,
-                duration_minutes, materials, trigger_condition, priority, status,
-                before_attention_rate)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)""",
-            (
-                session_id, int(classroom_id) if classroom_id else None,
-                sug['type'], sug['title'], sug['description'],
-                sug['durationMinutes'], sug['materials'],
-                sug['triggerCondition'], sug['priority'],
-                stats.get('avgScore', 0)
-            )
-        )
-        saved_ids.append(str(sug_id))
-        sug['id'] = str(sug_id)
+    if suggestions:
+        _dismiss_pending_for_classroom(classroom_id_int)
+        saved_ids = _save_suggestions(classroom_id_int, session_id, stats, suggestions, ai_tag=False)
+    else:
+        saved_ids = []
 
     return jsonify({
         'suggestions': suggestions,
         'savedIds': saved_ids,
-        'count': len(suggestions)
+        'count': len(suggestions),
+        'source': 'rules',
+        'refreshIntervalMinutes': int(getattr(Config, 'AI_SUGGESTION_INTERVAL_MINUTES', 5)),
     })
 
 
@@ -111,7 +236,7 @@ def generate():
 def execute_suggestion(suggestion_id):
     suggestion = execute_one(
         "SELECT * FROM InteractionSuggestions WHERE id = ?",
-        (suggestion_id,)
+        (suggestion_id,),
     )
     if not suggestion:
         return jsonify({'error': '建议不存在', 'code': 404}), 404
@@ -122,7 +247,7 @@ def execute_suggestion(suggestion_id):
         """UPDATE InteractionSuggestions
            SET status = 'executed', executed_by = ?, executed_at = GETDATE()
            WHERE id = ?""",
-        (g.current_user['user_id'], suggestion_id)
+        (g.current_user['user_id'], suggestion_id),
     )
 
     return jsonify({'message': '建议已标记为执行'})
@@ -139,7 +264,7 @@ def evaluate_suggestion(suggestion_id):
 
     suggestion = execute_one(
         "SELECT * FROM InteractionSuggestions WHERE id = ?",
-        (suggestion_id,)
+        (suggestion_id,),
     )
     if not suggestion:
         return jsonify({'error': '建议不存在', 'code': 404}), 404
@@ -152,7 +277,7 @@ def evaluate_suggestion(suggestion_id):
            SET status = CASE WHEN ? = 'effective' THEN 'executed' ELSE status END,
                after_attention_rate = ?, effect = ?
            WHERE id = ?""",
-        (evaluation['effect'], float(after_rate), evaluation['effect'], suggestion_id)
+        (evaluation['effect'], float(after_rate), evaluation['effect'], suggestion_id),
     )
 
     return jsonify(evaluation)
@@ -163,7 +288,7 @@ def evaluate_suggestion(suggestion_id):
 def dismiss_suggestion(suggestion_id):
     execute_update(
         "UPDATE InteractionSuggestions SET status = 'dismissed' WHERE id = ? AND status = 'pending'",
-        (suggestion_id,)
+        (suggestion_id,),
     )
     return jsonify({'message': '建议已关闭'})
 
@@ -173,5 +298,5 @@ def _fmt(dt):
         return None
     try:
         return dt.strftime('%Y-%m-%d %H:%M:%S') if hasattr(dt, 'strftime') else str(dt)
-    except:
+    except Exception:
         return str(dt)

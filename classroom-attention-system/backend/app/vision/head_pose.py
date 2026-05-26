@@ -1,8 +1,21 @@
-"""Heuristic head pose / gaze state from face ROI (used with Haar eyes + full-frame cues)."""
+"""Head pose + eye open/closed; head orientation via pitch / pose keypoints."""
 from typing import Any, Dict, Optional
 
 import cv2
 import numpy as np
+
+from app.config import Config
+from app.vision.head_orientation import (
+    classify_head_orientation,
+    is_trunk_head_down_pose,
+    eyes_obscured_for_head_down,
+    adjust_pitch_for_camera,
+)
+from app.vision.eye_analysis import analyze_eyes
+
+
+def _cfg_float(name: str, default: float) -> float:
+    return float(getattr(Config, name, default))
 
 
 def analyze_attention_state(
@@ -10,10 +23,15 @@ def analyze_attention_state(
     full_image: Optional[np.ndarray] = None,
     face_box: Optional[Dict[str, Any]] = None,
     cascade_eye=None,
+    *,
+    pitch_deg: Optional[float] = None,
+    yaw_deg: Optional[float] = None,
+    pose_flags: Optional[Dict[str, Any]] = None,
+    face_rel_y_in_person: Optional[float] = None,
 ) -> dict:
     """
-    Analyze attention-related state from a face crop.
-    cascade_eye: optional cv2.CascadeClassifier for eye sub-windows.
+    眼部开闭 + 头部朝向（抬头/低头/正视/侧视）。
+    低头：躯干俯身 + 眼部难检测，或骨架/俯仰角单独达标。
     """
     if len(face_region.shape) == 3:
         gray = cv2.cvtColor(face_region, cv2.COLOR_BGR2GRAY)
@@ -21,89 +39,93 @@ def analyze_attention_state(
         gray = face_region.copy()
 
     h, w = gray.shape[:2]
-
-    blur_val = cv2.Laplacian(gray, cv2.CV_64F).var()
-    mean_intensity = np.mean(gray)
-
     aspect_ratio = w / float(h) if h > 0 else 1.0
-    eye_count = 0
-    if cascade_eye is not None and h > 30 and w > 30:
-        upper = gray[0:int(h * 0.6), :]
-        eyes = cascade_eye.detectMultiScale(
-            upper,
-            scaleFactor=1.12,
-            minNeighbors=4,
-            minSize=(10, 10),
-        )
-        eye_count = len(eyes)
+
+    eye_info = analyze_eyes(face_region, cascade_eye=cascade_eye)
+    eye_status = eye_info.get('eye_status', 'open')
+    eyes_not_detectable = bool(eye_info.get('eyes_not_detectable'))
+    eyes_obscured = eyes_obscured_for_head_down(eye_info)
+    blur_val = eye_info.get('blur_value', 0.0)
+    eye_count = int(eye_info.get('eye_count', 0))
+
+    flags = dict(pose_flags or {})
+    flags['eyesNotDetectable'] = eyes_not_detectable
+    flags['eyesObscured'] = eyes_obscured
+
+    score_eye_closed = _cfg_float('HEAD_POSE_SCORE_EYE_CLOSED', 3.5)
+    score_eye_partial = _cfg_float('HEAD_POSE_SCORE_EYE_PARTIAL', 4.8)
+    score_head_down = _cfg_float('HEAD_POSE_SCORE_HEAD_DOWN', 6.2)
+    score_forward = _cfg_float('HEAD_POSE_SCORE_FORWARD', 9.0)
+
+    pitch_adj = adjust_pitch_for_camera(pitch_deg)
+    pitch_soft = _cfg_float('HEAD_PITCH_DOWN_SOFT_DEG', 7.0)
+    rel_soft = _cfg_float('HEAD_DOWN_FACE_REL_Y_SOFT', 0.54)
 
     state_type = 'looking_forward'
-    attention_score = 8.5
-    details: Dict[str, Any] = {}
+    attention_score = score_forward
+    details: Dict[str, Any] = {
+        'earAvg': eye_info.get('ear_avg'),
+        'earSource': eye_info.get('source'),
+        'leftEar': eye_info.get('left_ear'),
+        'rightEar': eye_info.get('right_ear'),
+        'eyesNotDetectable': eyes_not_detectable,
+        'eyesObscured': eyes_obscured,
+    }
 
-    if eye_count == 0 and blur_val < 180:
-        state_type = 'eyes_closed_both'
-        attention_score = 1.5
-        details['reason'] = '双眼闭合'
-    elif eye_count == 1 and blur_val < 220:
-        state_type = 'eyes_closed_single'
-        attention_score = 3.5
-        details['reason'] = '单眼闭合'
-    elif blur_val > 300:
-        state_type = 'frowning'
-        attention_score = 4.0
-        details['reason'] = '皱眉'
-    elif aspect_ratio > 1.35:
-        state_type = 'mouth_open'
-        attention_score = 6.0
-        details['reason'] = '张嘴'
-    elif aspect_ratio < 0.70:
+    trunk_down = is_trunk_head_down_pose(
+        flags,
+        pitch_deg=pitch_deg,
+        face_rel_y_in_person=face_rel_y_in_person,
+    )
+
+    if trunk_down:
         state_type = 'head_down'
-        attention_score = 1.5
-        details['reason'] = '低头'
-    elif mean_intensity < 80:
-        state_type = 'low_light'
-        attention_score = 5.0
-        details['reason'] = '光线不足'
+        attention_score = score_head_down
+        details['reason'] = '躯干俯身/骨架低头'
+    elif eyes_obscured and pitch_adj is not None and pitch_adj >= pitch_soft - 1.0:
+        state_type = 'head_down'
+        attention_score = score_head_down
+        details['reason'] = '俯仰角+眼部难检测'
+    elif eye_status == 'both_closed' and trunk_down:
+        state_type = 'head_down'
+        attention_score = score_head_down
+        details['reason'] = '躯干低头(双眼不可见/闭合)'
+    elif eye_status == 'both_closed':
+        state_type = 'eyes_closed_both'
+        attention_score = score_eye_closed
+        details['reason'] = '双眼闭合(EAR/Haar)'
+    elif eye_status == 'single_closed' and (trunk_down or eyes_obscured):
+        state_type = 'head_down'
+        attention_score = score_head_down
+        details['reason'] = '躯干低头且眼部难检测'
+    elif eye_status == 'single_closed':
+        state_type = 'eyes_closed_single'
+        attention_score = score_eye_partial
+        details['reason'] = '单眼闭合(EAR/Haar)'
+    elif eye_status == 'not_detected' and (
+        trunk_down
+        or (pitch_adj is not None and pitch_adj >= pitch_soft)
+        or (face_rel_y_in_person is not None and face_rel_y_in_person >= rel_soft)
+    ):
+        state_type = 'head_down'
+        attention_score = score_head_down
+        details['reason'] = '未检测到眼部且俯身'
     else:
-        if full_image is not None and face_box is not None:
-            img_h, img_w = full_image.shape[:2]
-            face_x = face_box.get('x', 0)
-            face_y = face_box.get('y', 0)
-            face_w = face_box.get('width', 0)
-            face_h = face_box.get('height', 0)
-
-            vertical_ratio = (face_y + face_h / 2) / img_h if img_h > 0 else 0.5
-
-            horizontal_center = face_x + face_w / 2
-            img_center_x = img_w / 2
-            horizontal_offset = abs(horizontal_center - img_center_x) / (img_w / 2) if img_w > 0 else 0
-
-            if vertical_ratio > 0.72:
-                state_type = 'head_down'
-                attention_score = 2.0
-                details['reason'] = '低头严重'
-            elif vertical_ratio < 0.28:
-                state_type = 'head_up'
-                attention_score = 6.0
-                details['reason'] = '抬头偏高'
-            elif horizontal_offset > 0.30:
-                if horizontal_center < img_center_x:
-                    state_type = 'looking_left'
-                    attention_score = 5.5
-                    details['reason'] = '向左看'
-                else:
-                    state_type = 'looking_right'
-                    attention_score = 5.5
-                    details['reason'] = '向右看'
-            else:
-                state_type = 'looking_forward'
-                attention_score = 9.0
-                details['reason'] = '正常注视前方'
-        else:
-            state_type = 'looking_forward'
-            attention_score = 9.0
-            details['reason'] = '正常'
+        eyes_open = eye_status == 'open'
+        state_type, attention_score, reason = classify_head_orientation(
+            aspect_ratio=aspect_ratio,
+            pitch_deg=pitch_deg,
+            yaw_deg=yaw_deg,
+            pose_flags=flags,
+            face_rel_y_in_person=face_rel_y_in_person,
+            eyes_open=eyes_open,
+            eyes_not_detectable=eyes_not_detectable,
+            eyes_obscured=eyes_obscured,
+        )
+        details['reason'] = reason
+        details['pitchDeg'] = pitch_deg
+        details['yawDeg'] = yaw_deg
+        details['faceRelYInPerson'] = face_rel_y_in_person
 
     return {
         'state': state_type,
@@ -111,9 +133,8 @@ def analyze_attention_state(
         'details': details,
         'blurValue': round(float(blur_val), 2),
         'aspectRatio': round(float(aspect_ratio), 3),
-        'intensity': round(float(mean_intensity), 1),
-        'eyeCount': int(eye_count),
-        'eyeStatus': 'both_closed' if state_type == 'eyes_closed_both' else (
-            'single_closed' if state_type == 'eyes_closed_single' else 'open'
-        ),
+        'eyeCount': eye_count,
+        'eyeStatus': eye_status,
+        'eyesNotDetectable': eyes_not_detectable,
+        'eyesObscured': eyes_obscured,
     }

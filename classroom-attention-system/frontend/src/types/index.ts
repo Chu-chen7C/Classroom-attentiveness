@@ -39,6 +39,7 @@ export interface InteractionSuggestion {
   materials?: string | string[];
   triggerCondition?: string;
   createdAt?: string;
+  source?: string;
 }
 
 export interface AttentionData {
@@ -55,7 +56,7 @@ export interface AttentionData {
 
 export interface ChartData {
   time: string;
-  value: number;
+  value?: number | null;
   label?: string;
   timestamp?: string;
 }

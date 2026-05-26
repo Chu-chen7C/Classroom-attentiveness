@@ -14,36 +14,18 @@ from app.utils.auth import token_required
 import logging
 import threading
 import time
-import json
 
 logger = logging.getLogger('FaceService')
 
 face_bp = Blueprint('face', __name__)
 
+# 监控帧分析全局互斥：避免多线程并发跑 YOLO11-Pose 导致内存暴涨或进程崩溃
+_monitor_analyze_lock = threading.Lock()
+
 # Classroom students template cache (hot path optimization)
 _students_cache_lock = threading.Lock()
 _students_cache = {}  # classroom_id -> {'ts': float, 'rows': list[dict]}
 _students_cache_ttl_sec = 30.0
-_DEBUG_LOG_PATH = r'D:\专注度\debug-07de84.log'
-
-
-def _debug_log(message: str, data: dict, hypothesis_id: str):
-    # region agent log
-    try:
-        payload = {
-            'sessionId': '07de84',
-            'runId': 'pre-fix',
-            'hypothesisId': hypothesis_id,
-            'location': 'backend/app/routes/face.py',
-            'message': message,
-            'data': data,
-            'timestamp': int(time.time() * 1000),
-        }
-        with open(_DEBUG_LOG_PATH, 'a', encoding='utf-8') as f:
-            f.write(json.dumps(payload, ensure_ascii=False) + '\n')
-    except Exception:
-        pass
-    # endregion
 
 
 def invalidate_students_cache(classroom_id: int = None):
@@ -54,10 +36,8 @@ def invalidate_students_cache(classroom_id: int = None):
     with _students_cache_lock:
         if classroom_id is None:
             _students_cache.clear()
-            _debug_log('students_cache_invalidated_all', {}, 'H2')
             return
         _students_cache.pop(int(classroom_id), None)
-        _debug_log('students_cache_invalidated_one', {'classroomId': int(classroom_id)}, 'H2')
 
 
 def _get_cached_students_for_classroom(classroom_id: int):
@@ -65,12 +45,6 @@ def _get_cached_students_for_classroom(classroom_id: int):
     with _students_cache_lock:
         entry = _students_cache.get(classroom_id)
         if entry and (now - entry.get('ts', 0.0)) <= _students_cache_ttl_sec:
-            cached_rows = entry.get('rows') or []
-            _debug_log('students_cache_hit', {
-                'classroomId': int(classroom_id),
-                'rows': len(cached_rows),
-                'withFeatures': sum(1 for r in cached_rows if r.get('face_features')),
-            }, 'H2')
             return entry.get('rows') or []
     # cache miss: query outside lock
     students = execute_query(
@@ -83,11 +57,6 @@ def _get_cached_students_for_classroom(classroom_id: int):
     rows = [dict(s) for s in students] if students else []
     with _students_cache_lock:
         _students_cache[classroom_id] = {'ts': now, 'rows': rows}
-    _debug_log('students_cache_miss_reload', {
-        'classroomId': int(classroom_id),
-        'rows': len(rows),
-        'withFeatures': sum(1 for r in rows if r.get('face_features')),
-    }, 'H2')
     return rows
 
 
@@ -184,9 +153,33 @@ def recognize():
         return jsonify({'error': f'人脸识别处理失败: {str(e)}', 'code': 500}), 500
 
 
+def _monitoring_busy_response():
+    """上一帧仍在处理时快速返回，避免 Flask 线程堆积重推理任务。"""
+    cached = getattr(process_frame_for_monitoring, 'last_result', None)
+    if isinstance(cached, dict) and cached.get('faces') is not None:
+        payload = dict(cached)
+    else:
+        payload = {
+            'faces': [],
+            'totalFaces': 0,
+            'avgAttentionScore': 0,
+            'highAttentionRate': 0,
+            'mediumAttentionRate': 0,
+            'lowAttentionRate': 0,
+        }
+    payload['serverBusy'] = True
+    payload['processingTimeMs'] = 0
+    payload['skippedFrame'] = True
+    return jsonify(payload)
+
+
 @face_bp.route('/monitoring/analyze', methods=['POST'])
 @token_required
 def monitoring_analyze():
+    if not _monitor_analyze_lock.acquire(blocking=False):
+        logger.debug('监控分析跳过：上一帧仍在处理')
+        return _monitoring_busy_response()
+
     # binary-only: accept multipart/form-data (file field "image")
     # or raw bytes with Content-Type: image/*.
     image_payload = None
@@ -216,13 +209,6 @@ def monitoring_analyze():
             monitor_session_id = request.args.get('monitorSessionId') or request.args.get('monitor_session_id')
 
     try:
-        _debug_log('monitoring_analyze_request', {
-            'classroomId': classroom_id,
-            'hasImage': bool(image_payload),
-            'persist': bool(persist),
-            'hasSession': bool(session_id),
-            'persistNoThrottle': bool(persist_no_throttle),
-        }, 'H4')
         if not image_payload:
             logger.warning("监控分析请求缺少图像数据")
             return jsonify({'error': '缺少图像数据', 'code': 400}), 400
@@ -244,12 +230,6 @@ def monitoring_analyze():
             students_data,
             monitor_session_id=monitor_session_id,
         )
-        _debug_log('monitoring_analyze_result_core', {
-            'classroomId': classroom_id,
-            'faces': len(result.get('faces') or []),
-            'totalFaces': int(result.get('totalFaces') or 0),
-            'avgAttention': float(result.get('avgAttentionScore') or 0),
-        }, 'H3')
 
         if persist and classroom_id:
             try:
@@ -261,10 +241,6 @@ def monitoring_analyze():
                     apply_throttle=not persist_no_throttle,
                 )
                 logger.info(f"监控数据持久化成功，班级ID: {classroom_id}")
-                _debug_log('monitoring_persist_stats', {
-                    'classroomId': int(classroom_id),
-                    'stats': result.get('persistStats') or {},
-                }, 'H4')
             except Exception as e:
                 logger.error(f"监控数据持久化失败: {e}")
                 result['persistStats'] = {'errors': [str(e)[:200]], 'behaviorRows': 0, 'attentionRows': 0}
@@ -275,6 +251,8 @@ def monitoring_analyze():
     except Exception as e:
         logger.error(f"监控分析处理异常: {e}")
         return jsonify({'error': f'监控分析处理失败: {str(e)}', 'code': 500}), 500
+    finally:
+        _monitor_analyze_lock.release()
 
 
 @face_bp.route('/compare', methods=['POST'])
@@ -327,12 +305,14 @@ def health_check():
                     'eye': bool,
                     'profile': bool,
                     'dnn_face': bool,
-                    'yolov10': bool,
-                    'pose': bool
+                    'yolo11_pose': bool,
+                    'pose': bool,
+                    'yolov10': bool
                 },
                 'models': {
-                    'yolo_loaded': bool,
+                    'yolo11_pose_loaded': bool,
                     'pose_loaded': bool,
+                    'yolo_loaded': bool,
                     'dnn_loaded': bool
                 }
             }
@@ -343,11 +323,8 @@ def health_check():
         if not _fs._init_status:
             _fs._init_cascades()
 
-        if not getattr(_fs, '_yolo_ready', False):
-            _fs._init_yolov10()
-
-        if not getattr(_fs, '_pose_ready', False):
-            _fs._init_pose_model()
+        # 健康检查不加载 YOLO（避免 GitHub 下载阻塞 30s+ 导致前端判定后端离线）
+        pose_status = _fs.get_pose_model_status()
 
         _fs._get_embedding_service()
         sface_ready = bool(
@@ -358,8 +335,10 @@ def health_check():
         from app.services.model_manager import model_manager
 
         # 更新模型管理器中的模型状态
-        model_manager.set_model_ready("yolo", getattr(_fs, '_yolo_ready', False))
-        model_manager.set_model_ready("pose", getattr(_fs, '_pose_ready', False))
+        pose_ready = bool(pose_status.get('pose_ready'))
+        model_manager.set_model_ready("pose", pose_ready)
+        model_manager.set_model_ready("yolo11_pose", pose_ready)
+        model_manager.set_model_ready("yolo", pose_ready)  # 兼容旧客户端
         model_manager.set_model_ready("dnn", getattr(_fs, '_dnn_ready', False))
         model_manager.set_model_ready("sface", sface_ready)
 
@@ -378,11 +357,13 @@ def health_check():
                 'eye': _fs._cascade_eye is not None,
                 'profile': _fs._cascade_profile is not None,
                 'dnn_face': getattr(_fs, '_dnn_ready', False),
-                'yolov10': getattr(_fs, '_yolo_ready', False),
+                'yolo11_pose': getattr(_fs, '_pose_ready', False),
                 'pose': getattr(_fs, '_pose_ready', False),
+                'yolov10': getattr(_fs, '_pose_ready', False),
                 'yunet_sface': sface_ready,
             },
-            'models': model_status
+            'models': model_status,
+            'pose': pose_status,
         })
 
     except ImportError as e:
@@ -396,10 +377,12 @@ def health_check():
                 'eye': False,
                 'profile': False,
                 'dnn_face': False,
-                'yolov10': False,
+                'yolo11_pose': False,
                 'pose': False,
+                'yolov10': False,
             },
             'models': {
+                'yolo11_pose_loaded': False,
                 'yolo_loaded': False,
                 'pose_loaded': False,
                 'dnn_loaded': False
@@ -418,10 +401,12 @@ def health_check():
                 'eye': False,
                 'profile': False,
                 'dnn_face': False,
-                'yolov10': False,
+                'yolo11_pose': False,
                 'pose': False,
+                'yolov10': False,
             },
             'models': {
+                'yolo11_pose_loaded': False,
                 'yolo_loaded': False,
                 'pose_loaded': False,
                 'dnn_loaded': False

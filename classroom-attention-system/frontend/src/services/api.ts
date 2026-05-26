@@ -41,9 +41,6 @@ async function fetchCsrfToken(): Promise<string | null> {
       method: 'GET',
       credentials: 'include',
     });
-    // #region agent log
-    fetch('http://127.0.0.1:7477/ingest/35d9631c-f20d-4a6f-b8f5-3cb1894ce70e',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'729d2b'},body:JSON.stringify({sessionId:'729d2b',runId:'login-debug-1',hypothesisId:'H2',location:'api.ts:fetchCsrfToken',message:'csrf fetch completed',data:{ok:res.ok,status:res.status},timestamp:Date.now()})}).catch(()=>{})
-    // #endregion
     if (!res.ok) return null;
     const data = await res.json();
     const token = (data && (data.csrfToken as string)) || null;
@@ -114,9 +111,6 @@ async function request<T>(url: string, options: ApiRequestInit = {}): Promise<T>
 
     const fullUrl = getFullUrl(url);
     console.log(`[API] ${method} ${fullUrl}`);
-    // #region agent log
-    fetch('http://127.0.0.1:7477/ingest/35d9631c-f20d-4a6f-b8f5-3cb1894ce70e',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'729d2b'},body:JSON.stringify({sessionId:'729d2b',runId:'login-debug-1',hypothesisId:'H1',location:'api.ts:request:beforeFetch',message:'api request start',data:{method,url:fullUrl,hasBody,hasCsrfHeader:Boolean(headers['X-CSRF-Token'])},timestamp:Date.now()})}).catch(()=>{})
-    // #endregion
     const response = await fetch(fullUrl, {
       ...fetchOptions,
       headers,
@@ -127,9 +121,6 @@ async function request<T>(url: string, options: ApiRequestInit = {}): Promise<T>
     clearTimeout(timeoutId);
 
     const data = await handleResponse(response);
-    // #region agent log
-    fetch('http://127.0.0.1:7477/ingest/35d9631c-f20d-4a6f-b8f5-3cb1894ce70e',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'729d2b'},body:JSON.stringify({sessionId:'729d2b',runId:'login-debug-1',hypothesisId:'H3',location:'api.ts:request:afterFetch',message:'api response received',data:{method,url:fullUrl,status:response.status,ok:response.ok,responseError:(data as any)?.error||null},timestamp:Date.now()})}).catch(()=>{})
-    // #endregion
 
     if (!response.ok) {
       console.error(`[API] 请求失败 ${response.status}:`, data);

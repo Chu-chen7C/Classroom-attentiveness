@@ -14,25 +14,30 @@ logger = logging.getLogger('ModelDownloader')
 
 MODEL_DIR = Path(__file__).parent.parent / 'models'
 
+# 方案 A / YOLO11：监控与训练用的 Ultralytics 预训练权重（首次调用会自动下载到 dest）
+YOLO11_WEIGHTS = (
+    'yolo11n-pose.pt',   # 实时监控：人体框 + 姿态关键点
+    'yolo11n-cls.pt',    # 专注四分类训练基座
+    'yolo11n.pt',        # 课堂行为 8 类检测训练基座
+)
+
 MODEL_URLS = {
     'face_detection_yunet_2023mar.onnx': {
         'urls': [
-            'https://cdn.jsdelivr.net/gh/opencv/opencv_zoo@master/models/face_detection_yunet/face_detection_yunet_2023mar.onnx',
-            'https://github.com/opencv/opencv_zoo/raw/master/models/face_detection_yunet/face_detection_yunet_2023mar.onnx',
-            'https://ghproxy.com/https://github.com/opencv/opencv_zoo/raw/master/models/face_detection_yunet/face_detection_yunet_2023mar.onnx',
-            'https://mirror.ghproxy.com/https://github.com/opencv/opencv_zoo/raw/master/models/face_detection_yunet/face_detection_yunet_2023mar.onnx',
-            'https://hub.gitmirror.com/https://github.com/opencv/opencv_zoo/raw/master/models/face_detection_yunet/face_detection_yunet_2023mar.onnx',
+            'https://hf-mirror.com/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar.onnx',
+            'https://huggingface.co/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar.onnx',
+            'https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx',
+            'https://cdn.jsdelivr.net/gh/opencv/opencv_zoo@main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx',
         ],
-        'size': 5600000,
+        'size': 232589,
         'description': 'YuNet人脸检测模型'
     },
     'face_recognition_sface_2021dec.onnx': {
         'urls': [
-            'https://cdn.jsdelivr.net/gh/opencv/opencv_zoo@master/models/face_recognition_sface/face_recognition_sface_2021dec.onnx',
-            'https://github.com/opencv/opencv_zoo/raw/master/models/face_recognition_sface/face_recognition_sface_2021dec.onnx',
-            'https://ghproxy.com/https://github.com/opencv/opencv_zoo/raw/master/models/face_recognition_sface/face_recognition_sface_2021dec.onnx',
-            'https://mirror.ghproxy.com/https://github.com/opencv/opencv_zoo/raw/master/models/face_recognition_sface/face_recognition_sface_2021dec.onnx',
-            'https://hub.gitmirror.com/https://github.com/opencv/opencv_zoo/raw/master/models/face_recognition_sface/face_recognition_sface_2021dec.onnx',
+            'https://hf-mirror.com/opencv/face_recognition_sface/resolve/main/face_recognition_sface_2021dec.onnx',
+            'https://huggingface.co/opencv/face_recognition_sface/resolve/main/face_recognition_sface_2021dec.onnx',
+            'https://github.com/opencv/opencv_zoo/raw/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx',
+            'https://cdn.jsdelivr.net/gh/opencv/opencv_zoo@main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx',
         ],
         'size': 37000000,
         'description': 'SFace人脸识别模型'
@@ -78,6 +83,20 @@ def download_file_with_retry(urls: list, dest: Path, description: str = '', max_
                 urllib.request.urlretrieve(url, dest, progress_hook)
                 
                 if dest.exists() and dest.stat().st_size > 1000:
+                    expected_size = MODEL_URLS.get(dest.name, {}).get('size', 0)
+                    actual_size = dest.stat().st_size
+                    if expected_size > 0 and actual_size < expected_size * 0.5:
+                        logger.warning("下载的文件太小，可能不完整")
+                        dest.unlink()
+                        continue
+                    # Git LFS 占位文件通常约 131 字节
+                    if actual_size < 10000:
+                        with open(dest, 'rb') as f:
+                            head = f.read(64)
+                        if b'git-lfs' in head or b'version https://git-lfs' in head:
+                            logger.warning("下载的是 Git LFS 指针，不是模型本体")
+                            dest.unlink()
+                            continue
                     logger.info("下载完成: %s (%.1f MB)", dest, dest.stat().st_size / 1024 / 1024)
                     return True
                 else:
@@ -139,6 +158,46 @@ def download_all_models(force: bool = False) -> dict:
     return results
 
 
+def prefetch_yolo11_weights(weights=None, dest_dir: Path = None) -> dict:
+    """
+    预下载 YOLO11n 权重到 backend/models/（需已安装 ultralytics）。
+    监控启动时若本地无文件，Ultralytics 也会自动拉取；此函数便于离线部署前准备。
+    """
+    dest = dest_dir or MODEL_DIR
+    dest.mkdir(parents=True, exist_ok=True)
+    names = list(weights or YOLO11_WEIGHTS)
+    results = {}
+    try:
+        from ultralytics import YOLO
+    except ImportError as e:
+        logger.error('请先安装 ultralytics: pip install ultralytics')
+        return {n: {'status': 'failed', 'error': str(e)} for n in names}
+
+    for name in names:
+        target = dest / name
+        try:
+            if target.is_file() and target.stat().st_size > 100_000:
+                results[name] = {'status': 'exists', 'path': str(target)}
+                continue
+            logger.info('预下载 YOLO11 权重: %s', name)
+            model = YOLO(name)
+            src = Path(getattr(model, 'ckpt_path', None) or name)
+            if src.is_file() and src.resolve() != target.resolve():
+                import shutil
+                shutil.copy2(src, target)
+            elif not target.is_file() and src.is_file():
+                import shutil
+                shutil.copy2(src, target)
+            results[name] = {
+                'status': 'downloaded' if target.is_file() else 'cached',
+                'path': str(target if target.is_file() else src),
+            }
+        except Exception as e:
+            logger.warning('YOLO11 权重 %s 下载失败: %s', name, e)
+            results[name] = {'status': 'failed', 'error': str(e)}
+    return results
+
+
 def get_model_status() -> dict:
     """获取模型状态"""
     status = {}
@@ -172,13 +231,23 @@ def print_manual_download_instructions():
 
 
 if __name__ == '__main__':
+    import argparse
+
     logging.basicConfig(
         level=logging.INFO,
         format='%(levelname)s:%(name)s:%(message)s'
     )
-    
+
+    parser = argparse.ArgumentParser(description='下载课堂监控所需模型')
+    parser.add_argument(
+        '--yolo11',
+        action='store_true',
+        help='额外预下载 YOLO11n（pose/cls/detect）到 backend/models',
+    )
+    cli = parser.parse_args()
+
     print("=" * 60)
-    print("人脸识别模型下载工具")
+    print("课堂监控模型下载工具")
     print("=" * 60)
     
     status = get_model_status()
@@ -205,4 +274,15 @@ if __name__ == '__main__':
         else:
             print("\n✅ 所有模型下载完成！")
     else:
-        print("\n✅ 所有模型已就绪！")
+        print("\n✅ 所有 ONNX 人脸模型已就绪！")
+
+    if cli.yolo11:
+        print("\n预下载 YOLO11n 权重（pose / cls / detect）...")
+        yolo_results = prefetch_yolo11_weights()
+        for name, info in yolo_results.items():
+            print(f"  {name}: {info.get('status')}")
+        failed_yolo = [n for n, r in yolo_results.items() if r.get('status') == 'failed']
+        if failed_yolo:
+            print("\n部分 YOLO11 权重下载失败，首次监控运行时 Ultralytics 仍会尝试自动下载。")
+        else:
+            print("\n✅ YOLO11n 权重已就绪（见 backend/models/）")

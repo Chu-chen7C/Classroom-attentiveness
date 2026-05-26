@@ -244,9 +244,13 @@ def _prepare_face_enrollment(images: list, strict_batch: bool = False):
         try:
             meta = extract_face_features_with_meta(img)
             if not meta.get('features'):
+                err_code = str(meta.get('error') or '未检测到人脸')
+                if err_code == 'multi_face_in_photo':
+                    face_cnt = int(meta.get('faceCount', 2))
+                    err_code = f'照片中检测到{face_cnt}张人脸，请使用仅包含该学生一人的照片'
                 rejected_details.append({
                     'index': idx,
-                    'reason': str(meta.get('error') or '未检测到人脸'),
+                    'reason': err_code,
                 })
                 continue
             q_meta = meta.get('quality') or {}
@@ -265,6 +269,8 @@ def _prepare_face_enrollment(images: list, strict_batch: bool = False):
     if len(samples) == 0:
         hint = '未检测到人脸，请使用正面、清晰、光线充足的照片'
         reasons = {str(r.get('reason', '')) for r in rejected_details}
+        if any('多张人脸' in r for r in reasons):
+            hint = '照片中检测到多张人脸，批量导入请为每位学生单独准备「仅含本人」的照片（文件名仍为学号+姓名）'
         if 'no_face_detector_model' in reasons or 'no_face_recognizer_model' in reasons:
             hint = (
                 '人脸模型未就绪，请先在 backend 目录执行: python scripts/download_models.py，'

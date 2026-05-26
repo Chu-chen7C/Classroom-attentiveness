@@ -33,19 +33,20 @@ import {
 import type { AttentionData, ChartData } from '../../types';
 import InteractionSuggestionFloat from '../../components/InteractionSuggestionFloat';
 import { getClassrooms, type Classroom } from '../../services/classroom';
-import { getRealtimeAttention } from '../../services/attention';
+import {
+  getRealtimeAttention,
+  getRealtimeAttentionTrend,
+  type RealtimeAttentionSummary,
+} from '../../services/attention';
+import { useAttentionScoring } from '../../hooks/useAttentionScoring';
 
 const ACTIVE_MONITOR_CLASSROOM_KEY = 'activeMonitorClassroomId';
 
-const debugLog = (message: string, data: Record<string, unknown>, hypothesisId: string) => {
-  // #region agent log
-  fetch('http://127.0.0.1:7477/ingest/35d9631c-f20d-4a6f-b8f5-3cb1894ce70e',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'07de84'},body:JSON.stringify({sessionId:'07de84',runId:'pre-fix',hypothesisId: hypothesisId,location:'frontend/src/pages/teacher/RealtimeMonitor.tsx',message,data,timestamp:Date.now()})}).catch(()=>{});
-  // #endregion
-};
-
 const RealtimeMonitor = () => {
+  const { scoreColor } = useAttentionScoring();
   const [currentTime, setCurrentTime] = useState(new Date());
   const [attentionData, setAttentionData] = useState<AttentionData[]>([]);
+  const [summary, setSummary] = useState<RealtimeAttentionSummary | null>(null);
   const [chartData, setChartData] = useState<ChartData[]>([]);
   const [showSuggestion, setShowSuggestion] = useState(true);
   const [classrooms, setClassrooms] = useState<Classroom[]>([]);
@@ -90,42 +91,43 @@ const RealtimeMonitor = () => {
   const updateRealtimeData = async (classroomId: string) => {
     try {
       const data = await getRealtimeAttention(Number(classroomId));
-      debugLog('realtime_monitor_response', {
-        classroomId,
-        records: data.records?.length || 0,
-        summaryTotalStudents: data.summary?.totalStudents ?? 0,
-        summaryAvgScore: data.summary?.avgScore ?? 0,
-      }, 'H4');
-      const mapped = data.records.map((record) => ({
-        timestamp: record.timestamp,
-        studentId: record.studentId,
-        studentName: record.studentName,
-        expressionType: record.expression,
-        postureType: record.posture,
-        attentionScore: Number(record.score),
-        behavior:
-          record.level === 'high'
-            ? 'focused'
-            : record.level === 'medium'
-              ? 'distracted'
-              : 'sleeping',
-        attentionLevel: record.level,
-      })) as AttentionData[];
+      setSummary(data.summary ?? null);
+      const mapped = data.records.map((record) => {
+        const offline = record.level === 'offline' || record.online === false;
+        return {
+          timestamp: record.timestamp ?? '',
+          studentId: record.studentId,
+          studentName: record.studentName,
+          expressionType: offline ? '—' : record.expression,
+          postureType: offline ? '—' : record.posture,
+          attentionScore: offline ? 0 : Number(record.score),
+          behavior: offline
+            ? 'offline'
+            : record.level === 'high'
+              ? 'focused'
+              : record.level === 'medium'
+                ? 'distracted'
+                : 'sleeping',
+          attentionLevel: record.level,
+        };
+      }) as AttentionData[];
       setAttentionData(mapped);
 
-      setChartData((prev) => {
-        const next = [...prev];
-        if (next.length >= 12) next.shift();
-        next.push({
-          time: new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }),
-          value: Number(data.summary?.avgScore || 0),
-        });
-        return next;
-      });
+      try {
+        const trend = await getRealtimeAttentionTrend(Number(classroomId), 60);
+        const points = trend.points ?? [];
+        setChartData(
+          points.map((p) => ({
+            time: p.time,
+            timestamp: p.timestamp,
+            value: p.value,
+            label: p.sampleCount > 0 ? `${p.sampleCount} 条` : undefined,
+          }))
+        );
+      } catch {
+        /* 趋势图失败时不阻断列表刷新 */
+      }
     } catch {
-      debugLog('realtime_monitor_error', {
-        classroomId,
-      }, 'H4');
       message.error('获取实时监控数据失败');
     }
   };
@@ -138,6 +140,8 @@ const RealtimeMonitor = () => {
       return 'warning';
     case 'low':
       return 'error';
+    case 'offline':
+      return 'default';
     default:
       return 'default';
     }
@@ -151,6 +155,8 @@ const RealtimeMonitor = () => {
       return '中专注';
     case 'low':
       return '低专注';
+    case 'offline':
+      return '未检测';
     default:
       return '未知';
     }
@@ -170,18 +176,19 @@ const RealtimeMonitor = () => {
       width: 100,
     },
     {
-      title: '表情状态',
+      title: '眼部状态',
       dataIndex: 'expressionType',
       key: 'expressionType',
       width: 100,
       render: (type: string) => {
         const map: Record<string, string> = {
-          looking: '正视',
-          head_down: '低头',
+          eyes_open: '睁眼',
           eyes_closed: '闭眼',
-          frowning: '皱眉',
-          neutral: '中性',
-          other: '其他',
+          eyes_partial: '部分闭眼',
+          looking: '睁眼',
+          eyes_closed_both: '闭眼',
+          sleepy: '闭眼',
+          neutral: '睁眼',
         };
         return map[type] || type;
       },
@@ -206,14 +213,19 @@ const RealtimeMonitor = () => {
       dataIndex: 'attentionScore',
       key: 'attentionScore',
       width: 120,
-      render: (score: number) => (
-        <Progress
-          percent={score * 10}
-          size="small"
-          strokeColor={score >= 8 ? '#52c41a' : score >= 5 ? '#faad14' : '#f5222d'}
-          format={() => `${score.toFixed(1)}分`}
-        />
-      ),
+      render: (score: number, row: AttentionData) => {
+        if (row.attentionLevel === 'offline') {
+          return <span style={{ color: '#999' }}>—</span>;
+        }
+        return (
+          <Progress
+            percent={score * 10}
+            size="small"
+            strokeColor={scoreColor(score)}
+            format={() => `${score.toFixed(1)}分`}
+          />
+        );
+      },
     },
     {
       title: '专注等级',
@@ -226,15 +238,16 @@ const RealtimeMonitor = () => {
     },
   ];
 
-  // 统计数据
+  const onlineRows = attentionData.filter((s) => s.attentionLevel !== 'offline');
+  const enrolledCount = summary?.enrolledCount ?? summary?.totalStudents ?? attentionData.length;
+  const onlineCount = summary?.onlineCount ?? onlineRows.length;
   const stats = {
-    totalStudents: attentionData.length,
-    highAttention: attentionData.filter((s) => s.attentionLevel === 'high').length,
-    mediumAttention: attentionData.filter((s) => s.attentionLevel === 'medium').length,
-    lowAttention: attentionData.filter((s) => s.attentionLevel === 'low').length,
-    avgScore: attentionData.length
-      ? (attentionData.reduce((sum, s) => sum + s.attentionScore, 0) / attentionData.length).toFixed(1)
-      : '0',
+    enrolledCount,
+    onlineCount,
+    highAttention: onlineRows.filter((s) => s.attentionLevel === 'high').length,
+    mediumAttention: onlineRows.filter((s) => s.attentionLevel === 'medium').length,
+    lowAttention: onlineRows.filter((s) => s.attentionLevel === 'low').length,
+    avgScore: (summary?.avgScore ?? 0).toFixed(1),
   };
 
   return (
@@ -270,14 +283,24 @@ const RealtimeMonitor = () => {
       />
 
       <Card style={{ marginBottom: 24 }}>
-        <Space>
-          <span>监控班级：</span>
-          <Select
-            value={selectedClassroomId}
-            style={{ width: 260 }}
-            onChange={setSelectedClassroomId}
-            options={classrooms.map((c) => ({ value: c.id, label: c.name }))}
-          />
+        <Space direction="vertical" style={{ width: '100%' }} size="small">
+          <Space>
+            <span>监控班级：</span>
+            <Select
+              value={selectedClassroomId}
+              style={{ width: 260 }}
+              onChange={setSelectedClassroomId}
+              options={classrooms.map((c) => ({ value: c.id, label: c.name }))}
+            />
+          </Space>
+          {enrolledCount > 0 && onlineCount === 0 && (
+            <Alert
+              type="warning"
+              showIcon
+              message="暂无监控写入数据"
+              description="列表已与「已录入人脸」学生对齐。请在「摄像头监控」页开启监控并打开「自动记录」，且确保学生能被识别到姓名（非「未知」），本页才会显示最新得分（近 30 分钟）。"
+            />
+          )}
         </Space>
       </Card>
 
@@ -286,8 +309,9 @@ const RealtimeMonitor = () => {
         <Col xs={24} sm={12} lg={4}>
           <Card>
             <Statistic
-              title="课堂人数"
-              value={stats.totalStudents}
+              title="已录入人数"
+              value={stats.enrolledCount}
+              suffix={stats.onlineCount > 0 ? `在线 ${stats.onlineCount}` : undefined}
               prefix={<TeamOutlined />}
             />
           </Card>
@@ -309,7 +333,7 @@ const RealtimeMonitor = () => {
             <Statistic
               title="高专注人数"
               value={stats.highAttention}
-              suffix={`/${stats.totalStudents}`}
+              suffix={`/${stats.onlineCount || '—'}`}
               valueStyle={{ color: '#52c41a' }}
             />
           </Card>
@@ -319,7 +343,7 @@ const RealtimeMonitor = () => {
             <Statistic
               title="中专注人数"
               value={stats.mediumAttention}
-              suffix={`/${stats.totalStudents}`}
+              suffix={`/${stats.onlineCount || '—'}`}
               valueStyle={{ color: '#faad14' }}
             />
           </Card>
@@ -329,7 +353,7 @@ const RealtimeMonitor = () => {
             <Statistic
               title="低专注人数"
               value={stats.lowAttention}
-              suffix={`/${stats.totalStudents}`}
+              suffix={`/${stats.onlineCount || '—'}`}
               valueStyle={{ color: '#f5222d' }}
               prefix={<WarningOutlined />}
             />
@@ -351,14 +375,28 @@ const RealtimeMonitor = () => {
                     </linearGradient>
                   </defs>
                   <CartesianGrid strokeDasharray="3 3" />
-                  <XAxis dataKey="time" />
+                  <XAxis
+                    dataKey="time"
+                    interval="preserveStartEnd"
+                    minTickGap={40}
+                  />
                   <YAxis domain={[0, 10]} />
                   <RechartsTooltip
-                    formatter={(value: number) => [`${value.toFixed(1)}分`, '专注度']}
+                    labelFormatter={(_label, payload) => {
+                      const ts = payload?.[0]?.payload?.timestamp;
+                      return ts ? `时间：${ts}` : _label;
+                    }}
+                    formatter={(value: number | undefined) => {
+                      if (value == null || Number.isNaN(value)) {
+                        return ['无数据', '专注度'];
+                      }
+                      return [`${value.toFixed(1)}分`, '专注度'];
+                    }}
                   />
                   <Area
                     type="monotone"
                     dataKey="value"
+                    connectNulls
                     stroke="#1890ff"
                     fillOpacity={1}
                     fill="url(#colorValue)"
@@ -375,9 +413,11 @@ const RealtimeMonitor = () => {
       <Row gutter={16}>
         <Col span={24}>
           <Card
-            title="学生实时专注度"
+            title="学生实时专注度（与已录入名单一致）"
             extra={
               <Space>
+                <Tag>已录入 {stats.enrolledCount} 人</Tag>
+                <Tag color="processing">在线 {stats.onlineCount} 人</Tag>
                 <Tag color="success">高专注: {stats.highAttention}人</Tag>
                 <Tag color="warning">中专注: {stats.mediumAttention}人</Tag>
                 <Tag color="error">低专注: {stats.lowAttention}人</Tag>

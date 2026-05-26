@@ -36,14 +36,20 @@ def main():
 
     app, socketio = create_app(env)
     is_dev = env == 'development'
+    use_reloader = is_dev and os.getenv('FLASK_USE_RELOADER', 'false').lower() in (
+        '1', 'true', 'yes',
+    )
     if is_dev:
-        print('[信息] 开发模式：代码变更后将自动重载（use_reloader=True）')
+        if use_reloader:
+            print('[信息] 开发模式：代码变更后将自动重载（use_reloader=True）')
+        else:
+            print('[信息] 开发模式：已关闭自动重载（FLASK_USE_RELOADER=false，更稳定）')
     socketio.run(
         app,
         host=Config.FLASK_HOST,
         port=Config.FLASK_PORT,
         debug=is_dev,
-        use_reloader=is_dev,
+        use_reloader=use_reloader,
     )
 
 

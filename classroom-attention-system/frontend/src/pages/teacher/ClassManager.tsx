@@ -16,7 +16,9 @@ import {
   Popconfirm,
   Badge,
   Typography,
+  Dropdown,
 } from 'antd';
+import type { MenuProps } from 'antd';
 import {
   PlusOutlined,
   EditOutlined,
@@ -71,7 +73,8 @@ const ClassManager = () => {
   const [importing, setImporting] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [, setLoading] = useState(true);
-  const importInputRef = useRef<HTMLInputElement>(null);
+  const excelImportRef = useRef<HTMLInputElement>(null);
+  const imageImportRef = useRef<HTMLInputElement>(null);
   const [classForm] = Form.useForm();
   const [studentForm] = Form.useForm();
 
@@ -390,8 +393,22 @@ const ClassManager = () => {
     navigate(`/face-register?studentId=${record.id}&classroomId=${selectedClassId}`);
   };
 
-  const handleBatchImportClick = () => {
-    importInputRef.current?.click();
+  const batchImportMenu: MenuProps = {
+    items: [
+      { key: 'excel', label: '导入 Excel（.xlsx）' },
+      { key: 'images', label: '导入图片（可多选）' },
+    ],
+    onClick: ({ key }) => {
+      if (!selectedClassId) {
+        message.warning('请先选择班级');
+        return;
+      }
+      if (key === 'excel') {
+        excelImportRef.current?.click();
+      } else if (key === 'images') {
+        imageImportRef.current?.click();
+      }
+    },
   };
 
   const showImportErrorModal = (
@@ -448,6 +465,7 @@ const ClassManager = () => {
 
   const handleImportImages = async (files: File[]) => {
     setImporting(true);
+    const hide = message.loading(`正在导入 ${files.length} 张图片…`, 0);
     try {
       const result = await apiBatchImportImages(selectedClassId, files);
       await loadStudents(selectedClassId);
@@ -471,6 +489,7 @@ const ClassManager = () => {
         skipped,
       );
     } finally {
+      hide();
       setImporting(false);
     }
   };
@@ -491,40 +510,37 @@ const ClassManager = () => {
     }
   };
 
-  const handleImportFiles = async (fileList: FileList | null) => {
-    if (!selectedClassId) {
-      message.warning('请先选择班级');
+  const handleExcelFileSelected = async (fileList: FileList | null) => {
+    if (!fileList?.length) {
       return;
     }
-    if (!fileList || fileList.length === 0) {
-      return;
-    }
-
     const files = Array.from(fileList);
-    const { excels, images } = partitionImportFiles(files);
-    const unknown = files.length - excels.length - images.length;
-
-    if (unknown > 0) {
-      message.error('仅支持 .xlsx 表格或 jpg/png 等人脸图片');
-      return;
-    }
-    if (excels.length > 0 && images.length > 0) {
-      message.error('请勿同时选择 Excel 与图片，请分开导入');
-      return;
-    }
-    if (excels.length > 1) {
+    if (files.length > 1) {
       message.error('Excel 导入每次仅支持一个 .xlsx 文件');
       return;
     }
-    if (excels.length === 1) {
-      await handleImportExcel(excels[0]);
+    const file = files[0];
+    if (!partitionImportFiles([file]).excels.length) {
+      message.error('请选择 .xlsx 格式的 Excel 文件');
       return;
     }
-    if (images.length > 0) {
-      await handleImportImages(images);
+    await handleImportExcel(file);
+  };
+
+  const handleImageFilesSelected = async (fileList: FileList | null) => {
+    if (!fileList?.length) {
       return;
     }
-    message.error('未选择可导入的文件');
+    const files = Array.from(fileList);
+    const { images } = partitionImportFiles(files);
+    if (images.length === 0) {
+      message.error('请选择 jpg/png 等人脸图片');
+      return;
+    }
+    if (images.length < files.length) {
+      message.warning(`已忽略 ${files.length - images.length} 个非图片文件`);
+    }
+    await handleImportImages(images);
   };
 
   // 筛选当前班级的学生
@@ -639,11 +655,14 @@ const ClassManager = () => {
           </Button>,
         ]}
       >
+        <Typography.Paragraph type="secondary" style={{ marginBottom: 12 }}>
+          批量导入：Excel 每行「学号 + 姓名」两列；图片须命名为「学号+姓名」（如 20210001张三.jpg），可在文件对话框中按住 Ctrl 多选。
+        </Typography.Paragraph>
         <Card
           size="small"
           style={{ marginBottom: 16 }}
           extra={
-            <Space>
+            <Space wrap>
               <Input
                 placeholder="搜索学生"
                 prefix={<SearchOutlined />}
@@ -654,21 +673,29 @@ const ClassManager = () => {
               <Button type="primary" icon={<PlusOutlined />} onClick={handleAddStudent}>
                 添加学生
               </Button>
-              <Button
-                icon={<ImportOutlined />}
-                loading={importing}
-                onClick={handleBatchImportClick}
-              >
-                批量导入
-              </Button>
+              <Dropdown menu={batchImportMenu} disabled={importing}>
+                <Button icon={<ImportOutlined />} loading={importing}>
+                  批量导入
+                </Button>
+              </Dropdown>
               <input
-                ref={importInputRef}
+                ref={excelImportRef}
                 type="file"
-                multiple
-                accept=".xlsx,.xlsm,image/jpeg,image/png,image/webp,image/bmp,.jpg,.jpeg,.png,.webp,.bmp,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                accept=".xlsx,.xlsm,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                 style={{ display: 'none' }}
                 onChange={(e) => {
-                  void handleImportFiles(e.target.files);
+                  void handleExcelFileSelected(e.target.files);
+                  e.target.value = '';
+                }}
+              />
+              <input
+                ref={imageImportRef}
+                type="file"
+                multiple
+                accept="image/jpeg,image/png,image/webp,image/bmp,.jpg,.jpeg,.png,.webp,.bmp"
+                style={{ display: 'none' }}
+                onChange={(e) => {
+                  void handleImageFilesSelected(e.target.files);
                   e.target.value = '';
                 }}
               />

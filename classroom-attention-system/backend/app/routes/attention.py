@@ -1,39 +1,72 @@
 from flask import Blueprint, request, jsonify, g
 from datetime import datetime, timedelta
 import uuid
-import json
-import time
 from app.database import execute_query, execute_one, execute_insert, execute_update
 from app.utils.auth import token_required, teacher_required
-from app.utils.datetime import format_datetime
+from app.utils.datetime import format_datetime, parse_datetime
 from app.utils.query_builder import TimelineQueryBuilder, SessionQueryBuilder
+from app.utils.monitoring_history_sql import (
+    session_scope_ad,
+    session_scope_bd,
+    session_scope_params,
+)
+from app.utils.session_lifecycle import (
+    finalize_orphan_sessions,
+    compute_scoped_session_stats,
+    effective_session_fields,
+)
 from app.services.attention_service import calculate_attention_score, get_class_attention_summary
 from app.services.suggestion_service import generate_suggestions
 from app.services.focus_stats import query_focus_stat_daily, rollup_focus_stat_daily
+from app.config import Config
 
 attention_bp = Blueprint('attention', __name__)
 
 _active_sessions: dict = {}
-_DEBUG_LOG_PATH = r'D:\专注度\debug-07de84.log'
 
 
-def _debug_log(message: str, data: dict, hypothesis_id: str):
-    # region agent log
+def _json_float(value, default: float = 0.0) -> float:
+    if value is None:
+        return default
     try:
-        payload = {
-            'sessionId': '07de84',
-            'runId': 'pre-fix',
-            'hypothesisId': hypothesis_id,
-            'location': 'backend/app/routes/attention.py',
-            'message': message,
-            'data': data,
-            'timestamp': int(time.time() * 1000),
-        }
-        with open(_DEBUG_LOG_PATH, 'a', encoding='utf-8') as f:
-            f.write(json.dumps(payload, ensure_ascii=False) + '\n')
-    except Exception:
-        pass
-    # endregion
+        return round(float(value), 2)
+    except (TypeError, ValueError):
+        return default
+
+
+def _serialize_review_student(row: dict) -> dict:
+    d = dict(row)
+    return {
+        'student_number': d.get('student_number'),
+        'real_name': d.get('real_name'),
+        'avg_score': _json_float(d.get('avg_score')),
+        'record_count': int(d.get('record_count') or 0),
+        'high_count': int(d.get('high_count') or 0),
+        'medium_count': int(d.get('medium_count') or 0),
+        'low_count': int(d.get('low_count') or 0),
+    }
+
+
+def _serialize_review_timeline(row: dict) -> dict:
+    d = dict(row)
+    return {
+        'state_type': d.get('state_type') or 'looking_forward',
+        'attention_score': _json_float(d.get('attention_score')),
+        'start_time': format_datetime(d.get('start_time')),
+        'end_time': format_datetime(d.get('end_time')),
+        'duration_seconds': int(d.get('duration_seconds') or 0),
+        'state_details': d.get('state_details'),
+        'real_name': d.get('real_name'),
+    }
+
+
+@attention_bp.route('/scoring-config', methods=['GET'])
+def scoring_config():
+    """Public read-only thresholds so frontend matches backend scoring."""
+    return jsonify({
+        'highMin': float(Config.HIGH_ATTENTION_MIN),
+        'mediumMin': float(Config.MEDIUM_ATTENTION_MIN),
+    })
 
 
 @attention_bp.route('/session/start', methods=['POST'])
@@ -134,47 +167,234 @@ def record_attention():
     })
 
 
+def _expression_display(expr: str) -> str:
+    """库内 expression_type → 前端眼部/展示字段。"""
+    key = (expr or '').lower()
+    return {
+        'forward': 'eyes_open',
+        'eyes_open': 'eyes_open',
+        'eyes_closed': 'eyes_closed',
+        'eyes_partial': 'eyes_partial',
+        'smile': 'eyes_open',
+        'head_down': 'eyes_open',
+    }.get(key, key or 'eyes_open')
+
+
+def _fetch_realtime_roster_snapshot(classroom_id: int, window_minutes: int):
+    """
+    以「已录入人脸」学生为基准，合并 BehaviorDetail（UTC）与 AttentionData（本地时间）最新记录。
+    BehaviorDetail.recorded_at 使用 SYSUTCDATETIME，必须用 SYSUTCDATETIME 做时间窗比较。
+    """
+    return execute_query(
+        """WITH enrolled AS (
+               SELECT s.id, s.student_number, s.real_name
+               FROM Students s
+               WHERE s.classroom_id = ? AND s.face_registered = 1
+           ),
+           latest_bd AS (
+               SELECT bd.student_id,
+                      bd.attention_score,
+                      bd.attention_level,
+                      bd.expression_type,
+                      bd.posture_type,
+                      bd.state_type,
+                      bd.confidence,
+                      bd.recorded_at,
+                      ROW_NUMBER() OVER (
+                          PARTITION BY bd.student_id ORDER BY bd.recorded_at DESC
+                      ) AS rn
+               FROM BehaviorDetail bd
+               WHERE bd.classroom_id = ?
+                 AND bd.student_id IS NOT NULL
+                 AND bd.recorded_at > DATEADD(minute, -?, SYSUTCDATETIME())
+           ),
+           latest_ad AS (
+               SELECT ad.student_id,
+                      ad.attention_score,
+                      ad.attention_level,
+                      ad.expression_type,
+                      ad.posture_type,
+                      ad.confidence,
+                      ad.timestamp AS recorded_at,
+                      ROW_NUMBER() OVER (
+                          PARTITION BY ad.student_id ORDER BY ad.timestamp DESC
+                      ) AS rn
+               FROM AttentionData ad
+               WHERE ad.classroom_id = ?
+                 AND ad.student_id IS NOT NULL
+                 AND ad.timestamp > DATEADD(minute, -?, GETDATE())
+           )
+           SELECT e.id AS student_pk,
+                  e.student_number,
+                  e.real_name,
+                  COALESCE(b.attention_score, a.attention_score) AS attention_score,
+                  COALESCE(b.attention_level, a.attention_level) AS attention_level,
+                  COALESCE(b.expression_type, a.expression_type) AS expression_type,
+                  COALESCE(b.posture_type, a.posture_type) AS posture_type,
+                  COALESCE(b.state_type, 'looking_forward') AS state_type,
+                  COALESCE(b.confidence, a.confidence) AS confidence,
+                  COALESCE(b.recorded_at, a.recorded_at) AS recorded_at
+           FROM enrolled e
+           LEFT JOIN latest_bd b ON b.student_id = e.id AND b.rn = 1
+           LEFT JOIN latest_ad a ON a.student_id = e.id AND a.rn = 1
+           ORDER BY e.student_number""",
+        (classroom_id, classroom_id, window_minutes, classroom_id, window_minutes),
+    )
+
+
+def _fetch_classroom_attention_trend(classroom_id: int, minutes: int):
+    """按本地分钟聚合 BehaviorDetail，用于近 N 分钟课堂平均专注度曲线。"""
+    return execute_query(
+        """SELECT
+               DATEADD(
+                   minute,
+                   DATEDIFF(
+                       minute, 0,
+                       DATEADD(minute, DATEDIFF(minute, SYSUTCDATETIME(), GETDATE()), bd.recorded_at)
+                   ),
+                   0
+               ) AS bucket_local,
+               AVG(bd.attention_score) AS avg_score,
+               COUNT(*) AS sample_count
+           FROM BehaviorDetail bd
+           WHERE bd.classroom_id = ?
+             AND bd.student_id IS NOT NULL
+             AND bd.recorded_at >= DATEADD(minute, -?, SYSUTCDATETIME())
+           GROUP BY DATEADD(
+               minute,
+               DATEDIFF(
+                   minute, 0,
+                   DATEADD(minute, DATEDIFF(minute, SYSUTCDATETIME(), GETDATE()), bd.recorded_at)
+               ),
+               0
+           )
+           ORDER BY bucket_local""",
+        (classroom_id, minutes),
+    )
+
+
+def _normalize_minute_bucket(dt_val):
+    if dt_val is None:
+        return None
+    if isinstance(dt_val, str):
+        dt_val = parse_datetime(dt_val)
+    if not isinstance(dt_val, datetime):
+        return None
+    return dt_val.replace(second=0, microsecond=0)
+
+
+def _build_realtime_trend_series(rows, minutes: int = 60) -> list:
+    """
+    生成固定 1 小时横轴（共 minutes+1 个整分点，从「当前-60分」到「当前分」）。
+    无数据的分钟 value 为 None，便于前端断线显示。
+    """
+    minutes = max(5, min(int(minutes), 120))
+    lookup: dict[str, dict] = {}
+    for r in rows or []:
+        bucket = _normalize_minute_bucket(r.get('bucket_local'))
+        if bucket is None:
+            continue
+        lookup[bucket.strftime('%Y-%m-%d %H:%M')] = {
+            'avgScore': round(float(r['avg_score']), 2) if r.get('avg_score') is not None else None,
+            'sampleCount': int(r.get('sample_count') or 0),
+        }
+
+    now = datetime.now().replace(second=0, microsecond=0)
+    start = now - timedelta(minutes=minutes)
+    points = []
+    for i in range(minutes + 1):
+        bucket = start + timedelta(minutes=i)
+        entry = lookup.get(bucket.strftime('%Y-%m-%d %H:%M'))
+        points.append({
+            'time': bucket.strftime('%H:%M'),
+            'timestamp': format_datetime(bucket, '%Y-%m-%d %H:%M:%S'),
+            'value': entry['avgScore'] if entry else None,
+            'sampleCount': entry['sampleCount'] if entry else 0,
+        })
+    return points
+
+
+def _build_realtime_summary(records: list, enrolled_count: int) -> dict:
+    online = [r for r in records if r.get('online')]
+    if not online:
+        return {
+            'enrolledCount': enrolled_count,
+            'onlineCount': 0,
+            'totalStudents': enrolled_count,
+            'avgScore': 0,
+            'highRate': 0,
+            'mediumRate': 0,
+            'lowRate': 0,
+        }
+    high_min = float(getattr(Config, 'HIGH_ATTENTION_MIN', 6.5))
+    medium_min = float(getattr(Config, 'MEDIUM_ATTENTION_MIN', 3.5))
+    high_n = sum(1 for r in online if float(r['score']) >= high_min)
+    med_n = sum(1 for r in online if medium_min <= float(r['score']) < high_min)
+    low_n = sum(1 for r in online if float(r['score']) < medium_min)
+    total_online = len(online)
+    avg = sum(float(r['score']) for r in online) / total_online
+    return {
+        'enrolledCount': enrolled_count,
+        'onlineCount': total_online,
+        'totalStudents': enrolled_count,
+        'avgScore': round(avg, 2),
+        'highRate': round(high_n / total_online * 100, 2),
+        'mediumRate': round(med_n / total_online * 100, 2),
+        'lowRate': round(low_n / total_online * 100, 2),
+    }
+
+
 @attention_bp.route('/realtime/<int:classroom_id>', methods=['GET'])
 @token_required
 def get_realtime_data(classroom_id):
-    _debug_log('realtime_query_start', {'classroomId': int(classroom_id)}, 'H4')
-    records = execute_query(
-        """SELECT TOP 100 ad.id, s.student_number, s.real_name,
-                  ad.expression_type, ad.posture_type,
-                  ad.attention_score, ad.attention_level, ad.confidence, ad.timestamp
-           FROM AttentionData ad
-           JOIN Students s ON s.id = ad.student_id
-           WHERE ad.classroom_id = ?
-             AND ad.timestamp > DATEADD(minute, -5, GETDATE())
-           ORDER BY ad.timestamp DESC""",
-        (classroom_id,)
-    )
+    window_min = int(request.args.get('minutes', getattr(Config, 'REALTIME_DATA_WINDOW_MINUTES', 10)))
+    window_min = max(1, min(window_min, 60))
 
+    rows = _fetch_realtime_roster_snapshot(classroom_id, window_min)
     result = []
-    for r in records:
+    for r in rows or []:
+        online = r.get('recorded_at') is not None
+        if online:
+            level = (r.get('attention_level') or 'medium').lower()
+            score = float(r['attention_score'] or 0)
+        else:
+            level = 'offline'
+            score = 0.0
         result.append({
-            'id': str(r['id']),
+            'id': str(r.get('student_pk', '')),
             'studentId': r['student_number'],
             'studentName': r['real_name'],
-            'expression': r['expression_type'],
-            'posture': r['posture_type'],
-            'score': float(r['attention_score']),
-            'level': r['attention_level'],
-            'confidence': float(r['confidence']) if r['confidence'] else 0,
-            'timestamp': format_datetime(r['timestamp'])
+            'expression': _expression_display(r.get('expression_type')),
+            'posture': r.get('posture_type') or 'sitting_upright',
+            'stateType': r.get('state_type') or ('looking_forward' if online else 'offline'),
+            'score': score,
+            'level': level,
+            'confidence': float(r['confidence']) if r.get('confidence') is not None else 0,
+            'timestamp': format_datetime(r['recorded_at']) if online else None,
+            'online': online,
         })
 
-    summary = _get_classroom_summary(classroom_id)
-    _debug_log('realtime_query_done', {
-        'classroomId': int(classroom_id),
-        'records': len(result),
-        'summaryTotalStudents': int(summary.get('totalStudents') or 0),
-        'summaryAvgScore': float(summary.get('avgScore') or 0),
-    }, 'H4')
+    summary = _build_realtime_summary(result, len(result))
 
     return jsonify({
-        'records': result[::-1],
-        'summary': summary
+        'records': result,
+        'summary': summary,
+        'windowMinutes': window_min,
+        'dataSource': 'BehaviorDetail',
+    })
+
+
+@attention_bp.route('/realtime/<int:classroom_id>/trend', methods=['GET'])
+@token_required
+def get_realtime_trend(classroom_id):
+    minutes = int(request.args.get('minutes', 60))
+    minutes = max(5, min(minutes, 120))
+    rows = _fetch_classroom_attention_trend(classroom_id, minutes)
+    points = _build_realtime_trend_series(rows, minutes)
+    return jsonify({
+        'points': points,
+        'minutes': minutes,
+        'dataSource': 'BehaviorDetail',
     })
 
 
@@ -365,49 +585,62 @@ def get_attention_timeline():
 @attention_bp.route('/save-record', methods=['POST'])
 @teacher_required
 def save_detection_record():
+    """
+    Legacy endpoint — monitoring now persists via /face/monitoring/analyze?persist=true.
+    Re-inserts into AttentionData (same source as history review).
+    """
     data = request.get_json()
     classroom_id = data.get('classroomId')
     session_id = data.get('sessionId')
     faces = data.get('faces', [])
 
-    if not faces or len(faces) == 0:
+    if not faces:
         return jsonify({'message': '无检测数据需要保存', 'savedCount': 0})
 
     saved_count = 0
+    _EXPR = {
+        'forward': 9, 'smile': 8.5, 'mouth_open': 6,
+        'frown': 3, 'eyes_closed': 2, 'head_down': 1,
+    }
+    _POST = {
+        'forward_sitting': 9, 'turn_side': 6,
+        'obvious_side': 3, 'lie_on_desk': 1,
+    }
 
     for face in faces:
         student_id = face.get('studentId')
-        
-        if not student_id:
+        if not student_id or not face.get('isRegistered', False):
             continue
 
-        is_registered = face.get('isRegistered', False)
-        if not is_registered:
-            continue
-
-        state_type = face.get('state', 'looking_forward')
-        attention_score = face.get('attentionScore', 5.0)
-        state_details = face.get('stateDetails', '')
+        expr = (face.get('expression') or 'forward').lower()
+        posture = (face.get('posture') or 'forward_sitting').lower()
+        score = round(float(face.get('attentionScore', 5.0)), 2)
+        level = face.get('level') or 'medium'
+        if level not in ('high', 'medium', 'low'):
+            level = 'medium'
 
         try:
-            record_id = execute_insert(
-                """INSERT INTO AttentionStateTimeline 
-                   (classroom_id, student_id, session_id, state_type, 
-                    attention_score, start_time, state_details)
-                   VALUES (?, ?, ?, ?, ?, GETDATE(), ?)""",
+            execute_insert(
+                """INSERT INTO AttentionData
+                   (session_id, classroom_id, student_id,
+                    expression_type, expression_score,
+                    posture_type, posture_score,
+                    attention_score, attention_level, confidence, timestamp)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, GETDATE())""",
                 (
+                    session_id,
                     int(classroom_id) if classroom_id else None,
                     int(student_id),
-                    session_id,
-                    state_type,
-                    round(float(attention_score), 2),
-                    state_details
-                )
+                    expr,
+                    float(_EXPR.get(expr, 5)),
+                    posture,
+                    float(_POST.get(posture, 5)),
+                    score,
+                    level,
+                    float(face.get('confidence', 0.85)),
+                ),
             )
-            
-            if record_id:
-                saved_count += 1
-                
+            saved_count += 1
         except Exception as e:
             print(f"[Attention] 保存记录失败 (学生{student_id}): {e}")
             continue
@@ -415,7 +648,7 @@ def save_detection_record():
     return jsonify({
         'message': f'成功保存 {saved_count} 条检测记录',
         'savedCount': saved_count,
-        'totalCount': len(faces)
+        'totalCount': len(faces),
     })
 
 
@@ -423,58 +656,78 @@ def save_detection_record():
 @token_required
 def review_history(classroom_id):
     days = int(request.args.get('days', 30))
+    only_with_data = request.args.get('onlyWithData', 'true').lower() not in (
+        '0', 'false', 'no',
+    )
+
+    finalize_orphan_sessions(classroom_id)
 
     # 使用安全的查询构建器
     sessions_sql, sessions_params = SessionQueryBuilder.build_sessions_query(classroom_id, days)
     sessions = execute_query(sessions_sql, sessions_params)
 
     session_list = []
+    scope_ad = session_scope_ad('ad')
+    scope_bd = session_scope_bd('bd')
     for s in sessions:
+        from app.services.attention_scoring import sql_count_high, sql_count_low, sql_count_medium
+
+        sess_params = session_scope_params(s['session_id'], s['start_time'], s['end_time'])
+
         students_data = execute_query(
-            """SELECT s.student_number, s.real_name,
-                      AVG(tl.attention_score) as avg_score,
-                      COUNT(*) as record_count,
-                      SUM(CASE WHEN tl.attention_score >= 7 THEN 1 ELSE 0 END) as high_count,
-                      SUM(CASE WHEN tl.attention_score >= 4 AND tl.attention_score < 7 THEN 1 ELSE 0 END) as medium_count,
-                      SUM(CASE WHEN tl.attention_score < 4 THEN 1 ELSE 0 END) as low_count
-               FROM AttentionStateTimeline tl
-               JOIN Students s ON s.id = tl.student_id
-               WHERE tl.session_id = ?
-                 OR (tl.classroom_id = ? 
-                     AND tl.start_time >= ? 
-                     AND (tl.end_time IS NULL OR tl.end_time <= ?))
+            f"""SELECT s.student_number, s.real_name,
+                      AVG(ad.attention_score) AS avg_score,
+                      COUNT(*) AS record_count,
+                      {sql_count_high('ad.attention_score')} AS high_count,
+                      {sql_count_medium('ad.attention_score')} AS medium_count,
+                      {sql_count_low('ad.attention_score')} AS low_count
+               FROM AttentionData ad
+               JOIN Students s ON s.id = ad.student_id
+               WHERE ad.classroom_id = ?
+                 AND {scope_ad}
                GROUP BY s.student_number, s.real_name
                ORDER BY avg_score DESC""",
-            (s['session_id'], classroom_id, s['start_time'], s['end_time'])
+            (classroom_id, *sess_params),
         )
 
         timeline_data = execute_query(
-            """SELECT tl.state_type, tl.attention_score, tl.start_time, tl.end_time,
-                      tl.duration_seconds, tl.state_details, s.real_name
-               FROM AttentionStateTimeline tl
-               JOIN Students s ON s.id = tl.student_id
-               WHERE (tl.session_id = ? 
-                      OR (tl.classroom_id = ? 
-                          AND tl.start_time >= ? 
-                          AND (tl.end_time IS NULL OR tl.end_time <= ?)))
-               ORDER BY tl.start_time ASC""",
-            (s['session_id'], classroom_id, s['start_time'], s['end_time'])
+            f"""SELECT COALESCE(bd.state_type, 'looking_forward') AS state_type,
+                      bd.attention_score,
+                      bd.recorded_at AS start_time,
+                      CAST(NULL AS DATETIME2) AS end_time,
+                      0 AS duration_seconds,
+                      CAST(NULL AS NVARCHAR(200)) AS state_details,
+                      s.real_name
+               FROM BehaviorDetail bd
+               JOIN Students s ON s.id = bd.student_id
+               WHERE bd.classroom_id = ?
+                 AND bd.student_id IS NOT NULL
+                 AND {scope_bd}
+               ORDER BY bd.recorded_at ASC""",
+            (classroom_id, *sess_params),
         )
 
+        live = compute_scoped_session_stats(
+            classroom_id, s['session_id'], s['start_time'], s['end_time'],
+        )
+        if only_with_data and not live['hasData']:
+            continue
+
+        eff = effective_session_fields(s, live)
         session_list.append({
             'id': str(s['id']),
             'sessionId': s['session_id'],
             'classroomName': s['classroom_name'],
             'startTime': format_datetime(s['start_time']),
-            'endTime': format_datetime(s['end_time']),
-            'status': s['status'],
-            'totalRecords': s['total_records'],
-            'avgScore': round(float(s['avg_attention_score']), 2) if s['avg_attention_score'] else 0,
-            'highRate': round(float(s['high_attention_rate']), 2) if s['high_attention_rate'] else 0,
-            'mediumRate': round(float(s['medium_attention_rate']), 2) if s['medium_attention_rate'] else 0,
-            'lowRate': round(float(s['low_attention_rate']), 2) if s['low_attention_rate'] else 0,
-            'students': [dict(sd) for sd in students_data],
-            'timeline': [dict(t) for t in timeline_data]
+            'endTime': eff['endTime'],
+            'status': eff['status'],
+            'totalRecords': eff['totalRecords'],
+            'avgScore': eff['avgScore'],
+            'highRate': eff['highRate'],
+            'mediumRate': eff['mediumRate'],
+            'lowRate': eff['lowRate'],
+            'students': [_serialize_review_student(sd) for sd in students_data],
+            'timeline': [_serialize_review_timeline(t) for t in timeline_data],
         })
 
     overall_stats = _get_overall_classroom_stats(classroom_id, days)
@@ -591,23 +844,23 @@ def _get_overall_classroom_stats(classroom_id: int, days=30):
     )
 
     timeline_summary = execute_one(
-        """SELECT COUNT(*) as total_records,
-                  AVG(attention_score) as avg_score,
-                  COUNT(DISTINCT student_id) as unique_students
-           FROM AttentionStateTimeline
-           WHERE classroom_id = ?
-             AND start_time >= DATEADD(day, -?, GETDATE())""",
+        """SELECT COUNT(*) AS total_records,
+                  AVG(ad.attention_score) AS avg_score,
+                  COUNT(DISTINCT ad.student_id) AS unique_students
+           FROM AttentionData ad
+           WHERE ad.classroom_id = ?
+             AND ad.timestamp >= DATEADD(day, -?, GETDATE())""",
         (classroom_id, days)
     )
 
     top_students = execute_query(
         """SELECT TOP 10 s.student_number, s.real_name,
-                 AVG(tl.attention_score) as avg_score,
-                 COUNT(*) as record_count
-          FROM AttentionStateTimeline tl
-          JOIN Students s ON s.id = tl.student_id
-          WHERE tl.classroom_id = ?
-            AND tl.start_time >= DATEADD(day, -?, GETDATE())
+                 AVG(ad.attention_score) AS avg_score,
+                 COUNT(*) AS record_count
+          FROM AttentionData ad
+          JOIN Students s ON s.id = ad.student_id
+          WHERE ad.classroom_id = ?
+            AND ad.timestamp >= DATEADD(day, -?, GETDATE())
           GROUP BY s.student_number, s.real_name
           ORDER BY avg_score DESC""",
         (classroom_id, days)
@@ -622,8 +875,8 @@ def _get_overall_classroom_stats(classroom_id: int, days=30):
             {
                 'studentNumber': s['student_number'],
                 'name': s['real_name'],
-                'avgScore': round(float(s['avg_score']), 2),
-                'recordCount': s['record_count']
+                'avgScore': _json_float(s.get('avg_score')),
+                'recordCount': int(s.get('record_count') or 0),
             }
             for s in top_students
         ]

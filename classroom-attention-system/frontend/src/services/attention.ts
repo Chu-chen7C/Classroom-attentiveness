@@ -1,11 +1,5 @@
 import { api } from './api';
 
-const debugLog = (message: string, data: Record<string, unknown>, hypothesisId: string) => {
-  // #region agent log
-  fetch('http://127.0.0.1:7477/ingest/35d9631c-f20d-4a6f-b8f5-3cb1894ce70e',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'07de84'},body:JSON.stringify({sessionId:'07de84',runId:'pre-fix',hypothesisId: hypothesisId,location:'frontend/src/services/attention.ts',message,data,timestamp:Date.now()})}).catch(()=>{});
-  // #endregion
-};
-
 export interface AttentionTimelineRecord {
     id: string
     stateType: string
@@ -161,13 +155,17 @@ export interface RealtimeAttentionRecord {
   studentName: string
   expression: string
   posture: string
+  stateType?: string
   score: number
   level: string
   confidence: number
-  timestamp: string
+  timestamp: string | null
+  online?: boolean
 }
 
 export interface RealtimeAttentionSummary {
+  enrolledCount?: number
+  onlineCount?: number
   totalStudents: number
   avgScore: number
   highRate: number
@@ -175,26 +173,77 @@ export interface RealtimeAttentionSummary {
   lowRate: number
 }
 
+export const ATTENTION_SCORE_HIGH_MIN = 6.5
+export const ATTENTION_SCORE_MEDIUM_MIN = 3.5
+
+export interface AttentionScoringConfig {
+  highMin: number
+  mediumMin: number
+}
+
+const DEFAULT_SCORING: AttentionScoringConfig = {
+  highMin: ATTENTION_SCORE_HIGH_MIN,
+  mediumMin: ATTENTION_SCORE_MEDIUM_MIN,
+};
+
+let cachedScoring: AttentionScoringConfig = { ...DEFAULT_SCORING };
+let scoringLoadPromise: Promise<AttentionScoringConfig> | null = null;
+
+export async function loadAttentionScoringConfig(): Promise<AttentionScoringConfig> {
+  if (!scoringLoadPromise) {
+    scoringLoadPromise = api
+      .get<AttentionScoringConfig>('/attention/scoring-config')
+      .then((data) => {
+        cachedScoring = {
+          highMin: Number(data.highMin),
+          mediumMin: Number(data.mediumMin),
+        };
+        return cachedScoring;
+      })
+      .catch(() => DEFAULT_SCORING);
+  }
+  return scoringLoadPromise;
+}
+
+export function getAttentionScoringConfig(): AttentionScoringConfig {
+  return cachedScoring;
+}
+
+export function classifyAttentionScore(score: number): 'high' | 'medium' | 'low' {
+  const { highMin, mediumMin } = cachedScoring;
+  if (score >= highMin) return 'high';
+  if (score >= mediumMin) return 'medium';
+  return 'low';
+}
+
+export function attentionScoreStrokeColor(score: number): string {
+  const { highMin, mediumMin } = cachedScoring;
+  if (score >= highMin) return '#52c41a';
+  if (score >= mediumMin) return '#faad14';
+  return '#f5222d';
+}
+
 export async function getRealtimeAttention(classroomId: number): Promise<{
   records: RealtimeAttentionRecord[]
   summary: RealtimeAttentionSummary
+  windowMinutes?: number
+  dataSource?: string
 }> {
-  debugLog('get_realtime_attention_request', { classroomId }, 'H4');
-  try {
-    const resp = await api.get(`/attention/realtime/${classroomId}`);
-    debugLog('get_realtime_attention_success', {
-      classroomId,
-      records: (resp as any)?.records?.length ?? 0,
-    }, 'H4');
-    return resp;
-  } catch (err: any) {
-    debugLog('get_realtime_attention_failed', {
-      classroomId,
-      error: err?.message || err?.error || String(err),
-      code: err?.code ?? null,
-    }, 'H4');
-    throw err;
-  }
+  return api.get(`/attention/realtime/${classroomId}?minutes=30`);
+}
+
+export interface RealtimeTrendPoint {
+  time: string
+  timestamp: string
+  value: number | null
+  sampleCount: number
+}
+
+export async function getRealtimeAttentionTrend(
+  classroomId: number,
+  minutes = 60
+): Promise<{ points: RealtimeTrendPoint[]; minutes: number; dataSource?: string }> {
+  return api.get(`/attention/realtime/${classroomId}/trend?minutes=${minutes}`);
 }
 
 export async function getHistoryReview(

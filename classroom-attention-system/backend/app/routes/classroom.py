@@ -221,30 +221,32 @@ def export_classroom_report(classroom_id):
     date_filter_sql = ""
     date_filter_params = []
     if start_date:
-        date_filter_sql += " AND ast.start_time >= ?"
+        date_filter_sql += " AND ad.timestamp >= ?"
         date_filter_params.append(start_date)
     if end_date:
-        date_filter_sql += " AND ast.start_time < DATEADD(day, 1, ?)"
+        date_filter_sql += " AND ad.timestamp < DATEADD(day, 1, ?)"
         date_filter_params.append(end_date)
+
+    from app.services.attention_scoring import sql_count_high, sql_count_low, sql_count_medium
 
     summary = execute_one(
         f"""SELECT COUNT(*) AS total_records,
-                  AVG(ast.attention_score) AS avg_score,
-                  SUM(CASE WHEN ast.attention_score >= 7 THEN 1 ELSE 0 END) AS high_count,
-                  SUM(CASE WHEN ast.attention_score >= 4 AND ast.attention_score < 7 THEN 1 ELSE 0 END) AS medium_count,
-                  SUM(CASE WHEN ast.attention_score < 4 THEN 1 ELSE 0 END) AS low_count
-           FROM AttentionStateTimeline ast
-           WHERE ast.classroom_id = ? {date_filter_sql}""",
+                  AVG(ad.attention_score) AS avg_score,
+                  {sql_count_high('ad.attention_score')} AS high_count,
+                  {sql_count_medium('ad.attention_score')} AS medium_count,
+                  {sql_count_low('ad.attention_score')} AS low_count
+           FROM AttentionData ad
+           WHERE ad.classroom_id = ? {date_filter_sql}""",
         tuple([classroom_id, *date_filter_params])
     )
 
     students = execute_query(
         f"""SELECT s.student_number, s.real_name,
-                  AVG(ast.attention_score) AS avg_score,
-                  COUNT(*) AS record_count
+                  AVG(ad.attention_score) AS avg_score,
+                  COUNT(ad.id) AS record_count
            FROM Students s
-           LEFT JOIN AttentionStateTimeline ast ON ast.student_id = s.id
-                 AND ast.classroom_id = ? {date_filter_sql}
+           LEFT JOIN AttentionData ad ON ad.student_id = s.id
+                 AND ad.classroom_id = ? {date_filter_sql}
            WHERE s.classroom_id = ?
            GROUP BY s.student_number, s.real_name
            ORDER BY avg_score DESC""",

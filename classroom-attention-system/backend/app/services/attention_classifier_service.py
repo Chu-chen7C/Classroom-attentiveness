@@ -1,23 +1,21 @@
 """
-课堂行为分类器：人体 ROI 推理 + 轨迹级 3 秒时序融合。
+课堂行为分类器：人体 ROI 推理 + 轨迹级 3 秒窗内 αᵢ 加权专注度融合。
 
 与 face_service 配合：优先使用 person_bbox，缺失时由人脸框扩展为上半身近似 ROI。
 """
 from __future__ import annotations
 
 import logging
-import os
 import threading
-import time
-from collections import Counter, deque
+from collections import deque
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
-import cv2
 import numpy as np
 
 from app.config import Config
 from app.paths import backend_dir
+from app.services.attention_scoring import compute_window_attention_score
 
 logger = logging.getLogger('AttentionClassifier')
 
@@ -35,27 +33,12 @@ CLASS_LABELS = (
     '其他行为',
 )
 
-# 各类别基础专注度分（0–10）
-CLASS_BASE_SCORES: Dict[str, float] = {
-    '认真听课': 8.8,
-    '低头不看黑板': 2.8,
-    '左右聊天': 4.2,
-    '其他行为': 5.5,
-}
-
 # 分类标签 -> 监控 state_type（兼容现有前端）
 CLASS_TO_STATE_TYPE: Dict[str, str] = {
     '认真听课': 'looking_forward',
     '低头不看黑板': 'head_down',
     '左右聊天': 'looking_right',
     '其他行为': 'looking_forward',
-}
-
-CLASS_TO_EXPRESSION: Dict[str, str] = {
-    '认真听课': 'neutral',
-    '低头不看黑板': 'sad',
-    '左右聊天': 'happy',
-    '其他行为': 'neutral',
 }
 
 CLASS_TO_POSTURE: Dict[str, str] = {
@@ -65,8 +48,8 @@ CLASS_TO_POSTURE: Dict[str, str] = {
     '其他行为': 'sitting_upright',
 }
 
-# track_id -> deque[(ts, label, score, conf)]
-_fusion_buffers: Dict[int, Deque[Tuple[float, str, float, float]]] = {}
+# track_id -> deque[(ts, label, conf)]
+_fusion_buffers: Dict[int, Deque[Tuple[float, str, float]]] = {}
 
 
 def _discover_model_path() -> Optional[Path]:
@@ -188,7 +171,11 @@ def _predict_roi(roi_bgr: np.ndarray, imgsz: int) -> Tuple[str, float, Dict[str,
     conf = float(probs.top1conf)
 
     conf_thr = float(getattr(Config, 'ATTENTION_CLS_CONF_THRESHOLD', 0.55))
-    if conf < conf_thr:
+    chat_thr = float(getattr(Config, 'ATTENTION_CLS_CHAT_CONF_THRESHOLD', 0.42))
+    if label == '左右聊天':
+        if conf < chat_thr:
+            label = '其他行为'
+    elif conf < conf_thr:
         label = '其他行为'
 
     prob_map: Dict[str, float] = {}
@@ -208,52 +195,47 @@ def score_from_label(
     sleeping_on_desk: bool = False,
     hand_raised: bool = False,
 ) -> float:
-    base = CLASS_BASE_SCORES.get(label, 5.0)
-    if label == '低头不看黑板' and writing_active:
-        base = max(base, 7.2)
-    if sleeping_on_desk:
-        base = min(base, 1.8)
-    if hand_raised and label == '认真听课':
-        base = min(10.0, base + 0.5)
-    return round(max(0.0, min(10.0, base)), 2)
+    """单帧近似分（兼容旧调用）；实时监控以窗内 compute_window_attention_score 为准。"""
+    buf: Deque[Tuple[float, str, float]] = deque([(0.0, label, 0.85)])
+    _, score, _ = compute_window_attention_score(
+        buf,
+        writing_active=writing_active,
+        sleeping_on_desk=sleeping_on_desk,
+        hand_raised=hand_raised,
+    )
+    return score
 
 
-def _prune_buffer(buf: Deque[Tuple[float, str, float, float]], now_ts: float, window_sec: float) -> None:
+def _prune_buffer(buf: Deque[Tuple[float, str, float]], now_ts: float, window_sec: float) -> None:
     cutoff = now_ts - window_sec
     while buf and buf[0][0] < cutoff:
         buf.popleft()
 
 
 def _fusion_aggregate(
-    buf: Deque[Tuple[float, str, float, float]],
+    buf: Deque[Tuple[float, str, float]],
+    *,
+    writing_active: bool = False,
+    sleeping_on_desk: bool = False,
+    hand_raised: bool = False,
 ) -> Tuple[str, float, float]:
-    """窗口内按置信度加权的标签众数 + 分数平均。"""
-    if not buf:
-        return '其他行为', 5.0, 0.0
-
-    label_weights: Counter = Counter()
-    score_sum = 0.0
-    conf_sum = 0.0
-    n = 0
-    for _, label, score, conf in buf:
-        w = max(0.05, float(conf))
-        label_weights[label] += w
-        score_sum += score * w
-        conf_sum += conf
-        n += 1
-
-    stable_label = label_weights.most_common(1)[0][0]
-    stable_score = score_sum / max(1e-6, sum(label_weights.values()))
-    avg_conf = conf_sum / max(1, n)
-    return stable_label, round(stable_score, 2), round(avg_conf, 4)
+    return compute_window_attention_score(
+        buf,
+        writing_active=writing_active,
+        sleeping_on_desk=sleeping_on_desk,
+        hand_raised=hand_raised,
+    )
 
 
 def push_and_fuse(
     track_id: int,
     label: str,
-    score: float,
     conf: float,
     now_ts: float,
+    *,
+    writing_active: bool = False,
+    sleeping_on_desk: bool = False,
+    hand_raised: bool = False,
 ) -> Dict[str, Any]:
     window_sec = float(getattr(Config, 'ATTENTION_CLS_FUSION_WINDOW_SEC', 3.0))
     max_samples = max(8, int(window_sec * 12))
@@ -263,16 +245,20 @@ def push_and_fuse(
         buf = deque(maxlen=max_samples)
         _fusion_buffers[track_id] = buf
 
-    buf.append((now_ts, label, score, conf))
+    buf.append((now_ts, label, conf))
     _prune_buffer(buf, now_ts, window_sec)
 
-    stable_label, stable_score, avg_conf = _fusion_aggregate(buf)
+    stable_label, stable_score, avg_conf = _fusion_aggregate(
+        buf,
+        writing_active=writing_active,
+        sleeping_on_desk=sleeping_on_desk,
+        hand_raised=hand_raised,
+    )
     return {
         'behavior_cls': stable_label,
         'behavior_cls_conf': avg_conf,
         'attention_score': stable_score,
         'state_type': CLASS_TO_STATE_TYPE.get(stable_label, 'looking_forward'),
-        'expression_type': CLASS_TO_EXPRESSION.get(stable_label, 'neutral'),
         'posture_type': CLASS_TO_POSTURE.get(stable_label, 'sitting_upright'),
         'fusion_samples': len(buf),
         'fusion_window_sec': window_sec,
@@ -308,6 +294,12 @@ def classify_track_roi(
 
     should_infer = (frame_no % max(1, stride) == 0) or buf is None or len(buf) == 0
 
+    ctx = dict(
+        writing_active=writing_active,
+        sleeping_on_desk=sleeping_on_desk,
+        hand_raised=hand_raised,
+    )
+
     if should_infer:
         use_person = bool(getattr(Config, 'ATTENTION_CLS_USE_PERSON_ROI', True))
         pb = person_bbox if use_person else None
@@ -320,13 +312,7 @@ def classify_track_roi(
             imgsz = min(imgsz, int(getattr(Config, 'ATTENTION_CLS_IMGSZ_HIGH_LOAD', 224)))
 
         label, conf, prob_map = _predict_roi(roi, imgsz=imgsz)
-        raw_score = score_from_label(
-            label,
-            writing_active=writing_active,
-            sleeping_on_desk=sleeping_on_desk,
-            hand_raised=hand_raised,
-        )
-        fused = push_and_fuse(track_id, label, raw_score, conf, now_ts)
+        fused = push_and_fuse(track_id, label, conf, now_ts, **ctx)
         fused['attention_source'] = 'classifier'
         fused['behavior_cls_probs'] = prob_map
         fused['behavior_cls_raw'] = label
@@ -337,13 +323,12 @@ def classify_track_roi(
         return None
 
     _prune_buffer(buf, now_ts, window_sec)
-    stable_label, stable_score, avg_conf = _fusion_aggregate(buf)
+    stable_label, stable_score, avg_conf = _fusion_aggregate(buf, **ctx)
     return {
         'behavior_cls': stable_label,
         'behavior_cls_conf': avg_conf,
         'attention_score': stable_score,
         'state_type': CLASS_TO_STATE_TYPE.get(stable_label, 'looking_forward'),
-        'expression_type': CLASS_TO_EXPRESSION.get(stable_label, 'neutral'),
         'posture_type': CLASS_TO_POSTURE.get(stable_label, 'sitting_upright'),
         'fusion_samples': len(buf),
         'fusion_window_sec': window_sec,

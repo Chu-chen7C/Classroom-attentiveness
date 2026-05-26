@@ -26,7 +26,7 @@ class ModelManager:
         self._model_instances = {}
         self._device = self._select_device()
         self._inference_stats = {
-            'yolo': {'count': 0, 'total_time': 0, 'avg_time': 0},
+            'yolo11_pose': {'count': 0, 'total_time': 0, 'avg_time': 0},
             'pose': {'count': 0, 'total_time': 0, 'avg_time': 0},
             'dnn': {'count': 0, 'total_time': 0, 'avg_time': 0}
         }
@@ -89,9 +89,11 @@ class ModelManager:
 
     def get_all_models_status(self) -> Dict[str, Any]:
         """获取所有模型的加载状态"""
+        pose_ready = self.is_model_ready("pose")
         return {
-            "yolo_loaded": self.is_model_ready("yolo"),
-            "pose_loaded": self.is_model_ready("pose"),
+            "yolo11_pose_loaded": pose_ready,
+            "pose_loaded": pose_ready,
+            "yolo_loaded": pose_ready,  # 兼容旧字段（原 YOLOv10 人体检测已移除）
             "dnn_loaded": self.is_model_ready("dnn"),
             "device": self._device,
             "inference_stats": self._inference_stats
@@ -102,12 +104,11 @@ class ModelManager:
         logger.info("[ModelManager] 开始模型预热...")
         dummy_input = np.zeros((640, 640, 3), dtype=np.uint8)
 
-        for model_name in ['yolo', 'pose']:
+        for model_name in ['pose', 'yolo11_pose']:
             model = self._model_instances.get(model_name)
             if model is not None:
                 try:
-                    if model_name == 'yolo':
-                        model.predict(dummy_input, verbose=False)
+                    model.predict(dummy_input, verbose=False)
                     logger.info("[ModelManager] %s 预热完成", model_name)
                 except Exception as e:
                     logger.warning("[ModelManager] %s 预热失败: %s", model_name, e)

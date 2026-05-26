@@ -153,7 +153,7 @@ def main() -> None:
             f"oversampled={class_stats.get('oversampled', 0)}"
         )
 
-    model = YOLO("yolov8n-cls.pt")
+    model = YOLO("yolo11n-cls.pt")
     model.train(
         data=str(dataset_root),
         epochs=args.epochs,

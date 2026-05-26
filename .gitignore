@@ -180,3 +180,33 @@ cython_debug/
 .cursorignore
 .cursorindexingignore
 node_modules
+
+# Git worktrees (local isolated workspaces)
+.worktrees/
+
+# Local Python venv (use classroom-attention-system/backend venv instead)
+backend-env/
+
+# Model weights — run: cd classroom-attention-system/backend && python scripts/download_models.py
+*.pt
+*.pth
+
+# Debug / runtime logs
+debug*.log
+debug-*.log
+
+# IDE & local tooling
+.claude/
+.trae/
+.cursor/
+agent-transcripts/
+
+# Non-runtime folders at repo root
+UI/
+research paper/
+课堂专注度/
+yolov10/
+open-cv-learning-code/
+
+# Root-level npm stub (deps live in classroom-attention-system/frontend)
+/package-lock.json

@@ -13,6 +13,7 @@ scipy==1.10.1
 pydantic==2.9.2
 qrcode[pil]==7.4.2
 ultralytics==8.4.35
+mediapipe>=0.10.9
 bcrypt==4.1.2          # 安全密码哈希
 redis==5.0.1           # 会话存储和缓存
 openpyxl==3.1.5        # 学生批量导入 Excel

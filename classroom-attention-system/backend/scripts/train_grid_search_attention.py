@@ -58,7 +58,7 @@ def main() -> None:
         lrf = float(conf.get("lrf", 0.01))
 
         run_name = f"{args.base_name}_{idx:02d}_e{epochs}_b{batch}_p{patience}"
-        model = YOLO("yolov8n-cls.pt")
+        model = YOLO("yolo11n-cls.pt")
         model.train(
             data=str(dataset_root),
             epochs=epochs,

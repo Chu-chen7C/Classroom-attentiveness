@@ -214,6 +214,57 @@ class IOUTracker:
         return results
 
 
+def horizontal_overlap_ratio(a: Box, b: Box) -> float:
+    ax1, ay1, aw, ah = a
+    bx1, by1, bw, bh = b
+    overlap = max(0, min(ax1 + aw, bx1 + bw) - max(ax1, bx1))
+    return overlap / max(1.0, float(min(aw, bw)))
+
+
+def same_person_face_duplicate(a: Box, b: Box) -> bool:
+    """
+    判断两个检测框是否更像同一人重复检（尤其低头时：脸区 + 头顶/发顶）。
+    """
+    iv = iou(a, b)
+    if iv >= 0.12:
+        return True
+    if center_distance(a, b) < 0.58:
+        return True
+
+    ax1, ay1, aw, ah = a
+    bx1, by1, bw, bh = b
+    acy = ay1 + ah / 2.0
+    bcy = by1 + bh / 2.0
+    horiz_ov = horizontal_overlap_ratio(a, b)
+    dy = abs(acy - bcy)
+    avg_h = (ah + bh) / 2.0
+    # 低头：上下叠在同一竖条带内
+    if horiz_ov >= 0.40 and dy < avg_h * 1.65:
+        return True
+    # 一大一小、水平重叠（小脸误检）
+    area_a = aw * ah
+    area_b = bw * bh
+    if horiz_ov >= 0.35:
+        small, large = (a, b) if area_a < area_b else (b, a)
+        if (small[2] * small[3]) < (large[2] * large[3]) * 0.55:
+            return True
+    return False
+
+
+def collapse_same_person_face_boxes(boxes: List[Box]) -> List[Box]:
+    """合并同一人重复人脸框，保留面积最大者。"""
+    if len(boxes) < 2:
+        return list(boxes)
+
+    ordered = sorted((tuple(map(int, b)) for b in boxes), key=lambda b: b[2] * b[3], reverse=True)
+    kept: List[Box] = []
+    for box in ordered:
+        if any(same_person_face_duplicate(box, prev) for prev in kept):
+            continue
+        kept.append(box)
+    return kept
+
+
 def deduplicate_boxes(raw_boxes, iou_threshold: float = 0.35) -> List[Box]:
     if raw_boxes is None or len(raw_boxes) == 0:
         return []
@@ -294,6 +345,7 @@ def stabilize_face_boxes(raw_boxes, image_shape) -> List[Box]:
     boxes = deduplicate_boxes(raw_boxes, iou_threshold=0.35)
     boxes = merge_nearby_boxes(boxes, center_dist_ratio=0.35)
     boxes = deduplicate_boxes(boxes, iou_threshold=0.4)
+    boxes = collapse_same_person_face_boxes(boxes)
     boxes = filter_boxes_by_geometry(boxes, image_shape)
     boxes.sort(key=lambda b: b[2] * b[3], reverse=True)
     return boxes

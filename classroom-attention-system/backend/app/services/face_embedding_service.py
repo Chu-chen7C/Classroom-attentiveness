@@ -6,13 +6,48 @@
 import cv2
 import numpy as np
 import logging
+import math
 import os
+import shutil
+import threading
 import time
 from typing import Dict, List, Optional, Tuple, Any
 from dataclasses import dataclass
 from pathlib import Path
 
 logger = logging.getLogger('FaceEmbeddingService')
+
+_ASCII_MODEL_CACHE: Optional[Path] = None
+
+
+def _opencv_model_path(model_path: Path) -> str:
+    """
+    OpenCV DNN 在 Windows 上无法读取含非 ASCII 字符的 ONNX 绝对路径。
+    将模型复制到 LOCALAPPDATA 下的纯 ASCII 缓存目录后再加载。
+    """
+    global _ASCII_MODEL_CACHE
+    resolved = model_path.resolve()
+    if not resolved.exists():
+        raise FileNotFoundError(resolved)
+
+    path_str = str(resolved)
+    if os.name != 'nt' or all(ord(c) < 128 for c in path_str):
+        return path_str
+
+    if _ASCII_MODEL_CACHE is None:
+        local_app = os.environ.get('LOCALAPPDATA') or os.environ.get('TEMP') or '.'
+        _ASCII_MODEL_CACHE = Path(local_app) / 'classroom-attention-system' / 'models'
+    _ASCII_MODEL_CACHE.mkdir(parents=True, exist_ok=True)
+
+    cached = _ASCII_MODEL_CACHE / resolved.name
+    if (
+        not cached.exists()
+        or cached.stat().st_size != resolved.stat().st_size
+        or cached.stat().st_mtime < resolved.stat().st_mtime
+    ):
+        shutil.copy2(resolved, cached)
+        logger.info("[FaceEmbedding] 已缓存模型到 ASCII 路径: %s", cached)
+    return str(cached)
 
 
 @dataclass
@@ -70,6 +105,7 @@ class FaceEmbeddingService:
         self._face_detector = None
         self._face_recognizer = None
         self._landmark_detector = None
+        self._detect_lock = threading.Lock()
         self._device = device
         self._embedding_dim = 128
         
@@ -107,7 +143,7 @@ class FaceEmbeddingService:
             from app.config import Config
             score_threshold = float(getattr(Config, 'FACE_ENROLL_YUNET_SCORE_THRESHOLD', 0.45))
             self._face_detector = cv2.FaceDetectorYN.create(
-                str(self._model_dir / 'face_detection_yunet_2023mar.onnx'),
+                _opencv_model_path(self._model_dir / 'face_detection_yunet_2023mar.onnx'),
                 "",
                 (320, 320),
                 score_threshold=score_threshold,
@@ -121,7 +157,7 @@ class FaceEmbeddingService:
 
         try:
             self._face_recognizer = cv2.FaceRecognizerSF.create(
-                str(self._model_dir / 'face_recognition_sface_2021dec.onnx'),
+                _opencv_model_path(self._model_dir / 'face_recognition_sface_2021dec.onnx'),
                 ""
             )
             logger.info("[FaceEmbedding] SFace 人脸识别器初始化成功")
@@ -135,7 +171,7 @@ class FaceEmbeddingService:
             landmark_model = self._model_dir / 'face_landmark_with_attention.onnx'
             if landmark_model.exists():
                 self._landmark_detector = cv2.FaceDetectorYN.create(
-                    str(landmark_model),
+                    _opencv_model_path(landmark_model),
                     "",
                     (320, 320)
                 )
@@ -161,6 +197,64 @@ class FaceEmbeddingService:
     def has_detector(self) -> bool:
         return self._face_detector is not None
 
+    @staticmethod
+    def _finite_float(value) -> Optional[float]:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        return number if math.isfinite(number) else None
+
+    def _parse_yunet_detection(
+        self, det, img_w: int, img_h: int, conf_threshold: float
+    ) -> Optional[Dict]:
+        """过滤 YuNet 无效输出（inf/nan/越界），避免 int 转换与 OpenCV 崩溃。"""
+        if det is None or len(det) < 5:
+            return None
+
+        confidence = self._finite_float(det[-1])
+        if confidence is None or confidence < conf_threshold:
+            return None
+
+        x = self._finite_float(det[0])
+        y = self._finite_float(det[1])
+        w_box = self._finite_float(det[2])
+        h_box = self._finite_float(det[3])
+        if x is None or y is None or w_box is None or h_box is None:
+            return None
+        if w_box < 2 or h_box < 2:
+            return None
+
+        x_i = max(0, min(int(round(x)), max(img_w - 1, 0)))
+        y_i = max(0, min(int(round(y)), max(img_h - 1, 0)))
+        w_i = max(1, min(int(round(w_box)), img_w - x_i))
+        h_i = max(1, min(int(round(h_box)), img_h - y_i))
+        if w_i < 2 or h_i < 2:
+            return None
+
+        landmarks = None
+        if len(det) > 14:
+            parsed_landmarks = []
+            for i in range(5):
+                lx = self._finite_float(det[4 + i * 2])
+                ly = self._finite_float(det[4 + i * 2 + 1])
+                if lx is None or ly is None:
+                    parsed_landmarks = []
+                    break
+                parsed_landmarks.append((
+                    max(0, min(int(round(lx)), img_w - 1)),
+                    max(0, min(int(round(ly)), img_h - 1)),
+                ))
+            if len(parsed_landmarks) == 5:
+                landmarks = parsed_landmarks
+
+        return {
+            'bbox': (x_i, y_i, w_i, h_i),
+            'confidence': confidence,
+            'landmarks': landmarks,
+            'row': np.array(det, dtype=np.float32),
+        }
+
     def detect_faces_with_rows(
         self, image: np.ndarray, conf_threshold: float = 0.5
     ) -> List[Dict]:
@@ -175,28 +269,21 @@ class FaceEmbeddingService:
             return faces
 
         h, w = image.shape[:2]
-        self._face_detector.setInputSize((w, h))
-        _, detections = self._face_detector.detect(image)
+        with self._detect_lock:
+            try:
+                self._face_detector.setInputSize((w, h))
+                _, detections = self._face_detector.detect(image)
+            except cv2.error as exc:
+                logger.warning("[FaceEmbedding] YuNet detect 失败，跳过本帧: %s", exc)
+                return faces
+
         if detections is None:
             return faces
 
         for det in detections:
-            confidence = float(det[-1])
-            if confidence < conf_threshold:
-                continue
-            x, y, w_box, h_box = map(int, det[:4])
-            landmarks = None
-            if len(det) > 14:
-                landmarks = [
-                    (int(det[4 + i * 2]), int(det[4 + i * 2 + 1]))
-                    for i in range(5)
-                ]
-            faces.append({
-                'bbox': (x, y, w_box, h_box),
-                'confidence': confidence,
-                'landmarks': landmarks,
-                'row': np.array(det, dtype=np.float32),
-            })
+            parsed = self._parse_yunet_detection(det, w, h, conf_threshold)
+            if parsed is not None:
+                faces.append(parsed)
         return faces
 
     def detect_faces(self, image: np.ndarray, conf_threshold: float = 0.5) -> List[Dict]:

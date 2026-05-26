@@ -1,18 +1,18 @@
 import './polyfills';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { useEffect, useState } from 'react';
+import { Spin } from 'antd';
 import type { User } from './types';
 import TeacherLayout from './layouts/TeacherLayout';
 import StudentLayout from './layouts/StudentLayout';
 import Login from './pages/Login';
 import Register from './pages/Register';
 import { getCurrentUser, logout as logoutApi } from './services/auth';
+import { loadAttentionScoringConfig } from './services/attention';
 import TeacherDashboard from './pages/teacher/Dashboard';
 import ClassManager from './pages/teacher/ClassManager';
 import FaceRegister from './pages/teacher/FaceRegister';
-import CameraMonitor from './pages/teacher/CameraMonitor';
 import RealtimeMonitor from './pages/teacher/RealtimeMonitor';
-import AdvancedMonitor from './pages/teacher/AdvancedMonitor';
 import HistoryReview from './pages/teacher/HistoryReview';
 import ReportExport from './pages/teacher/ReportExport';
 import StudentHome from './pages/student/StudentHome';
@@ -42,16 +42,25 @@ function App() {
 
   useEffect(() => {
     let cancelled = false;
+
     const bootstrap = async () => {
       try {
-        const me = await getCurrentUser();
-        if (cancelled) return;
-        setUser({
-          id: me.id,
-          username: me.username,
-          name: me.realName,
-          role: me.role as any,
-        });
+        await Promise.race([
+          (async () => {
+            await loadAttentionScoringConfig();
+            const me = await getCurrentUser();
+            if (cancelled) return;
+            setUser({
+              id: me.id,
+              username: me.username,
+              name: me.realName,
+              role: me.role as User['role'],
+            });
+          })(),
+          new Promise<never>((_, reject) => {
+            window.setTimeout(() => reject(new Error('bootstrap timeout')), 15000);
+          }),
+        ]);
       } catch {
         if (cancelled) return;
         setUser(null);
@@ -59,12 +68,27 @@ function App() {
         if (!cancelled) setBootstrapping(false);
       }
     };
-    bootstrap();
-    return () => { cancelled = true; };
+
+    void bootstrap();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   if (bootstrapping) {
-    return null;
+    return (
+      <div
+        style={{
+          minHeight: '100vh',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          background: 'linear-gradient(180deg, #f0f9ff 0%, #e0f2fe 100%)',
+        }}
+      >
+        <Spin size="large" tip="正在加载..." />
+      </div>
+    );
   }
 
   // 未登录时显示登录或注册页面
@@ -85,9 +109,9 @@ function App() {
             <Route path="dashboard" element={<TeacherDashboard />} />
             <Route path="classes" element={<ClassManager />} />
             <Route path="face-register" element={<FaceRegister />} />
-            <Route path="monitor" element={<CameraMonitor />} />
+            {/* 监控页由 TeacherLayout 内常驻 CameraMonitor 渲染，避免重复挂载抢占摄像头 */}
+            <Route path="monitor" element={null} />
             <Route path="realtime" element={<RealtimeMonitor />} />
-            <Route path="advanced" element={<AdvancedMonitor />} />
             <Route path="history" element={<HistoryReview />} />
             <Route path="report" element={<ReportExport />} />
           </Route>

@@ -1,0 +1,126 @@
+"""监控帧质量评估：遮挡/失焦/异常画面时禁止沿用旧检测结果。"""
+from __future__ import annotations
+
+from typing import Any, Dict, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from app.config import Config
+
+
+def _cfg_float(name: str, default: float) -> float:
+    return float(getattr(Config, name, default))
+
+
+def assess_monitor_frame(image_bgr: np.ndarray) -> Dict[str, Any]:
+    """
+    判断当前帧是否适合做人脸/专注度分析。
+    手挡镜头、全黑、严重失焦时返回 acceptable=False。
+    """
+    if image_bgr is None or image_bgr.size == 0:
+        return {'acceptable': False, 'reason': 'empty_frame', 'metrics': {}}
+
+    if len(image_bgr.shape) == 3:
+        gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
+    else:
+        gray = image_bgr
+
+    h, w = gray.shape[:2]
+    if h < 32 or w < 32:
+        return {'acceptable': False, 'reason': 'too_small', 'metrics': {}}
+
+    mean_luma = float(gray.mean())
+    std_luma = float(gray.std())
+    lap = cv2.Laplacian(gray, cv2.CV_64F)
+    lap_var = float(lap.var())
+
+    # 分块 Laplacian：遮挡时常出现大面积极低纹理区域
+    grid = 4
+    block_vars = []
+    for gy in range(grid):
+        for gx in range(grid):
+            y0 = gy * h // grid
+            y1 = (gy + 1) * h // grid
+            x0 = gx * w // grid
+            x1 = (gx + 1) * w // grid
+            patch = gray[y0:y1, x0:x1]
+            if patch.size < 16:
+                continue
+            block_vars.append(float(cv2.Laplacian(patch, cv2.CV_64F).var()))
+    low_texture_ratio = 0.0
+    if block_vars:
+        thr = _cfg_float('MONITOR_BLOCK_LAPLACIAN_MIN', 18.0)
+        low_texture_ratio = sum(1 for v in block_vars if v < thr) / float(len(block_vars))
+
+    min_luma = _cfg_float('MONITOR_FRAME_MIN_LUMA', 18.0)
+    max_luma = _cfg_float('MONITOR_FRAME_MAX_LUMA', 238.0)
+    min_std = _cfg_float('MONITOR_FRAME_MIN_STD', 8.0)
+    min_lap = _cfg_float('MONITOR_FRAME_MIN_LAPLACIAN', 22.0)
+    max_low_texture = _cfg_float('MONITOR_MAX_LOW_TEXTURE_BLOCK_RATIO', 0.82)
+
+    metrics = {
+        'mean_luma': round(mean_luma, 2),
+        'std_luma': round(std_luma, 2),
+        'laplacian_var': round(lap_var, 2),
+        'low_texture_ratio': round(low_texture_ratio, 3),
+    }
+
+    if mean_luma < min_luma:
+        return {'acceptable': False, 'reason': 'too_dark', 'metrics': metrics}
+    if mean_luma > max_luma:
+        return {'acceptable': False, 'reason': 'too_bright', 'metrics': metrics}
+    if std_luma < min_std and lap_var < min_lap * 1.4:
+        return {'acceptable': False, 'reason': 'uniform_scene', 'metrics': metrics}
+    if lap_var < min_lap:
+        return {'acceptable': False, 'reason': 'out_of_focus', 'metrics': metrics}
+    if low_texture_ratio >= max_low_texture and lap_var < min_lap * 2.2:
+        return {'acceptable': False, 'reason': 'camera_occluded', 'metrics': metrics}
+
+    return {'acceptable': True, 'reason': 'ok', 'metrics': metrics}
+
+
+def validate_face_detection(
+    image_bgr: np.ndarray,
+    bbox: Tuple[int, int, int, int],
+    *,
+    yunet_confidence: Optional[float] = None,
+    has_landmarks: bool = False,
+) -> Dict[str, Any]:
+    """过滤手掌/模糊块等误检「人脸」。"""
+    x, y, w, h = map(int, bbox)
+    ih, iw = image_bgr.shape[:2]
+    x = max(0, min(x, iw - 1))
+    y = max(0, min(y, ih - 1))
+    w = max(1, min(w, iw - x))
+    h = max(1, min(h, ih - y))
+    roi = image_bgr[y:y + h, x:x + w]
+    if roi.size == 0:
+        return {'valid': False, 'reason': 'empty_roi'}
+
+    aspect = w / float(h)
+    min_aspect = _cfg_float('MONITOR_FACE_MIN_ASPECT', 0.62)
+    max_aspect = _cfg_float('MONITOR_FACE_MAX_ASPECT', 1.55)
+    if aspect < min_aspect or aspect > max_aspect:
+        return {'valid': False, 'reason': 'bad_aspect', 'aspect': round(aspect, 3)}
+
+    if yunet_confidence is not None:
+        min_yunet = _cfg_float('MONITOR_FACE_MIN_YUNET_SCORE', 0.52)
+        if float(yunet_confidence) < min_yunet:
+            return {'valid': False, 'reason': 'low_yunet_score', 'yunet': float(yunet_confidence)}
+
+    if _cfg_bool('MONITOR_FACE_REQUIRE_LANDMARKS', True) and yunet_confidence is not None:
+        if not has_landmarks:
+            return {'valid': False, 'reason': 'no_landmarks'}
+
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) if len(roi.shape) == 3 else roi
+    blur = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    min_blur = _cfg_float('MONITOR_FACE_MIN_BLUR', 58.0)
+    if blur < min_blur:
+        return {'valid': False, 'reason': 'low_blur', 'blur': round(blur, 2)}
+
+    return {'valid': True, 'reason': 'ok', 'blur': round(blur, 2)}
+
+
+def _cfg_bool(name: str, default: bool) -> bool:
+    return bool(getattr(Config, name, default))

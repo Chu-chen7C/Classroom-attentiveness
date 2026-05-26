@@ -119,11 +119,19 @@ const Particles = ({
     const container = containerRef.current;
     if (!container) return;
 
-    const renderer = new Renderer({
-      dpr: pixelRatio,
-      depth: false,
-      alpha: true,
-    });
+    let renderer: Renderer | null = null;
+
+    try {
+      renderer = new Renderer({
+        dpr: pixelRatio,
+        depth: false,
+        alpha: true,
+      });
+    } catch (err) {
+      console.warn('[Particles] WebGL 初始化失败，已跳过粒子背景', err);
+      return;
+    }
+
     const gl = renderer.gl;
     container.appendChild(gl.canvas);
     gl.clearColor(0, 0, 0, 0);
@@ -202,7 +210,7 @@ const Particles = ({
       program,
     });
 
-    let animationFrameId: number;
+    let animationFrameId = 0;
     let lastTime = performance.now();
     let elapsed = 0;
 
@@ -228,7 +236,7 @@ const Particles = ({
         particles.rotation.z += 0.01 * speed;
       }
 
-      renderer.render({ scene: particles, camera });
+      renderer!.render({ scene: particles, camera });
     };
 
     animationFrameId = requestAnimationFrame(update);

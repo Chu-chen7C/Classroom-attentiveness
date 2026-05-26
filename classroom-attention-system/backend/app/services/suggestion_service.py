@@ -20,7 +20,7 @@ SUGGESTION_RULES = [
         'duration': 10,
         'priority': 'P2',
         'condition': lambda stats: stats.get('mediumRate', 0) >= 40 and stats.get('lowRate', 0) >= 20,
-        'materials': '讨论题目、计时器'
+        'materials': ''
     },
     {
         'type': 'thinking_question',
@@ -29,7 +29,7 @@ SUGGESTION_RULES = [
         'duration': 5,
         'priority': 'P2',
         'condition': lambda stats: stats.get('avgScore', 0) < 6 and stats.get('lowRate', 0) < 30,
-        'materials': 'PPT展示'
+        'materials': ''
     },
     {
         'type': 'break',
@@ -65,6 +65,25 @@ def generate_suggestions(stats: Dict) -> List[Dict]:
                 'createdAt': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
                 'beforeAttentionRate': stats.get('avgScore', 0)
             })
+
+    if not suggestions and stats.get('onlineCount', 0) > 0:
+        avg = float(stats.get('avgScore', 0) or 0)
+        suggestions.append({
+            'id': f"sug_{datetime.now().strftime('%Y%m%d%H%M%S')}_maintain",
+            'type': 'thinking_question',
+            'title': '维持课堂参与',
+            'description': (
+                f'当前 {stats.get("onlineCount", 0)} 名学生在线，平均专注度 {avg:.1f} 分。'
+                '可抛出 1 个与当前知识点相关的小问题，或请学生用一句话概括要点，巩固注意力。'
+            ),
+            'durationMinutes': 5,
+            'priority': 'P2',
+            'materials': '',
+            'status': 'pending',
+            'triggerCondition': f'监控在线 {stats.get("onlineCount", 0)} 人，平均专注度 {avg:.1f}',
+            'createdAt': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            'beforeAttentionRate': avg,
+        })
 
     suggestions.sort(key=lambda x: ['P0', 'P1', 'P2', 'P3'].index(x.get('priority', 'P3')))
     return suggestions[:5]

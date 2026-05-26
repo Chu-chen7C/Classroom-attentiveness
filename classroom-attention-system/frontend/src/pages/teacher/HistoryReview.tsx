@@ -47,6 +47,8 @@ import {
 } from '@ant-design/icons';
 import { getClassrooms } from '../../services/classroom';
 import { getHistoryReview, type SessionData, type OverallStats } from '../../services/attention';
+import { useAttentionScoring } from '../../hooks/useAttentionScoring';
+import { asNumber, formatScore, timeLabelFromDatetime } from '../../utils/numbers';
 
 const STATE_TYPE_MAP: Record<string, string> = {
   looking_forward: '正视前方',
@@ -71,6 +73,7 @@ const STATE_COLOR_MAP: Record<string, string> = {
 };
 
 const HistoryReview = () => {
+  const { highMin, mediumMin, scoreColor } = useAttentionScoring();
   const [selectedClassId, setSelectedClassId] = useState<string>('');
   const [classes, setClasses] = useState<{ id: string; name: string }[]>([]);
   const [activeTab, setActiveTab] = useState('overview');
@@ -125,12 +128,12 @@ const HistoryReview = () => {
     
     session.timeline.forEach((item) => {
       if (!item.start_time) return;
-      const timeKey = item.start_time.substring(11, 16) || '00:00';
+      const timeKey = timeLabelFromDatetime(item.start_time);
       if (!timeMap[timeKey]) {
         timeMap[timeKey] = { count: 0, totalScore: 0 };
       }
       timeMap[timeKey].count++;
-      timeMap[timeKey].totalScore += item.attention_score || 0;
+      timeMap[timeKey].totalScore += asNumber(item.attention_score);
     });
 
     return Object.entries(timeMap).map(([time, data]) => ({
@@ -182,13 +185,16 @@ const HistoryReview = () => {
       title: '平均专注度',
       dataIndex: 'avgScore',
       key: 'avgScore',
-      render: (score: number) => (
-        <Space>
-          <EyeOutlined />
-          <span>{score.toFixed(1)}分</span>
-          <Progress percent={Math.round(score * 10)} size="small" style={{ width: 60 }} />
-        </Space>
-      ),
+      render: (score: number) => {
+        const n = asNumber(score);
+        return (
+          <Space>
+            <EyeOutlined />
+            <span>{formatScore(n)}分</span>
+            <Progress percent={Math.round(n * 10)} size="small" style={{ width: 60 }} />
+          </Space>
+        );
+      },
     },
     {
       title: '检测记录数',
@@ -237,9 +243,9 @@ const HistoryReview = () => {
                 <AntTimeline.Item
                   key={idx}
                   dot={
-                    item.attention_score >= 7 ? (
+                    asNumber(item.attention_score) >= highMin ? (
                       <CheckCircleOutlined style={{ color: '#52c41a', fontSize: 14 }} />
-                    ) : item.attention_score >= 4 ? (
+                    ) : asNumber(item.attention_score) >= mediumMin ? (
                       <ClockCircleOutlined style={{ color: '#faad14', fontSize: 14 }} />
                     ) : (
                       <CloseCircleOutlined style={{ color: '#f5222d', fontSize: 14 }} />
@@ -257,16 +263,16 @@ const HistoryReview = () => {
                         </Tag>
                         <span style={{
                           fontWeight: 700,
-                          color: item.attention_score >= 7 ? '#52c41a' : item.attention_score >= 4 ? '#faad14' : '#f5222d'
+                          color: scoreColor(asNumber(item.attention_score))
                         }}>
-                          {item.attention_score.toFixed(1)}分
+                          {formatScore(item.attention_score)}分
                         </span>
                       </Space>
                       <Space>
                         <ClockCircleOutlined />
                         <span>{item.start_time || '-'}</span>
-                        {item.duration_seconds > 0 && (
-                          <span style={{ color: '#999' }}>持续{item.duration_seconds}秒</span>
+                        {asNumber(item.duration_seconds) > 0 && (
+                          <span style={{ color: '#999' }}>持续{asNumber(item.duration_seconds)}秒</span>
                         )}
                       </Space>
                       {item.state_details && (
@@ -319,9 +325,9 @@ const HistoryReview = () => {
                     <span style={{
                       fontWeight: 700,
                       fontSize: 18,
-                      color: stu.avg_score >= 7 ? '#52c41a' : stu.avg_score >= 4 ? '#faad14' : '#f5222d',
+                      color: scoreColor(stu.avg_score),
                     }}>
-                      {stu.avg_score.toFixed(1)}分
+                      {formatScore(stu.avg_score)}分
                     </span>
                   </List.Item>
                 )}
@@ -350,7 +356,7 @@ const HistoryReview = () => {
                       description={`共${stu.recordCount}条记录`}
                     />
                     <span style={{ fontWeight: 600, color: '#1890ff' }}>
-                      {stu.avgScore.toFixed(1)}分
+                      {formatScore(stu.avgScore)}分
                     </span>
                   </List.Item>
                 )}
@@ -400,7 +406,7 @@ const HistoryReview = () => {
           <div style={{ marginTop: 16, color: '#999' }}>加载历史数据中...</div>
         </div>
       ) : sessions.length === 0 ? (
-        <Empty description="暂无历史监控数据，请先启动课堂监控" />
+        <Empty description="暂无有效检测记录。请先在「摄像头监控」开启自动入库并完成一次完整监控" />
       ) : (
         <Tabs activeKey={activeTab} onChange={setActiveTab} items={[
           {
@@ -547,7 +553,7 @@ const HistoryReview = () => {
                             <BarChart
                               data={sessions.map(s => ({
                                 name: s.startTime?.substring(5, 16) || '未知',
-                                avgScore: s.avgScore || 0,
+                                avgScore: asNumber(s.avgScore),
                                 records: s.totalRecords || 0,
                               }))}
                             >

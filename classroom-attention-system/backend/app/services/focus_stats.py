@@ -8,6 +8,7 @@ from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Union
 
 from app.database import execute_query, get_connection
+from app.services.attention_scoring import sql_count_high, sql_count_low, sql_count_medium
 
 logger = logging.getLogger(__name__)
 
@@ -28,15 +29,15 @@ def rollup_focus_stat_daily(classroom_id: int, stat_date: Union[str, date, datet
     d = _parse_date(stat_date)
     d_sql = d.isoformat()
 
-    merge_sql = """
+    merge_sql = f"""
 MERGE dbo.FocusStatDaily AS tgt
 USING (
   SELECT classroom_id, student_id, CAST(recorded_at AS DATE) AS stat_date,
     COUNT(*) AS behavior_samples,
     CAST(AVG(CAST(attention_score AS DECIMAL(9,4))) AS DECIMAL(5,2)) AS avg_attention_score,
-    SUM(CASE WHEN attention_score >= 7 THEN 1 ELSE 0 END) AS high_count,
-    SUM(CASE WHEN attention_score >= 4 AND attention_score < 7 THEN 1 ELSE 0 END) AS medium_count,
-    SUM(CASE WHEN attention_score < 4 THEN 1 ELSE 0 END) AS low_count,
+    {sql_count_high('attention_score')} AS high_count,
+    {sql_count_medium('attention_score')} AS medium_count,
+    {sql_count_low('attention_score')} AS low_count,
     SUM(CASE WHEN state_type IN (N'head_down', N'eyes_closed_both', N'eyes_closed_single')
         THEN 1 ELSE 0 END) AS anomaly_count
   FROM dbo.BehaviorDetail

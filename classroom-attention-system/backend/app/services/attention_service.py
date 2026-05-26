@@ -3,6 +3,7 @@ Attention service module for calculating and managing attention scores.
 """
 
 from app.config import Config
+from app.services.attention_scoring import attention_level_from_score
 
 EXPRESSION_SCORES = {
     'forward': 9.0,
@@ -59,12 +60,7 @@ def calculate_attention_score(expression_type: str, posture_type: str) -> tuple:
 
 
 def _get_level(score: float) -> str:
-    if score >= Config.HIGH_ATTENTION_MIN:
-        return 'high'
-    elif score >= Config.MEDIUM_ATTENTION_MIN:
-        return 'medium'
-    else:
-        return 'low'
+    return attention_level_from_score(score)
 
 
 def get_class_attention_summary(records: list) -> dict:

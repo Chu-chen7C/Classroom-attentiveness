@@ -31,7 +31,8 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
   const location = useLocation();
   const navigate = useNavigate();
   const [monitorActivated, setMonitorActivated] = useState(false);
-  const isMonitorRoute = location.pathname === '/monitor';
+  const normalizedPath = location.pathname.replace(/\/+$/, '') || '/';
+  const isMonitorRoute = normalizedPath === '/monitor';
 
   useEffect(() => {
     if (isMonitorRoute && !monitorActivated) {

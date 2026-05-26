@@ -1,5 +1,5 @@
-import { useState, useEffect } from 'react';
-import { Card, Button, Tag, Space, Typography, Badge, List, message } from 'antd';
+import { useState, useEffect, useCallback, useRef } from 'react';
+import { Card, Button, Tag, Space, Typography, Badge, List, message, Spin } from 'antd';
 import {
   CloseOutlined,
   BellOutlined,
@@ -9,6 +9,8 @@ import {
   CoffeeOutlined,
   PlayCircleOutlined,
   ClockCircleOutlined,
+  RobotOutlined,
+  SyncOutlined,
 } from '@ant-design/icons';
 import type { InteractionSuggestion } from '../types';
 import {
@@ -19,6 +21,16 @@ import {
 } from '../services/suggestion';
 
 const { Text, Paragraph } = Typography;
+
+const AI_REFRESH_MS = 5 * 60 * 1000;
+
+function isAiSuggestion(item: InteractionSuggestion): boolean {
+  return (
+    item.source === 'ai'
+    || item.source === 'rules_fallback'
+    || Boolean(item.triggerCondition?.startsWith('[AI]'))
+  );
+}
 
 interface InteractionSuggestionFloatProps {
   visible: boolean
@@ -36,29 +48,109 @@ const InteractionSuggestionFloat = ({
   const [suggestions, setSuggestions] = useState<InteractionSuggestion[]>([]);
   const [activeSuggestion, setActiveSuggestion] = useState<InteractionSuggestion | null>(null);
   const [isMinimized, setIsMinimized] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [aiMeta, setAiMeta] = useState<{
+    source?: string
+    model?: string
+    generatedAt?: string
+    refreshIntervalMinutes?: number
+  }>({});
+  const mountedRef = useRef(true);
+
+  const loadSuggestions = useCallback(
+    async (options: { force?: boolean; silent?: boolean } = {}) => {
+      if (!classroomId) return;
+      if (!options.silent) {
+        setLoading(true);
+      }
+      try {
+        let list = (await getSuggestions(classroomId, 'pending')).filter(isAiSuggestion);
+        const needGenerate = options.force === true;
+
+        if (needGenerate) {
+          const gen = await generateSuggestions(classroomId, sessionId, {
+            force: options.force,
+            useAi: true,
+          });
+          setAiMeta({
+            source: gen.source,
+            model: gen.model,
+            generatedAt: gen.generatedAt,
+            refreshIntervalMinutes: gen.refreshIntervalMinutes ?? 5,
+          });
+          if (gen.suggestions.length > 0) {
+            list = gen.suggestions;
+          } else if (!gen.skipped) {
+            list = (await getSuggestions(classroomId, 'pending')).filter(isAiSuggestion);
+          }
+          if (gen.message) {
+            if (gen.source === 'rules_fallback') {
+              message.warning(gen.message);
+            } else if (options.force || list.length === 0) {
+              message.info(gen.message);
+            }
+          }
+        }
+
+        if (!mountedRef.current) return;
+        setSuggestions(list);
+        setActiveSuggestion((prev) => {
+          if (prev && list.some((s) => s.id === prev.id)) {
+            return prev;
+          }
+          return list[0] || null;
+        });
+      } catch (err: unknown) {
+        if (!options.silent) {
+          const aborted =
+            typeof err === 'object'
+            && err
+            && ('aborted' in err && (err as { aborted?: boolean }).aborted
+              || 'name' in err && (err as { name?: string }).name === 'AbortError'
+              || 'error' in err && String((err as { error?: string }).error).includes('中断'));
+          const msg =
+            typeof err === 'object' && err && 'error' in err && typeof (err as { error?: string }).error === 'string'
+              ? (err as { error: string }).error
+              : '';
+          if (options.force) {
+            if (aborted) {
+              message.warning('AI 生成超时（约需 30～60 秒），请稍后重试或检查网络');
+            } else {
+              message.error(msg ? `加载互动建议失败：${msg}` : '加载互动建议失败');
+            }
+          } else {
+            console.warn('[InteractionSuggestion] load skipped:', err);
+          }
+        }
+      } finally {
+        if (mountedRef.current && !options.silent) {
+          setLoading(false);
+        }
+      }
+    },
+    [classroomId, sessionId]
+  );
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!visible || !classroomId) return;
-    const loadSuggestions = async () => {
-      try {
-        let list = await getSuggestions(classroomId, 'pending');
-        if (list.length === 0) {
-          list = await generateSuggestions(classroomId, sessionId);
-        }
-        setSuggestions(list);
-        setActiveSuggestion(list[0] || null);
-      } catch {
-        message.error('加载互动建议失败');
-      }
-    };
-    loadSuggestions();
-  }, [visible, classroomId, sessionId]);
+    void loadSuggestions({ force: false });
+
+    const timer = window.setInterval(() => {
+      void loadSuggestions({ force: true, silent: true });
+    }, AI_REFRESH_MS);
+
+    return () => window.clearInterval(timer);
+  }, [visible, classroomId, sessionId, loadSuggestions]);
 
   const refreshSuggestions = async () => {
-    if (!classroomId) return;
-    const list = await getSuggestions(classroomId, 'pending');
-    setSuggestions(list);
-    setActiveSuggestion(list[0] || null);
+    await loadSuggestions({ force: false });
   };
 
   const handleExecute = async (suggestionId: string) => {
@@ -109,6 +201,10 @@ const InteractionSuggestionFloat = ({
     }
   };
 
+  const isAiSource =
+    aiMeta.source === 'ai' ||
+    suggestions.some(isAiSuggestion);
+
   if (!visible) return null;
 
   if (isMinimized) {
@@ -155,11 +251,24 @@ const InteractionSuggestionFloat = ({
           <Space>
             <BellOutlined style={{ color: '#1890ff' }} />
             <span>互动建议</span>
+            {isAiSource && (
+              <Tag icon={<RobotOutlined />} color="purple">
+                AI
+              </Tag>
+            )}
             <Tag color="red">{suggestions.length}条新建议</Tag>
           </Space>
         }
         extra={
           <Space>
+            <Button
+              type="text"
+              size="small"
+              icon={<SyncOutlined />}
+              loading={loading}
+              onClick={() => void loadSuggestions({ force: true })}
+              title="立即用 AI 刷新建议"
+            />
             <Button
               type="text"
               size="small"
@@ -181,122 +290,109 @@ const InteractionSuggestionFloat = ({
         }}
         styles={{ body: { padding: 16 } }}
       >
-        {activeSuggestion ? (
-          <div>
-            {/* 当前建议详情 */}
-            <div style={{ marginBottom: 16 }}>
-              <Space style={{ marginBottom: 8 }}>
-                {getIconByType(activeSuggestion.type)}
-                <Text strong style={{ fontSize: 16 }}>
-                  {activeSuggestion.title}
-                </Text>
-                <Tag color={getPriorityColor(activeSuggestion.priority)}>
-                  {activeSuggestion.priority === 'high'
-                    ? '高优先级'
-                    : activeSuggestion.priority === 'medium'
-                      ? '中优先级'
-                      : '低优先级'}
-                </Tag>
-              </Space>
-              <Paragraph type="secondary" style={{ marginBottom: 8 }}>
-                {activeSuggestion.description}
-              </Paragraph>
-              <Space size={16}>
-                <Text type="secondary">
-                  <ClockCircleOutlined /> 建议时长：{activeSuggestion.duration}分钟
-                </Text>
-              </Space>
-            </div>
+        <Spin spinning={loading}>
+          <Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 12 }}>
+            由 GLM 根据监控数据生成（约 30～60 秒）；失败时自动使用规则建议。每 {aiMeta.refreshIntervalMinutes ?? 5} 分钟可刷新
+            {aiMeta.generatedAt ? `（上次 ${aiMeta.generatedAt}）` : ''}
+          </Text>
 
-            {/* 配套素材 */}
-            {activeSuggestion.materials && (
-              <div
-                style={{
-                  backgroundColor: '#f6ffed',
-                  border: '1px solid #b7eb8f',
-                  borderRadius: 8,
-                  padding: 12,
-                  marginBottom: 16,
-                }}
-              >
-                <Text strong style={{ color: '#52c41a', display: 'block', marginBottom: 4 }}>
-                  配套素材
-                </Text>
-                <Text>{activeSuggestion.materials}</Text>
+          {activeSuggestion ? (
+            <div>
+              <div style={{ marginBottom: 16 }}>
+                <Space style={{ marginBottom: 8 }}>
+                  {getIconByType(activeSuggestion.type)}
+                  <Text strong style={{ fontSize: 16 }}>
+                    {activeSuggestion.title}
+                  </Text>
+                  <Tag color={getPriorityColor(activeSuggestion.priority)}>
+                    {activeSuggestion.priority === 'high'
+                      ? '高优先级'
+                      : activeSuggestion.priority === 'medium'
+                        ? '中优先级'
+                        : '低优先级'}
+                  </Tag>
+                </Space>
+                <Paragraph type="secondary" style={{ marginBottom: 8 }}>
+                  {activeSuggestion.description}
+                </Paragraph>
+                <Space size={16}>
+                  <Text type="secondary">
+                    <ClockCircleOutlined /> 建议时长：{activeSuggestion.duration}分钟
+                  </Text>
+                </Space>
               </div>
-            )}
 
-            {/* 触发条件 */}
-            <div style={{ marginBottom: 16 }}>
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                触发条件：{activeSuggestion.triggerCondition}
-              </Text>
-            </div>
+              <div style={{ marginBottom: 16 }}>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  触发条件：{activeSuggestion.triggerCondition?.replace(/^\[AI\]\s*/, '')}
+                </Text>
+              </div>
 
-            {/* 操作按钮 */}
-            <Space style={{ width: '100%', justifyContent: 'space-between' }}>
-              <Button onClick={() => setActiveSuggestion(null)}>查看全部</Button>
-              <Space>
-                <Button onClick={() => handleDismiss(activeSuggestion.id)}>忽略</Button>
-                <Button
-                  type="primary"
-                  icon={<PlayCircleOutlined />}
-                  onClick={() => handleExecute(activeSuggestion.id)}
-                >
-                  一键启用
-                </Button>
+              <Space style={{ width: '100%', justifyContent: 'space-between' }}>
+                <Button onClick={() => setActiveSuggestion(null)}>查看全部</Button>
+                <Space>
+                  <Button onClick={() => handleDismiss(activeSuggestion.id)}>忽略</Button>
+                  <Button
+                    type="primary"
+                    icon={<PlayCircleOutlined />}
+                    onClick={() => handleExecute(activeSuggestion.id)}
+                  >
+                    一键启用
+                  </Button>
+                </Space>
               </Space>
-            </Space>
-          </div>
-        ) : (
-          <List
-            dataSource={suggestions}
-            renderItem={(item) => (
-              <List.Item
-                style={{ cursor: 'pointer', padding: '8px 0' }}
-                onClick={() => setActiveSuggestion(item)}
-              >
-                <List.Item.Meta
-                  avatar={
-                    <div
-                      style={{
-                        width: 40,
-                        height: 40,
-                        borderRadius: 8,
-                        backgroundColor: '#f0f0f0',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        fontSize: 18,
-                        color: '#1890ff',
-                      }}
-                    >
-                      {getIconByType(item.type)}
-                    </div>
-                  }
-                  title={
-                    <Space>
-                      <span>{item.title}</span>
-                      <Tag color={getPriorityColor(item.priority)}>
-                        {item.priority === 'high' ? '高' : item.priority === 'medium' ? '中' : '低'}
-                      </Tag>
-                    </Space>
-                  }
-                  description={
-                    <Space direction="vertical" size={0}>
-                      <Text ellipsis style={{ maxWidth: 240, fontSize: 12 }}>
-                        {item.description}
-                      </Text>
-                      <Text type="secondary" style={{ fontSize: 11 }}>
-                        <ClockCircleOutlined /> {item.duration}分钟
-                      </Text>
-                    </Space>
-                  }
-                />
-              </List.Item>
-            )}
-          />
-        )}
+            </div>
+          ) : (
+            <List
+              dataSource={suggestions}
+              locale={{ emptyText: '暂无 AI 建议，请确保监控已写入数据后点击刷新' }}
+              renderItem={(item) => (
+                <List.Item
+                  style={{ cursor: 'pointer', padding: '8px 0' }}
+                  onClick={() => setActiveSuggestion(item)}
+                >
+                  <List.Item.Meta
+                    avatar={
+                      <div
+                        style={{
+                          width: 40,
+                          height: 40,
+                          borderRadius: 8,
+                          backgroundColor: '#f0f0f0',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          fontSize: 18,
+                          color: '#1890ff',
+                        }}
+                      >
+                        {getIconByType(item.type)}
+                      </div>
+                    }
+                    title={
+                      <Space>
+                        <span>{item.title}</span>
+                        <Tag color={getPriorityColor(item.priority)}>
+                          {item.priority === 'high' ? '高' : item.priority === 'medium' ? '中' : '低'}
+                        </Tag>
+                      </Space>
+                    }
+                    description={
+                      <Space direction="vertical" size={0}>
+                        <Text ellipsis style={{ maxWidth: 240, fontSize: 12 }}>
+                          {item.description}
+                        </Text>
+                        <Text type="secondary" style={{ fontSize: 11 }}>
+                          <ClockCircleOutlined /> {item.duration}分钟
+                        </Text>
+                      </Space>
+                    }
+                  />
+                </List.Item>
+              )}
+            />
+          )}
+        </Spin>
       </Card>
     </div>
   );

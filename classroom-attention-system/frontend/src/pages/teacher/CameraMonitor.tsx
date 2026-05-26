@@ -1,5 +1,29 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { useState, useEffect, useRef, useCallback, type CSSProperties } from 'react';
+
+// #region agent log
+const DEBUG_INGEST = 'http://127.0.0.1:7477/ingest/35d9631c-f20d-4a6f-b8f5-3cb1894ce70e';
+const debugLog = (
+  hypothesisId: string,
+  location: string,
+  message: string,
+  data: Record<string, unknown> = {},
+) => {
+  fetch(DEBUG_INGEST, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Debug-Session-Id': 'e712d7' },
+    body: JSON.stringify({
+      sessionId: 'e712d7',
+      runId: 'camera-debug',
+      hypothesisId,
+      location,
+      message,
+      data,
+      timestamp: Date.now(),
+    }),
+  }).catch(() => {});
+};
+// #endregion
 import {
   Card,
   Button,
@@ -44,18 +68,12 @@ import {
   AreaChart,
   Area,
 } from 'recharts';
-import { startAttentionSession, stopAttentionSession } from '../../services/attention';
+import { startAttentionSession, stopAttentionSession, classifyAttentionScore } from '../../services/attention';
 import { getClassrooms } from '../../services/classroom';
 import { api } from '../../services/api';
 
 const { Text } = Typography;
 const ACTIVE_MONITOR_CLASSROOM_KEY = 'activeMonitorClassroomId';
-
-const debugLog = (message: string, data: Record<string, unknown>, hypothesisId: string) => {
-  // #region agent log
-  fetch('http://127.0.0.1:7477/ingest/35d9631c-f20d-4a6f-b8f5-3cb1894ce70e',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'07de84'},body:JSON.stringify({sessionId:'07de84',runId:'pre-fix',hypothesisId: hypothesisId,location:'frontend/src/pages/teacher/CameraMonitor.tsx',message,data,timestamp:Date.now()})}).catch(()=>{});
-  // #endregion
-};
 
 interface DetectedFace {
   id: string
@@ -85,6 +103,10 @@ interface DetectedFace {
   behaviorCls?: string | null
   behaviorClsConf?: number | null
   attentionSource?: string
+  headOrientation?: string
+  primaryReason?: string
+  writingConfirmed?: boolean
+  behaviorDetections?: Array<{ class: string; confidence: number }>
 }
 
 interface MonitoringResult {
@@ -135,7 +157,22 @@ interface MonitoringResult {
     behavior_cls?: string | null
     behavior_cls_conf?: number | null
     attention_source?: string
+    head_orientation?: string
+    primary_reason?: string
+    writing_confirmed?: boolean
+    score_breakdown?: {
+      primary_reason?: string
+      final_score?: number
+      items?: Array<{ key: string; label: string; value?: number | string; detail?: string }>
+    }
+    behavior_detections?: Array<{ class: string; confidence: number; bbox?: number[] }>
+    behavior_detect?: Record<string, unknown>
   }>
+  behaviorDetector?: {
+    enabled?: boolean
+    ready?: boolean
+    model_path?: string | null
+  }
   attentionClassifier?: {
     enabled?: boolean
     ready?: boolean
@@ -151,6 +188,29 @@ interface MonitoringResult {
   eyesClosedRate?: number
   turningHeadRate?: number
   processingTimeMs?: number
+  cameraOccluded?: boolean
+  heldFromPrevious?: boolean
+  frameQuality?: {
+    acceptable?: boolean
+    reason?: string
+    metrics?: Record<string, number>
+  }
+}
+
+function formatRequestError(err: unknown): string {
+  if (typeof err === 'string') return err;
+  if (!err || typeof err !== 'object') return String(err ?? '未知错误');
+  const e = err as Record<string, unknown>;
+  if (typeof e.message === 'string' && e.message.trim()) return e.message;
+  if (typeof e.error === 'string' && e.error.trim()) return e.error;
+  if (e.aborted) return '请求被中断';
+  const code = e.code != null ? ` (${e.code})` : '';
+  try {
+    const brief = { code: e.code, error: e.error, message: e.message };
+    return `${JSON.stringify(brief)}${code}`;
+  } catch {
+    return `请求失败${code}`;
+  }
 }
 
 function iou(a: { x: number; y: number; width: number; height: number }, b: { x: number; y: number; width: number; height: number }) {
@@ -189,17 +249,32 @@ function geomDuplicateSamePerson(a: DetectedFace['position'], b: DetectedFace['p
   return dist < ref * 0.35;
 }
 
+/** 低头时脸区+头顶常出现上下叠框：水平重叠大、垂直距离适中 */
+function geomHeadDownStackPair(a: DetectedFace['position'], b: DetectedFace['position']): boolean {
+  const ax2 = a.x + a.width;
+  const bx2 = b.x + b.width;
+  const overlapX = Math.max(0, Math.min(ax2, bx2) - Math.max(a.x, b.x));
+  const minW = Math.max(1, Math.min(a.width, b.width));
+  if (overlapX / minW < 0.4) return false;
+  const cy1 = a.y + a.height / 2;
+  const cy2 = b.y + b.height / 2;
+  const dy = Math.abs(cy1 - cy2);
+  const refH = Math.max(a.height, b.height);
+  return dy < refH * 1.65;
+}
+
 /** 均为未识别时：仅在高重叠下合并，避免相邻两人被合成一人 */
 function geomDuplicateUnknownPair(a: DetectedFace['position'], b: DetectedFace['position']): boolean {
   const iv = iou(a, b);
   if (iv > 0.42) return true;
+  if (geomHeadDownStackPair(a, b)) return true;
   const cx1 = a.x + a.width / 2;
   const cy1 = a.y + a.height / 2;
   const cx2 = b.x + b.width / 2;
   const cy2 = b.y + b.height / 2;
   const dist = Math.hypot(cx1 - cx2, cy1 - cy2);
   const ref = Math.max(a.width, a.height, b.width, b.height);
-  return iv > 0.18 && dist < ref * 0.22;
+  return iv > 0.18 && dist < ref * 0.35;
 }
 
 function mergeDuplicateFaces(faces: DetectedFace[]): DetectedFace[] {
@@ -215,8 +290,9 @@ function mergeDuplicateFaces(faces: DetectedFace[]): DetectedFace[] {
       const aSid = face.studentId || '';
       const bSid = k.studentId || '';
       if (aSid && bSid && aSid !== bSid) return false;
-      if ((aSid && !bSid) || (!aSid && bSid)) return false;
-      if (aSid && bSid && aSid === bSid) return geomDuplicateSamePerson(face.position, k.position);
+      if (geomHeadDownStackPair(face.position, k.position)) return true;
+      if (geomDuplicateSamePerson(face.position, k.position)) return true;
+      if (aSid && bSid && aSid === bSid) return true;
       return geomDuplicateUnknownPair(face.position, k.position);
     });
     if (!duplicate) kept.push(face);
@@ -232,7 +308,7 @@ const CameraMonitor = () => {
   const [detectedFaces, setDetectedFaces] = useState<DetectedFace[]>([]);
   const [attentionData, setAttentionData] = useState<any[]>([]);
   const [showSettings, setShowSettings] = useState(false);
-  const [detectionInterval, setDetectionInterval] = useState(280);
+  const [detectionInterval, setDetectionInterval] = useState(600);
   const [autoRecord, setAutoRecord] = useState(true);
   const [detecting, setDetecting] = useState(false);
   const [fps, setFps] = useState(0);
@@ -241,6 +317,15 @@ const CameraMonitor = () => {
   const [lastError, setLastError] = useState<string>('');
   const [backendStatus, setBackendStatus] = useState<'checking' | 'online' | 'offline'>('checking');
   const [detectionStats, setDetectionStats] = useState<{ total: number; success: number; failed: number }>({ total: 0, success: 0, failed: 0 });
+  const [cameraFrameWarning, setCameraFrameWarning] = useState('');
+  const [isCameraReady, setIsCameraReady] = useState(false);
+  const [isStartingCamera, setIsStartingCamera] = useState(false);
+  const [lastPersistStats, setLastPersistStats] = useState<{
+    behaviorRows: number;
+    attentionRows: number;
+    skippedThrottle: number;
+    errors: string[];
+  } | null>(null);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -252,6 +337,7 @@ const CameraMonitor = () => {
   const fpsTimerRef = useRef<number | null>(null);
   const frameCountRef = useRef(0);
   const isMonitoringRef = useRef(isMonitoring);
+  const isCameraReadyRef = useRef(isCameraReady);
   const detectionIntervalRef = useRef(detectionInterval);
   const requestInFlightRef = useRef(false);
   const pendingSendRef = useRef(false);
@@ -262,18 +348,71 @@ const CameraMonitor = () => {
   const fpsEmaRef = useRef(0);
   const monitorSessionRef = useRef(0);
   const monitorBootstrapUntilRef = useRef(0);
-  const FAST_MONITOR_INTERVAL_MS = 220;
+  const FAST_MONITOR_INTERVAL_MS = 500;
   const MONITOR_BOOTSTRAP_MS = 3500;
+  const MIN_MONITOR_INTERVAL_MS = 500;
+  const MAX_MONITOR_INTERVAL_MS = 2000;
   const attentionSessionIdRef = useRef<string | null>(null);
   const requestAbortRef = useRef<AbortController | null>(null);
   const lastStatusChangeRef = useRef(0);
   const lastTickAtRef = useRef<number | null>(null);
   const captureSizeRef = useRef<{ width: number; height: number }>({ width: 640, height: 480 });
   const localModeWarnedRef = useRef(false);
+  const lastAnalyzeErrorToastRef = useRef(0);
+  const lastNonemptyFacesAtRef = useRef(0);
+  const mountGenerationRef = useRef(0);
+  const cameraStartAbortRef = useRef<AbortController | null>(null);
+  const cameraStartInFlightRef = useRef(false);
+  const cameraRestartTimerRef = useRef<number | null>(null);
+  const cameraSkipLoggedRef = useRef(false);
+  const startCameraRef = useRef<() => Promise<boolean>>(async () => false);
+  const stopCameraRef = useRef<() => void>(() => {});
+  const scheduleCameraRestartRef = useRef<(reason: string) => void>(() => {});
+
+  const scheduleCameraRestart = useCallback((reason: string) => {
+    // #region agent log
+    debugLog('H7', 'CameraMonitor:scheduleRestart', 'schedule restart', {
+      reason,
+      monitoring: isMonitoringRef.current,
+      cameraReady: isCameraReadyRef.current,
+      trackLive: streamRef.current?.getVideoTracks().some((t) => t.readyState === 'live') ?? false,
+    });
+    // #endregion
+    if (!isMonitoringRef.current) return;
+    if (cameraRestartTimerRef.current) {
+      window.clearTimeout(cameraRestartTimerRef.current);
+    }
+    cameraRestartTimerRef.current = window.setTimeout(async () => {
+      cameraRestartTimerRef.current = null;
+      if (!isMonitoringRef.current || cameraStartInFlightRef.current) return;
+      const trackLive = streamRef.current?.getVideoTracks().some((t) => t.readyState === 'live');
+      const hasFrame = Boolean(videoRef.current && videoRef.current.videoWidth > 0);
+      if (trackLive && hasFrame) {
+        if (!isCameraReadyRef.current) {
+          isCameraReadyRef.current = true;
+          setIsCameraReady(true);
+          setLastError('');
+        }
+        return;
+      }
+      console.warn('[CameraMonitor] 自动重连摄像头:', reason);
+      setIsStartingCamera(true);
+      const ok = await startCameraRef.current();
+      setIsStartingCamera(false);
+      if (ok) {
+        setLastError('');
+      }
+    }, 600);
+  }, []);
+  scheduleCameraRestartRef.current = scheduleCameraRestart;
 
   useEffect(() => {
     isMonitoringRef.current = isMonitoring;
   }, [isMonitoring]);
+
+  useEffect(() => {
+    isCameraReadyRef.current = isCameraReady;
+  }, [isCameraReady]);
 
   useEffect(() => {
     detectionIntervalRef.current = detectionInterval;
@@ -347,7 +486,31 @@ const CameraMonitor = () => {
     };
   }, []);
 
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (!isMonitoringRef.current) return;
+      const trackLive = streamRef.current?.getVideoTracks().some((t) => t.readyState === 'live');
+      const hasFrame = Boolean(videoRef.current && videoRef.current.videoWidth > 0);
+      if (!trackLive || !hasFrame) {
+        scheduleCameraRestartRef.current('page-visible');
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
+
   const cleanup = useCallback(() => {
+    const sid = attentionSessionIdRef.current;
+    attentionSessionIdRef.current = null;
+    if (sid && isMonitoringRef.current) {
+      stopAttentionSession(sid).catch(() => {});
+      isMonitoringRef.current = false;
+    }
+    if (cameraRestartTimerRef.current) {
+      window.clearTimeout(cameraRestartTimerRef.current);
+      cameraRestartTimerRef.current = null;
+    }
     if (timerRef.current) clearInterval(timerRef.current);
     if (fpsTimerRef.current) cancelAnimationFrame(fpsTimerRef.current);
     if (requestAbortRef.current) {
@@ -360,18 +523,20 @@ const CameraMonitor = () => {
       }
       requestAbortRef.current = null;
     }
-    stopCamera();
+    stopCameraRef.current();
   }, []);
 
   useEffect(() => {
-    // 只在有用户登录时才加载需要认证的数据
+    const mountGeneration = ++mountGenerationRef.current;
     loadClasses();
     initChart();
     checkBackendHealth();
     return () => {
-      // 延迟执行清理，避免 React StrictMode 双重卸载问题
+      // 仅在本轮 mount 真正卸载时清理，避免 StrictMode 二次挂载误杀摄像头
       setTimeout(() => {
-        cleanup();
+        if (mountGenerationRef.current === mountGeneration) {
+          cleanup();
+        }
       }, 0);
     };
   }, []);
@@ -508,7 +673,7 @@ const CameraMonitor = () => {
 
               if (!isDuplicate) {
                 const attentionScore = 4 + Math.random() * 5; // keep consistent with backend (0~10 scale)
-                const attentionLevel = attentionScore >= 7 ? 'high' : attentionScore >= 4 ? 'medium' : 'low';
+                const attentionLevel = classifyAttentionScore(attentionScore);
                 const face: DetectedFace = {
                   id: `local-${faces.length}`,
                   studentId: '',
@@ -562,47 +727,284 @@ const CameraMonitor = () => {
     setAttentionData(initialData);
   };
 
-  const startCamera = async (): Promise<boolean> => {
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          width: { ideal: 1280, min: 640, max: 1920 },
-          height: { ideal: 720, min: 480, max: 1080 },
-          facingMode: 'user',
-          frameRate: { ideal: 30, min: 15, max: 60 }
-        },
-        audio: false,
-      });
-
-      streamRef.current = stream;
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play();
-      }
-      message.success('摄像头已启动');
-      return true;
-    } catch (err: any) {
-      console.error('Camera error:', err);
-      let errMsg = '无法访问摄像头';
-      if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
-        errMsg = '摄像头权限被拒绝，请在浏览器设置中允许摄像头访问';
-      } else if (err.name === 'NotFoundError') {
-        errMsg = '未检测到摄像头设备';
-      }
-      message.error(errMsg);
-      return false;
-    }
+  const isVideoContainerVisible = (): boolean => {
+    const container = monitorContainerRef.current;
+    if (!container) return false;
+    const rect = container.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
   };
 
-  const stopCamera = () => {
+  const waitForVideoElement = async (): Promise<HTMLVideoElement | null> => {
+    for (let i = 0; i < 60; i++) {
+      if (videoRef.current) return videoRef.current;
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    }
+    return null;
+  };
+
+  const waitForVideoFrame = (video: HTMLVideoElement, timeoutMs = 6000): Promise<boolean> => {
+    if (video.videoWidth > 0 && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+      return Promise.resolve(true);
+    }
+    return new Promise((resolve) => {
+      const timer = window.setTimeout(() => {
+        video.removeEventListener('loadeddata', onReady);
+        video.removeEventListener('canplay', onReady);
+        resolve(video.videoWidth > 0);
+      }, timeoutMs);
+      const onReady = () => {
+        if (video.videoWidth > 0) {
+          window.clearTimeout(timer);
+          video.removeEventListener('loadeddata', onReady);
+          video.removeEventListener('canplay', onReady);
+          resolve(true);
+        }
+      };
+      video.addEventListener('loadeddata', onReady);
+      video.addEventListener('canplay', onReady);
+    });
+  };
+
+  const releaseStream = () => {
+    // #region agent log
+    debugLog('H7', 'CameraMonitor:releaseStream', 'releasing stream', {
+      hadStream: Boolean(streamRef.current),
+      monitoring: isMonitoringRef.current,
+    });
+    // #endregion
     if (streamRef.current) {
-      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current.getTracks().forEach((track) => {
+        track.onended = null;
+        track.stop();
+      });
       streamRef.current = null;
     }
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
+    isCameraReadyRef.current = false;
+    setIsCameraReady(false);
   };
+
+  const startCamera = async (): Promise<boolean> => {
+    const containerRect = monitorContainerRef.current?.getBoundingClientRect();
+    // #region agent log
+    debugLog('H2', 'CameraMonitor:startCamera:entry', 'startCamera called', {
+      inFlight: cameraStartInFlightRef.current,
+      containerW: containerRect?.width ?? 0,
+      containerH: containerRect?.height ?? 0,
+      visible: isVideoContainerVisible(),
+      hasMediaDevices: Boolean(navigator.mediaDevices?.getUserMedia),
+    });
+    // #endregion
+    if (cameraStartInFlightRef.current) {
+      // #region agent log
+      debugLog('H4', 'CameraMonitor:startCamera:blocked', 'blocked by inFlight', {});
+      // #endregion
+      return false;
+    }
+    cameraStartInFlightRef.current = true;
+    cameraStartAbortRef.current?.abort();
+    const abortController = new AbortController();
+    cameraStartAbortRef.current = abortController;
+
+    const finishStart = (ok: boolean) => {
+      cameraStartInFlightRef.current = false;
+      return ok;
+    };
+
+    if (!navigator.mediaDevices?.getUserMedia) {
+      message.error('当前浏览器不支持摄像头访问');
+      return finishStart(false);
+    }
+
+    if (!isVideoContainerVisible()) {
+      // #region agent log
+      debugLog('H2', 'CameraMonitor:startCamera:notVisible', 'container not visible', {
+        containerW: containerRect?.width ?? 0,
+        containerH: containerRect?.height ?? 0,
+      });
+      // #endregion
+      message.error('摄像头区域不可见，请确保在「摄像头监控」页面再启动');
+      return finishStart(false);
+    }
+
+    const existingTrack = streamRef.current?.getVideoTracks()[0];
+    const existingVideo = videoRef.current;
+    if (
+      existingTrack?.readyState === 'live' &&
+      existingVideo &&
+      existingVideo.videoWidth > 0 &&
+      existingVideo.srcObject === streamRef.current
+    ) {
+      isCameraReadyRef.current = true;
+      setIsCameraReady(true);
+      // #region agent log
+      debugLog('H7', 'CameraMonitor:startCamera:reuse', 'reuse live stream', {
+        videoWidth: existingVideo.videoWidth,
+        videoHeight: existingVideo.videoHeight,
+      });
+      // #endregion
+      return finishStart(true);
+    }
+
+    releaseStream();
+
+    const constraintCandidates: MediaStreamConstraints[] = [
+      { video: true, audio: false },
+      { video: { facingMode: 'user' }, audio: false },
+      {
+        video: {
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+          facingMode: 'user',
+          frameRate: { ideal: 30 },
+        },
+        audio: false,
+      },
+    ];
+
+    let stream: MediaStream | null = null;
+    let lastErr: unknown = null;
+    for (const constraints of constraintCandidates) {
+      if (abortController.signal.aborted) {
+        return finishStart(false);
+      }
+      try {
+        stream = await navigator.mediaDevices.getUserMedia(constraints);
+        // #region agent log
+        debugLog('H1', 'CameraMonitor:startCamera:gumOk', 'getUserMedia success', {
+          trackCount: stream?.getVideoTracks().length ?? 0,
+          trackState: stream?.getVideoTracks()[0]?.readyState ?? 'none',
+        });
+        // #endregion
+        break;
+      } catch (err) {
+        lastErr = err;
+        // #region agent log
+        debugLog('H1', 'CameraMonitor:startCamera:gumFail', 'getUserMedia failed', {
+          errorName: (err as { name?: string })?.name ?? 'unknown',
+        });
+        // #endregion
+      }
+    }
+
+    if (abortController.signal.aborted) {
+      stream?.getTracks().forEach((track) => track.stop());
+      return finishStart(false);
+    }
+
+    if (!stream) {
+      const err = lastErr as { name?: string } | null;
+      // #region agent log
+      debugLog('H1', 'CameraMonitor:startCamera:noStream', 'all constraints failed', {
+        errorName: err?.name ?? 'unknown',
+        aborted: abortController.signal.aborted,
+      });
+      // #endregion
+      console.error('Camera error:', err);
+      let errMsg = '无法访问摄像头';
+      if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
+        errMsg = '摄像头权限被拒绝，请在浏览器设置中允许摄像头访问';
+      } else if (err?.name === 'NotFoundError' || err?.name === 'DevicesNotFoundError') {
+        errMsg = '未检测到摄像头设备';
+      } else if (err?.name === 'NotReadableError' || err?.name === 'TrackStartError') {
+        errMsg = '摄像头被其他程序占用，请关闭后重试';
+      } else if (err?.name === 'OverconstrainedError') {
+        errMsg = '摄像头不支持当前分辨率，请刷新后重试';
+      }
+      message.error(errMsg);
+      setIsCameraReady(false);
+      return finishStart(false);
+    }
+
+    streamRef.current = stream;
+    const videoTrack = stream.getVideoTracks()[0];
+    if (videoTrack) {
+      videoTrack.onended = () => {
+        // #region agent log
+        debugLog('H5', 'CameraMonitor:track:onended', 'video track ended', {
+          trackState: videoTrack.readyState,
+          monitoring: isMonitoringRef.current,
+        });
+        // #endregion
+        isCameraReadyRef.current = false;
+        setIsCameraReady(false);
+        setLastError('摄像头连接已断开，正在尝试重新连接…');
+        scheduleCameraRestartRef.current('track-ended');
+      };
+    }
+
+    const videoEl = await waitForVideoElement();
+    if (!videoEl || abortController.signal.aborted) {
+      stream.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+      setIsCameraReady(false);
+      if (!abortController.signal.aborted) {
+        message.error('视频组件未就绪，请刷新页面后重试');
+      }
+      return finishStart(false);
+    }
+
+    try {
+      videoEl.srcObject = stream;
+      videoEl.muted = true;
+      videoEl.playsInline = true;
+      await videoEl.play();
+    } catch (playErr) {
+      console.error('Camera play error:', playErr);
+      releaseStream();
+      message.error('摄像头画面无法播放，请检查浏览器权限或设备状态');
+      return finishStart(false);
+    }
+
+    const frameReady = await waitForVideoFrame(videoEl);
+    // #region agent log
+    debugLog('H3', 'CameraMonitor:startCamera:afterPlay', 'play and frame check', {
+      frameReady,
+      aborted: abortController.signal.aborted,
+      videoWidth: videoEl.videoWidth,
+      videoHeight: videoEl.videoHeight,
+      readyState: videoEl.readyState,
+      trackState: videoTrack?.readyState ?? 'none',
+    });
+    // #endregion
+    if (!frameReady || abortController.signal.aborted) {
+      releaseStream();
+      if (!abortController.signal.aborted) {
+        message.error('摄像头已打开但未收到画面，请检查设备连接或权限');
+      }
+      return finishStart(false);
+    }
+
+    if (videoTrack && videoTrack.readyState !== 'live') {
+      releaseStream();
+      message.error('摄像头轨道未激活，请重试或更换设备');
+      return finishStart(false);
+    }
+
+    isCameraReadyRef.current = true;
+    setIsCameraReady(true);
+    if (cameraStartAbortRef.current === abortController) {
+      cameraStartAbortRef.current = null;
+    }
+    message.success('摄像头已启动');
+    // #region agent log
+    debugLog('H3', 'CameraMonitor:startCamera:success', 'camera ready', {
+      videoWidth: videoEl.videoWidth,
+      videoHeight: videoEl.videoHeight,
+    });
+    // #endregion
+    return finishStart(true);
+  };
+  startCameraRef.current = startCamera;
+
+  const stopCamera = () => {
+    cameraStartAbortRef.current?.abort();
+    cameraStartAbortRef.current = null;
+    releaseStream();
+  };
+  stopCameraRef.current = stopCamera;
 
   const captureFrame = async (): Promise<Blob | null> => {
     if (!videoRef.current || !canvasRef.current || !videoRef.current.videoWidth) return null;
@@ -776,28 +1178,56 @@ const CameraMonitor = () => {
     });
   };
 
+  const recordDetectionAttempt = (
+    faceCount: number,
+    isError = false,
+    opts?: { held?: boolean; occluded?: boolean }
+  ) => {
+    const validHit = faceCount > 0 && !opts?.held && !opts?.occluded;
+    setDetectionStats((prev) => ({
+      total: prev.total + 1,
+      success: prev.success + (validHit ? 1 : 0),
+      failed: prev.failed + (isError ? 1 : 0),
+    }));
+  };
+
+  const frameQualityWarningText = (reason?: string) => {
+    switch (reason) {
+      case 'camera_occluded':
+        return '摄像头可能被遮挡（如手挡住镜头）';
+      case 'too_dark':
+        return '画面过暗，请检查摄像头';
+      case 'too_bright':
+        return '画面过亮或强光直射';
+      case 'out_of_focus':
+        return '画面失焦或过于模糊';
+      case 'uniform_scene':
+        return '画面几乎无变化，无法分析';
+      default:
+        return '当前画面无法用于识别，请移开遮挡物';
+    }
+  };
+
   const sendFrameToBackend = async () => {
     // Avoid stale-closure bug: `isMonitoring` state inside interval callback
     // can be outdated. Interval is cleared in `stopMonitoring`, so we only
     // need to guard against concurrent requests via `detecting`.
     const now = Date.now();
     lastTickAtRef.current = now;
-    if (!isMonitoringRef.current || detecting) return;
-    if (requestInFlightRef.current) {
-      pendingSendRef.current = true;
-      // If an in-flight request is taking too long, abort it so we can send the latest frame.
-      // This improves "tracking responsiveness" by prioritizing freshness over completeness.
-      const startedAt = requestStartedAtRef.current;
-      const controller = requestAbortRef.current;
-      const interval = detectionIntervalRef.current || 500;
-      const staleAfterMs = Math.max(280, Math.min(1000, Math.round(interval * 1.05)));
-      if (startedAt && controller && !controller.signal.aborted && (now - startedAt) > staleAfterMs) {
-        try {
-          controller.abort();
-        } catch {
-          // ignore
-        }
+    if (!isMonitoringRef.current || detecting || !isCameraReadyRef.current) {
+      // #region agent log
+      if (isMonitoringRef.current && !isCameraReadyRef.current && !cameraSkipLoggedRef.current) {
+        cameraSkipLoggedRef.current = true;
+        debugLog('H5', 'CameraMonitor:sendFrame:skip', 'monitoring but camera not ready', {
+          trackLive: streamRef.current?.getVideoTracks().some((t) => t.readyState === 'live') ?? false,
+          videoWidth: videoRef.current?.videoWidth ?? 0,
+        });
       }
+      // #endregion
+      return;
+    }
+    if (requestInFlightRef.current) {
+      // 上一帧仍在推理：不再排队/中止，避免后端堆积（中止 fetch 不会取消服务端 YOLO）
       return;
     }
     const sessionAtStart = monitorSessionRef.current;
@@ -805,13 +1235,12 @@ const CameraMonitor = () => {
     if (useLocalDetection) {
       const localFaces = performLocalDetection();
       if (!isMonitoringRef.current || sessionAtStart !== monitorSessionRef.current) return;
+      recordDetectionAttempt(localFaces.length);
       if (localFaces.length > 0) {
         setDetectedFaces(localFaces);
-        setDetectionStats(prev => ({ ...prev, total: prev.total + 1, success: prev.success + 1 }));
         updateAttentionChart(localFaces);
       } else {
         setDetectedFaces([]);
-        setDetectionStats(prev => ({ ...prev, total: prev.total + 1 }));
       }
       frameCountRef.current++;
       return;
@@ -828,7 +1257,6 @@ const CameraMonitor = () => {
     requestStartedAtRef.current = now;
     setLastError('');
     frameCountRef.current++;
-    setDetectionStats(prev => ({ ...prev, total: prev.total + 1 }));
     let controller: AbortController | null = null;
 
     try {
@@ -845,23 +1273,32 @@ const CameraMonitor = () => {
       const result: MonitoringResult = await api.post(
         '/face/monitoring/analyze',
         form,
-        { timeoutMs: 15000, signal: controller.signal as any }
+        { timeoutMs: 45000, signal: controller.signal as any }
       );
-      debugLog('camera_monitor_analyze_response', {
-        classroomId: selectedClassId || null,
-        facesLength: result.faces?.length || 0,
-        totalFaces: result.totalFaces || 0,
-        hasPersistStats: !!(result as any).persistStats,
-      }, 'H3');
-
+      if ((result as any).serverBusy) {
+        recordDetectionAttempt(0);
+        return;
+      }
+      const heldFromPrevious = !!(result as any).heldFromPrevious;
+      const cameraOccluded = !!(result as any).cameraOccluded;
       // 如果监控已停止或会话已切换，丢弃旧响应，避免“关摄像头后还有结果”
       if (!isMonitoringRef.current || sessionAtStart !== monitorSessionRef.current) {
         return;
       }
 
-      console.log('[CameraMonitor] 后端返回结果:', result.faces?.length || 0, '张人脸');
+      const faceCount = result.totalFaces ?? result.faces?.length ?? 0;
+      console.log('[CameraMonitor] 后端返回结果:', faceCount, '张人脸');
+      recordDetectionAttempt(faceCount, false, { held: heldFromPrevious, occluded: cameraOccluded });
+      const ps = (result as any).persistStats;
+      if (autoRecord && ps) {
+        setLastPersistStats({
+          behaviorRows: Number(ps.behaviorRows || 0),
+          attentionRows: Number(ps.attentionRows || 0),
+          skippedThrottle: Number(ps.skippedThrottle || 0),
+          errors: Array.isArray(ps.errors) ? ps.errors : [],
+        });
+      }
       processDetectionResult(result);
-      setDetectionStats(prev => ({ ...prev, success: prev.success + 1 }));
       setLastError('');
       statusStreakRef.current.ok += 1;
       statusStreakRef.current.fail = 0;
@@ -876,12 +1313,7 @@ const CameraMonitor = () => {
         lastStatusChangeRef.current = now;
       }
     } catch (err: any) {
-      const errMsg = err?.message || String(err);
-      debugLog('camera_monitor_analyze_error', {
-        classroomId: selectedClassId || null,
-        error: errMsg,
-        code: err?.code ?? null,
-      }, 'H3');
+      const errMsg = formatRequestError(err);
       if (err?.name === 'AbortError' || /abort/i.test(errMsg)) {
         return;
       }
@@ -892,7 +1324,7 @@ const CameraMonitor = () => {
       }
       console.error('[CameraMonitor] Detection request failed:', err);
       setLastError(errMsg.includes('fetch') ? '网络连接失败' : errMsg);
-      setDetectionStats(prev => ({ ...prev, failed: prev.failed + 1 }));
+      recordDetectionAttempt(0, true);
       statusStreakRef.current.fail += 1;
       statusStreakRef.current.ok = 0;
       const now = Date.now();
@@ -902,7 +1334,6 @@ const CameraMonitor = () => {
         message.error('登录已过期，请重新登录');
         setIsMonitoring(false);
         stopCamera();
-        setDetectionStats(prev => ({ ...prev, failed: prev.failed + 1 }));
       } else if (
         (errMsg.includes('Failed to fetch') || errMsg.includes('NetworkError') || errMsg.includes('Network request failed')) &&
         statusStreakRef.current.fail >= 6 &&
@@ -913,7 +1344,8 @@ const CameraMonitor = () => {
         setBackendStatus('offline');
         lastStatusChangeRef.current = now;
         message.error('无法连接后端服务，已切换离线检测：仅框选目标与专注度，不进行姓名识别');
-      } else {
+      } else if (now - lastAnalyzeErrorToastRef.current > 4000) {
+        lastAnalyzeErrorToastRef.current = now;
         message.error(`检测请求失败: ${errMsg}`);
       }
     } finally {
@@ -922,11 +1354,8 @@ const CameraMonitor = () => {
       }
       requestInFlightRef.current = false;
       requestStartedAtRef.current = null;
+      pendingSendRef.current = false;
       setDetecting(false);
-      if (isMonitoringRef.current && pendingSendRef.current) {
-        pendingSendRef.current = false;
-        setTimeout(() => sendFrameToBackend(), 0);
-      }
     }
   };
 
@@ -948,6 +1377,24 @@ const CameraMonitor = () => {
 
   const processDetectionResult = (result: MonitoringResult) => {
     console.log('[CameraMonitor] 处理检测结果:', result.totalFaces, '张人脸');
+
+    if (result.cameraOccluded) {
+      const reason = result.frameQuality?.reason;
+      setCameraFrameWarning(frameQualityWarningText(reason));
+      setDetectedFaces([]);
+      drawDetectionOverlay([]);
+      updateAttentionChart([]);
+      return;
+    }
+    setCameraFrameWarning('');
+
+    if (result.heldFromPrevious) {
+      // 仅短暂补帧，不刷新趋势/统计，避免遮挡后仍显示高专注
+      if (detectedFaces.length > 0) {
+        drawDetectionOverlay(detectedFaces);
+      }
+      return;
+    }
     
     const mappedFacesRaw: DetectedFace[] = result.faces.map((face, index) => ({
       id: `face-${index}`,
@@ -962,7 +1409,7 @@ const CameraMonitor = () => {
         width: face.bbox[2],
         height: face.bbox[3],
       },
-      expressionType: face.expression_type || 'neutral',
+      expressionType: face.expression_type || 'eyes_open',
       postureType: face.posture_type || 'sitting_upright',
       stateType: face.state_type || 'looking_forward',
       eyeStatus: face.eye_status || 'open',
@@ -982,8 +1429,25 @@ const CameraMonitor = () => {
       behaviorCls: face.behavior_cls ?? null,
       behaviorClsConf: face.behavior_cls_conf ?? null,
       attentionSource: face.attention_source ?? 'heuristic',
+      headOrientation: face.head_orientation || '抬头/正视',
+      primaryReason: face.primary_reason || face.score_breakdown?.primary_reason,
+      writingConfirmed: !!face.writing_confirmed,
+      behaviorDetections: (face.behavior_detections || []).map((d) => ({
+        class: d.class,
+        confidence: d.confidence,
+      })),
     }));
     const mappedFaces = mergeDuplicateFaces(mappedFacesRaw);
+
+    if (mappedFaces.length === 0 && detectedFaces.length > 0) {
+      if (Date.now() - lastNonemptyFacesAtRef.current < 1200) {
+        drawDetectionOverlay(detectedFaces);
+        return;
+      }
+    }
+    if (mappedFaces.length > 0) {
+      lastNonemptyFacesAtRef.current = Date.now();
+    }
 
     setDetectedFaces(mappedFaces);
     // Auto-tune detection interval from backend processing latency.
@@ -999,9 +1463,12 @@ const CameraMonitor = () => {
         const target = inBootstrap
           ? Math.max(
               FAST_MONITOR_INTERVAL_MS,
-              Math.min(300, Math.round((ema * 0.55 + 50) / 20) * 20)
+              Math.min(800, Math.round((ema * 0.75 + 120) / 50) * 50)
             )
-          : Math.max(180, Math.min(700, Math.round((ema * 0.88 + 70) / 20) * 20));
+          : Math.max(
+              MIN_MONITOR_INTERVAL_MS,
+              Math.min(MAX_MONITOR_INTERVAL_MS, Math.round((ema * 1.25 + 150) / 50) * 50)
+            );
         if (Math.abs(target - detectionIntervalRef.current) >= 60) {
           autoTuneTsRef.current = now;
           detectionIntervalRef.current = target;
@@ -1034,6 +1501,12 @@ const CameraMonitor = () => {
   };
 
   const startMonitoring = async () => {
+    // #region agent log
+    debugLog('H4', 'CameraMonitor:startMonitoring', 'user started monitoring', {
+      selectedClassId: selectedClassId || null,
+      classCount: classes.length,
+    });
+    // #endregion
     if (!selectedClassId && classes.length > 0) {
       const fallbackClassId = classes[0].id;
       setSelectedClassId(fallbackClassId);
@@ -1041,8 +1514,20 @@ const CameraMonitor = () => {
       message.info('已自动选择班级并开始监控');
     }
 
+    setDetectionStats({ total: 0, success: 0, failed: 0 });
+    setLastError('');
+    cameraSkipLoggedRef.current = false;
+    setIsStartingCamera(true);
+
     const ok = await startCamera();
+    setIsStartingCamera(false);
+    // #region agent log
+    debugLog('H4', 'CameraMonitor:startMonitoring:afterCamera', 'startCamera finished', { ok });
+    // #endregion
     if (!ok) return;
+
+    isMonitoringRef.current = true;
+    setIsMonitoring(true);
 
     const prevSid = attentionSessionIdRef.current;
     attentionSessionIdRef.current = null;
@@ -1053,46 +1538,42 @@ const CameraMonitor = () => {
     monitorBootstrapUntilRef.current = Date.now() + MONITOR_BOOTSTRAP_MS;
     detectionIntervalRef.current = FAST_MONITOR_INTERVAL_MS;
     setDetectionInterval(FAST_MONITOR_INTERVAL_MS);
-    setIsMonitoring(true);
     message.success('实时监控已启动');
+
+    window.setTimeout(() => {
+      // #region agent log
+      debugLog('H6', 'CameraMonitor:health3s', 'post-start health', {
+        monitoring: isMonitoringRef.current,
+        cameraReady: isCameraReadyRef.current,
+        trackLive: streamRef.current?.getVideoTracks().some((t) => t.readyState === 'live') ?? false,
+        videoWidth: videoRef.current?.videoWidth ?? 0,
+        hasSrcObject: Boolean(videoRef.current?.srcObject),
+      });
+      // #endregion
+    }, 3000);
 
     void checkBackendHealth();
 
-    const kickoffFrames = () => {
-      if (!isMonitoringRef.current) return;
-      void sendFrameToBackend();
-      window.setTimeout(() => {
-        if (isMonitoringRef.current) void sendFrameToBackend();
-      }, 180);
-    };
-
-    // 初始化FPS计算 - 在视频就绪后调用
-    const video = videoRef.current;
-    if (video) {
-      if (video.readyState >= 3) {
-        initializeFPS();
-        window.setTimeout(kickoffFrames, 60);
-      } else {
-        video.addEventListener(
-          'canplay',
-          () => {
-            initializeFPS();
-            kickoffFrames();
-          },
-          { once: true }
-        );
+    initializeFPS();
+    window.setTimeout(() => {
+      if (isMonitoringRef.current && isCameraReadyRef.current) {
+        void sendFrameToBackend();
       }
-    } else {
-      window.setTimeout(kickoffFrames, 120);
-    }
+    }, 120);
   };
 
   const handleRefresh = async () => {
     if (!isMonitoring) return;
+    if (cameraRestartTimerRef.current) {
+      window.clearTimeout(cameraRestartTimerRef.current);
+      cameraRestartTimerRef.current = null;
+    }
     message.loading({ content: '正在重启摄像头...', key: 'refresh' });
+    setIsStartingCamera(true);
     stopCamera();
-    await new Promise(resolve => setTimeout(resolve, 500));
+    await new Promise((resolve) => setTimeout(resolve, 500));
     const ok = await startCamera();
+    setIsStartingCamera(false);
     message.destroy('refresh');
     if (ok) {
       message.success('摄像头已刷新');
@@ -1112,6 +1593,35 @@ const CameraMonitor = () => {
     }
   };
 
+  useEffect(() => {
+    if (!isMonitoring) return;
+    const container = monitorContainerRef.current;
+    if (!container || typeof IntersectionObserver === 'undefined') return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const visible = entries.some((entry) => entry.isIntersecting);
+        if (!visible || !isMonitoringRef.current) return;
+        const video = videoRef.current;
+        const trackLive = streamRef.current?.getVideoTracks().some((t) => t.readyState === 'live');
+        if (trackLive) {
+          if (video && video.videoWidth > 0 && !isCameraReadyRef.current) {
+            isCameraReadyRef.current = true;
+            setIsCameraReady(true);
+            setLastError('');
+          }
+          return;
+        }
+        if (!isCameraReadyRef.current && !isStartingCamera && !cameraStartInFlightRef.current) {
+          scheduleCameraRestartRef.current('intersection-visible');
+        }
+      },
+      { threshold: 0.2 }
+    );
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, [isMonitoring, isStartingCamera]);
+
   const stopMonitoring = () => {
     try {
       monitorSessionRef.current += 1;
@@ -1123,8 +1633,11 @@ const CameraMonitor = () => {
           console.warn('[CameraMonitor] stopAttentionSession error:', e);
         });
       }
+      isMonitoringRef.current = false;
       setIsMonitoring(false);
+      setIsStartingCamera(false);
       setDetectedFaces([]);
+      setDetectionStats({ total: 0, success: 0, failed: 0 });
       setDetecting(false);
       requestInFlightRef.current = false;
       pendingSendRef.current = false;
@@ -1233,11 +1746,19 @@ const CameraMonitor = () => {
     }
   };
 
-  const getExpressionText = (type: string) => {
+  const getEyeStatusText = (type: string) => {
     const map: Record<string, string> = {
-      looking: '正视', head_down: '低头', eyes_closed: '闭眼',
-      frowning: '皱眉', neutral: '自然', other: '其他',
-      sleepy: '闭眼/困倦',
+      eyes_open: '睁眼',
+      eyes_closed: '闭眼',
+      eyes_partial: '部分闭眼',
+      open: '睁眼',
+      both_closed: '闭眼',
+      single_closed: '部分闭眼',
+      eyes_closed_both: '闭眼',
+      eyes_closed_single: '部分闭眼',
+      looking: '睁眼',
+      sleepy: '闭眼',
+      neutral: '睁眼',
     };
     return map[type] || type;
   };
@@ -1257,12 +1778,10 @@ const CameraMonitor = () => {
       template_missing: '无可用模板',
       low_blur: '清晰度不足',
       small_face: '人脸太小',
-      distance_too_far: '相似度不足',
+      distance_too_far: '人脸相似度不足',
       margin_too_small: '区分度不足(可重录人脸或调低阈值)',
       feature_version_mismatch: '人脸库与当前模型不一致，请重新录入',
-      distance_too_far: '人脸相似度不足',
       low_confidence: '匹配置信度偏低',
-      low_confidence: '置信度不足',
       reid_conflict: '跨帧身份冲突',
       unknown: '原因未归类',
     };
@@ -1271,11 +1790,11 @@ const CameraMonitor = () => {
 
   const getStateText = (type: string) => {
     const map: Record<string, string> = {
-      looking_forward: '正视前方',
+      looking_forward: '抬头/正视',
+      head_up: '抬头',
       looking_left: '左转头',
       looking_right: '右转头',
       head_down: '低头',
-      head_up: '抬头',
       eyes_closed_both: '双眼闭合',
       eyes_closed_single: '单眼闭合',
     };
@@ -1412,7 +1931,7 @@ const CameraMonitor = () => {
                 }}
               />
 
-              {!isMonitoring && (
+              {!isMonitoring && !isStartingCamera && !isCameraReady && (
                 <div
                   style={{
                     position: 'absolute',
@@ -1431,6 +1950,59 @@ const CameraMonitor = () => {
                   <CameraOutlined style={{ fontSize: 64, color: '#4a4a6a' }} />
                   <Text style={{ color: '#888', fontSize: 15 }}>点击「开始监控」启动摄像头</Text>
                   <Text type="secondary" style={{ fontSize: 13 }}>支持实时人脸检测与专注度分析</Text>
+                </div>
+              )}
+
+              {isStartingCamera && (
+                <div
+                  style={{
+                    position: 'absolute',
+                    top: 0,
+                    left: 0,
+                    width: '100%',
+                    height: '100%',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    backgroundColor: 'rgba(26,26,46,0.88)',
+                    flexDirection: 'column',
+                    gap: 12,
+                    zIndex: 5,
+                  }}
+                >
+                  <Spin size="large" />
+                  <Text style={{ color: '#aaa', fontSize: 15 }}>正在启动摄像头...</Text>
+                  <Text type="secondary" style={{ fontSize: 13, color: '#888' }}>
+                    请在浏览器弹窗中允许摄像头权限
+                  </Text>
+                </div>
+              )}
+
+              {isMonitoring && !isCameraReady && !isStartingCamera && (
+                <div
+                  style={{
+                    position: 'absolute',
+                    top: 0,
+                    left: 0,
+                    width: '100%',
+                    height: '100%',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    backgroundColor: 'rgba(26,26,46,0.92)',
+                    flexDirection: 'column',
+                    gap: 12,
+                    zIndex: 5,
+                  }}
+                >
+                  <VideoCameraOutlined style={{ fontSize: 64, color: '#ff7875' }} />
+                  <Text style={{ color: '#ffccc7', fontSize: 15 }}>摄像头未就绪</Text>
+                  <Text type="secondary" style={{ fontSize: 13, color: '#aaa' }}>
+                    请检查设备连接与浏览器权限，或点击下方按钮重新连接
+                  </Text>
+                  <Button type="primary" icon={<ReloadOutlined />} onClick={handleRefresh}>
+                    重新连接摄像头
+                  </Button>
                 </div>
               )}
 
@@ -1460,7 +2032,27 @@ const CameraMonitor = () => {
                 </div>
               )}
 
-              {lastError && !detecting && (
+              {cameraFrameWarning && isMonitoring && (
+                <div style={{
+                  position: 'absolute',
+                  bottom: 10,
+                  left: '50%',
+                  transform: 'translateX(-50%)',
+                  background: 'rgba(250,140,22,0.92)',
+                  padding: '8px 20px',
+                  borderRadius: 20,
+                  color: '#fff',
+                  fontSize: 13,
+                  fontWeight: 500,
+                  maxWidth: '85%',
+                  textAlign: 'center',
+                  zIndex: 12,
+                }}>
+                  ⚠️ {cameraFrameWarning}
+                </div>
+              )}
+
+              {lastError && !detecting && !cameraFrameWarning && (
                 <div style={{
                   position: 'absolute',
                   bottom: 10,
@@ -1574,11 +2166,11 @@ const CameraMonitor = () => {
                   <div style={{ marginTop: 12, padding: '8px 16px', background: '#f5f5f5', borderRadius: 6, fontSize: 13, color: '#666' }}>
                     <Space size={16}>
                       <span>📊 检测统计: 总计 <strong>{detectionStats.total}</strong> 次</span>
-                      <span style={{ color: '#52c41a' }}>✅ 成功 <strong>{detectionStats.success}</strong></span>
+                      <span style={{ color: '#52c41a' }}>✅ 检出 <strong>{detectionStats.success}</strong></span>
                       {detectionStats.failed > 0 && (
                         <span style={{ color: '#f5222d' }}>❌ 失败 <strong>{detectionStats.failed}</strong></span>
                       )}
-                      <span>成功率: <strong>{((detectionStats.success / detectionStats.total) * 100).toFixed(1)}%</strong></span>
+                      <span>检出率: <strong>{detectionStats.total > 0 ? ((detectionStats.success / detectionStats.total) * 100).toFixed(1) : '0.0'}%</strong></span>
                       {useLocalDetection && <Tag color="orange">本地模式</Tag>}
                     </Space>
                   </div>
@@ -1641,12 +2233,27 @@ const CameraMonitor = () => {
                       description={
                         <Space direction="vertical" size={2} style={{ fontSize: 11 }}>
                           <Text type="secondary">
-                            状态: {face.behaviorCls || getStateText(face.stateType)}
+                            行为: {face.behaviorCls || '—'}
                             {face.behaviorClsConf != null ? ` (${(face.behaviorClsConf * 100).toFixed(0)}%)` : ''}
-                            {' '}| 表情: {getExpressionText(face.expressionType)} | 姿态: {getPostureText(face.postureType)}
+                            {' '}| 头部: {face.headOrientation || getStateText(face.stateType)}
+                            {' '}| 眼部: {getEyeStatusText(face.eyeStatus || face.expressionType)}
+                            {' '}| 姿态: {getPostureText(face.postureType)}
                           </Text>
-                          <Text type="secondary">置信度: {(face.confidence * 100).toFixed(0)}% | 分数: {face.attentionScore.toFixed(1)} | 低头时长: {(face.headDownDurationSec || 0).toFixed(1)}s</Text>
-                          <Text type="secondary">行为: {face.sleepingOnDesk ? '疑似趴桌' : face.writingActive ? '持续书写' : '普通'} | 举手: {face.handRaised ? '是' : '否'}</Text>
+                          <Text type="secondary">
+                            置信度: {(face.confidence * 100).toFixed(0)}% | 分数: {face.attentionScore.toFixed(1)}
+                            {face.primaryReason ? ` | 主因: ${face.primaryReason}` : ''}
+                          </Text>
+                          <Text type="secondary">
+                            低头时长: {(face.headDownDurationSec || 0).toFixed(1)}s
+                            | {face.writingConfirmed ? '写字确认' : face.writingActive ? '书写中' : '非书写'}
+                            | 举手: {face.handRaised ? '是' : '否'}
+                            {face.sleepingOnDesk ? ' | 疑似趴桌' : ''}
+                          </Text>
+                          {face.behaviorDetections && face.behaviorDetections.length > 0 && (
+                            <Text type="secondary">
+                              检测: {face.behaviorDetections.map((d) => `${d.class}(${(d.confidence * 100).toFixed(0)}%)`).join(', ')}
+                            </Text>
+                          )}
                           {!face.studentId && face.unknownReasons && face.unknownReasons.length > 0 && (
                             <Text type="secondary">未识别原因: {face.unknownReasons.map(getUnknownReasonText).join(' / ')}</Text>
                           )}
@@ -1691,12 +2298,12 @@ const CameraMonitor = () => {
           <div>
             <Text strong>检测间隔</Text>
             <Slider
-              min={180}
-              max={1200}
+              min={500}
+              max={2000}
               step={50}
               value={detectionInterval}
               onChange={(v) => setDetectionInterval(v)}
-              marks={{ 200: '极快(0.2s)', 500: '快(0.5s)', 800: '正常(0.8s)', 1200: '慢(1.2s)' }}
+              marks={{ 500: '快(0.5s)', 800: '正常(0.8s)', 1200: '稳(1.2s)', 2000: '省资源(2s)' }}
             />
             <Text type="secondary">当前: {(detectionInterval / 1000).toFixed(1)}秒/次</Text>
           </div>
@@ -1704,9 +2311,19 @@ const CameraMonitor = () => {
           <div>
             <Text strong>自动记录</Text>
             <div style={{ marginTop: 8 }}>
-              <Switch checked={autoRecord} onChange={setAutoRecord} checkedChildren="开" unCheckedChildren="关" />
+              <Tooltip title="关闭时摄像头仍可识别，但「实时监控数据」页不会写入数据库">
+                <Switch checked={autoRecord} onChange={setAutoRecord} checkedChildren="开" unCheckedChildren="关" />
+              </Tooltip>
             </div>
-            <Text type="secondary">开启后自动保存每次检测结果</Text>
+            <Text type="secondary">
+              开启后写入监控库；「实时监控数据」页按已录入学生展示近 30 分钟最新记录
+            </Text>
+            {autoRecord && lastPersistStats && (
+              <Text type="secondary" style={{ display: 'block', marginTop: 4 }}>
+                最近写入：行为 {lastPersistStats.behaviorRows} 条 / 专注 {lastPersistStats.attentionRows} 条
+                {lastPersistStats.errors.length > 0 ? `（错误: ${lastPersistStats.errors[0]}）` : ''}
+              </Text>
+            )}
           </div>
 
           <Alert

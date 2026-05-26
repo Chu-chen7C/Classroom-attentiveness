@@ -15,15 +15,9 @@ const Login = ({ onLogin, onRegister }: LoginProps) => {
   const [loading, setLoading] = useState(false);
 
   const handleLogin = async (values: { username: string; password: string }) => {
-    // #region agent log
-    fetch('http://127.0.0.1:7477/ingest/35d9631c-f20d-4a6f-b8f5-3cb1894ce70e',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'729d2b'},body:JSON.stringify({sessionId:'729d2b',runId:'login-debug-1',hypothesisId:'H1',location:'Login.tsx:handleLogin:start',message:'login submit triggered',data:{hasUsername:Boolean(values?.username),usernameLength:(values?.username||'').length,passwordLength:(values?.password||'').length,activeTab},timestamp:Date.now()})}).catch(()=>{})
-    // #endregion
     setLoading(true);
     try {
       const res = await loginApi(values.username, values.password);
-      // #region agent log
-      fetch('http://127.0.0.1:7477/ingest/35d9631c-f20d-4a6f-b8f5-3cb1894ce70e',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'729d2b'},body:JSON.stringify({sessionId:'729d2b',runId:'login-debug-1',hypothesisId:'H5',location:'Login.tsx:handleLogin:success',message:'login api success in page',data:{responseRole:res?.user?.role||null,responseUserId:res?.user?.id||null,activeTab},timestamp:Date.now()})}).catch(()=>{})
-      // #endregion
       if (res.user.role !== activeTab) {
         message.error(
           `该账号是${res.user.role === 'teacher' ? '教师' : '学生'}账号，请切换对应标签登录`,
@@ -39,9 +33,6 @@ const Login = ({ onLogin, onRegister }: LoginProps) => {
         role: res.user.role,
       });
     } catch (err: any) {
-      // #region agent log
-      fetch('http://127.0.0.1:7477/ingest/35d9631c-f20d-4a6f-b8f5-3cb1894ce70e',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'729d2b'},body:JSON.stringify({sessionId:'729d2b',runId:'login-debug-1',hypothesisId:'H2',location:'Login.tsx:handleLogin:error',message:'login api failed in page',data:{errorCode:err?.code||null,errorText:err?.error||err?.message||'unknown'},timestamp:Date.now()})}).catch(()=>{})
-      // #endregion
       message.error(err?.error || err?.message || '登录失败，请检查网络连接');
     } finally {
       setLoading(false);

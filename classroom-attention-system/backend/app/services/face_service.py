@@ -1,3 +1,5 @@
+from typing import Optional
+
 import cv2
 import numpy as np
 import time
@@ -7,16 +9,51 @@ import json
 import threading
 from collections import deque
 from app.config import Config
+from app.services.attention_scoring import (
+    apply_eye_status_adjustment,
+    attention_level_from_score,
+    expression_type_from_eye_status,
+)
 from app.paths import project_root, backend_dir
 from app.vision.camera_read import decode_payload_bgr
+from app.vision.frame_quality import assess_monitor_frame, validate_face_detection
 from app.vision.geometry import iou, stabilize_face_boxes
 from app.vision.head_pose import analyze_attention_state
 from app.vision.head_angles import estimate_head_pose_degrees
+from app.vision.head_orientation import (
+    harmonize_monitor_output,
+    reconcile_head_state,
+    is_head_down_evidence,
+    resolve_side_state_from_yaw,
+    infer_head_down_from_face_geometry,
+)
+from app.vision.track_stabilizer import (
+    assign_tracks_exclusive,
+    stabilize_behavior_label,
+    stabilize_head_state_mode,
+    face_center_inside_person,
+)
+from app.vision.behavior_timers import update_behavior_timers, prune_stale_timers
+from app.vision.writing_state import evaluate_writing_frame, confirm_writing
+from app.vision.behavior_evidence import (
+    apply_pose_first_head_down_gate,
+    chat_side_frame_evidence,
+    classifier_blend_weight,
+    hand_raise_frame_evidence,
+    head_down_timer_evidence,
+    phone_near_person,
+    resolve_chat_state_from_evidence,
+)
+from app.services.attention_breakdown import build_score_breakdown, resolve_primary_reason
 from app.services import attention_classifier_service as _attn_cls
+from app.services import classroom_behavior_detect_service as _beh_det
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger('FaceService')
-_DEBUG_LOG_PATH = r'D:\专注度\debug-fdd326.log'
+_DEBUG_LOG_PATH = os.path.join(
+    os.path.abspath(os.path.join(project_root(), '..')),
+    'debug-bafe9a.log',
+)
 
 # 线程锁保护模型初始化
 _init_lock = threading.Lock()
@@ -46,17 +83,16 @@ _classroom_stats_window = {
     'samples': [],
     'window_sec': float(getattr(Config, 'VISION_CLASSROOM_STATS_WINDOW_SEC', 5.0)),
 }
-_yolo_model = None
-_yolo_ready = False
-_yolo_names = {}
 _pose_model = None
 _pose_ready = False
+_pose_model_path: Optional[str] = None
 _embedding_service = None
 _embedding_ready = False
 _yunet_frame_cache = None
 _yunet_frame_cache_key = None
 _student_reid_bank = {}
 _student_spatial_anchor = {}
+_monitor_spatial_identity = {}
 _dnn_face_net = None
 _dnn_ready = False
 _system_load_cache = {
@@ -66,11 +102,8 @@ _system_load_cache = {
     'interval_sec': 2.0,
 }
 
-# 模型文件路径配置
-MODEL_PATHS = {
-    'yolo': os.path.join(backend_dir(), 'models', 'yolov8n-face.onnx'),
-    'pose': os.path.join(backend_dir(), 'models', 'yolov8n-pose.onnx'),
-}
+# 方案 A：人体框 + 姿态关键点统一由 YOLO11n-pose 承担（见 VISION_POSE_MODEL）
+DEFAULT_POSE_WEIGHT = 'yolo11n-pose.pt'
 
 # 必需模型文件列表（初始化时必须存在）
 REQUIRED_MODELS = []  # 根据实际需求配置，空列表表示不强制检查
@@ -101,6 +134,13 @@ _calibration = {
     'head_down_switch_extra_votes': 2,
     'live_face_conf_gate': 0.18,
     'face_reid_consistency_required': 1,
+    'track_ttl_sec': 8.0,
+    'track_match_score': 0.32,
+    'spatial_identity_hold_sec': 45.0,
+    'identity_vote_decay': 0.05,
+    'result_hold_sec': 4.0,
+    'monitor_min_face_px': 52,
+    'monitor_min_face_area_ratio': 0.01,
 }
 _calibration_profile = 'manual'
 _calibration_profiles = {
@@ -128,10 +168,10 @@ _calibration_profiles = {
         'reid_margin': 0.055,
         'id_confirm_min_votes': 2,
         'id_switch_min_votes': 5,
-        'id_lock_sec': 2.8,
+        'id_lock_sec': 10.0,
         'spatial_gate': 0.22,
         'spatial_switch_gate': 0.16,
-        'cache_keep_sec': 5.2,
+        'cache_keep_sec': 12.0,
         'reid_update_min_conf': 0.2,
         'head_down_switch_extra_votes': 2,
         'live_face_conf_gate': 0.2,
@@ -163,7 +203,7 @@ def _debug_log(message, data, hypothesis_id, run_id='pre-fix'):
     # region agent log
     try:
         payload = {
-            'sessionId': 'fdd326',
+            'sessionId': 'bafe9a',
             'runId': run_id,
             'hypothesisId': hypothesis_id,
             'location': 'backend/app/services/face_service.py',
@@ -230,7 +270,8 @@ def _clear_yunet_frame_cache():
 
 def reset_monitor_identity_state(session_key=None):
     """新开监控会话时清空轨迹身份状态，避免沿用上次的投票/缓存。"""
-    global _monitor_identity
+    global _monitor_identity, _monitor_spatial_identity
+    _monitor_spatial_identity.clear()
     with _state_lock:
         _state_tracker['tracks'] = {}
         _state_tracker['next_id'] = 1
@@ -303,13 +344,19 @@ def _sface_extract_for_bbox(image_bgr, face_bbox):
     return svc.process_face(image_bgr, (x, y, w, h), landmarks=None)
 
 
-def _detect_faces_enrollment_robust(image_bgr):
-    """
-    录入专用：多策略检测人脸（YuNet 多阈值 / DNN / Haar 多尺度），适配大图与户外照片。
-    返回 (x, y, w, h) 或 None。
-    """
+def _dedupe_enrollment_face_boxes(boxes, iou_thr=0.42):
+    ordered = sorted(boxes, key=lambda b: b[2] * b[3], reverse=True)
+    kept = []
+    for box in ordered:
+        if all(iou(box, prev) < iou_thr for prev in kept):
+            kept.append(box)
+    return kept
+
+
+def _collect_enrollment_face_boxes(image_bgr):
+    """录入专用：多策略检测，返回去重后的全部人脸框。"""
     if image_bgr is None or image_bgr.size == 0:
-        return None
+        return []
 
     work = image_bgr
     h, w = image_bgr.shape[:2]
@@ -369,10 +416,39 @@ def _detect_faces_enrollment_robust(image_bgr):
                     candidates.append(_to_orig(tuple(map(int, b))))
                 break
 
+    return _dedupe_enrollment_face_boxes(candidates)
+
+
+def _pick_best_enrollment_face_box(image_bgr, candidates):
+    """在多人候选框中按 SFace 质量选最佳，而非单纯选最大框。"""
     if not candidates:
         return None
-
+    if _use_sface_pipeline():
+        best_box = None
+        best_score = -1.0
+        for box in candidates:
+            meta = _enrollment_extract_sface(image_bgr, box)
+            if meta is None or not meta.get('features'):
+                continue
+            q = meta.get('quality') or {}
+            score = float(q.get('score', 0.0) if isinstance(q, dict) else 0.0)
+            if score > best_score:
+                best_score = score
+                best_box = box
+        if best_box is not None:
+            return best_box
     return max(candidates, key=lambda b: b[2] * b[3])
+
+
+def _detect_faces_enrollment_robust(image_bgr):
+    """
+    录入专用：多策略检测人脸（YuNet 多阈值 / DNN / Haar 多尺度），适配大图与户外照片。
+    返回 (x, y, w, h) 或 None。
+    """
+    candidates = _collect_enrollment_face_boxes(image_bgr)
+    if not candidates:
+        return None
+    return _pick_best_enrollment_face_box(image_bgr, candidates)
 
 
 def _enrollment_extract_sface(image_bgr, face_bbox):
@@ -405,12 +481,16 @@ def _sface_extract_from_image_data(image_data: str):
     if svc is None or not svc.has_recognizer():
         return None, image
 
+    enroll_boxes = _collect_enrollment_face_boxes(image)
+    if len(enroll_boxes) > 1:
+        return None, image
+
     enroll_thr = float(getattr(Config, 'FACE_ENROLL_YUNET_CONF', 0.35))
     result = svc.extract_best_from_image(image, conf_threshold=enroll_thr)
     if result is not None:
         return result, image
 
-    face_bbox = _detect_faces_enrollment_robust(image)
+    face_bbox = _pick_best_enrollment_face_box(image, enroll_boxes)
     if face_bbox is None:
         return None, image
 
@@ -528,12 +608,42 @@ def _evaluate_face_roi_quality(face_gray, image_shape, face_bbox):
     return {'ok': ok, 'score': round(float(quality), 4), 'reason': reason}
 
 
+def _face_boxes_are_spatially_separated(boxes, min_gap_factor=1.12):
+    """判断多个框是否对应不同位置的人（而非同一人重复检测）。"""
+    if len(boxes) < 2:
+        return False
+    from app.vision.geometry import horizontal_overlap_ratio, same_person_face_duplicate
+
+    centers = [_center(b) for b in boxes]
+    sizes = [max(float(b[2]), float(b[3])) for b in boxes]
+    avg_size = sum(sizes) / max(1, len(sizes))
+    max_dist = 0.0
+    max_pair = (0, 1)
+    for i in range(len(centers)):
+        for j in range(i + 1, len(centers)):
+            d = ((centers[i][0] - centers[j][0]) ** 2 + (centers[i][1] - centers[j][1]) ** 2) ** 0.5
+            if d > max_dist:
+                max_dist = d
+                max_pair = (i, j)
+    if max_dist < avg_size * min_gap_factor:
+        return False
+    i, j = max_pair
+    if same_person_face_duplicate(boxes[i], boxes[j]):
+        return False
+    dx = abs(centers[i][0] - centers[j][0])
+    horiz_ov = horizontal_overlap_ratio(boxes[i], boxes[j])
+    # 课堂前排：真实两人通常水平拉开；高重叠且水平距离小 → 低头重复框
+    if horiz_ov >= 0.38 and dx < avg_size * 0.50:
+        return False
+    return True
+
+
 def _apply_temporal_single_person_stabilization(boxes):
     """
-    解决人物运动时单人被误检为多人：
-    - 若上一帧稳定为单人，当前帧突然多框，则优先保留最接近历史轨迹的一个框。
-    - 对保留框做轻量平滑，降低跳变。
-    - 使用线程锁保护全局状态访问
+    课堂场景时序稳定化：
+    - 空间分离的多人脸优先全部保留（多人监测）
+    - 仅在单人场景下合并重复误检框
+    - 对单人框做轻量平滑，降低跳变
     """
     now = time.perf_counter()
 
@@ -544,9 +654,9 @@ def _apply_temporal_single_person_stabilization(boxes):
         last_ts = _track_state['last_ts']
 
         if not boxes:
-            # Brief detector dropouts are common in classroom streams; keep last stable boxes
-            # for a short grace window to avoid oscillating 0/1 face results.
             hold_window_sec = _calibration.get('hold_window_sec', 1.05)
+            if last_count >= 2:
+                hold_window_sec = max(hold_window_sec, 1.8)
             if last_boxes and (now - last_ts) <= hold_window_sec:
                 _track_state['last_ts'] = now
                 _track_state['last_count'] = len(last_boxes)
@@ -560,12 +670,53 @@ def _apply_temporal_single_person_stabilization(boxes):
             _track_state['last_boxes'] = []
             return boxes
 
-        # 历史有效窗口：1.2s 内认为是连续视频流
         recent_window = _calibration.get('recent_window_sec', 1.2)
-        recent = (now - last_ts) < recent_window and last_box is not None
+        recent = (now - last_ts) < recent_window and (last_box is not None or last_count >= 2)
 
-        selected = boxes
-        if recent and last_count > 0 and len(boxes) > (last_count + 1):
+        max_faces = int(getattr(Config, 'VISION_MAX_FACES_PER_FRAME', 8))
+        classroom_gap = 0.90
+        selected = boxes[:max_faces]
+        collapse_branch = 'none'
+
+        spatially_separated = (
+            len(boxes) >= 2
+            and _face_boxes_are_spatially_separated(boxes, min_gap_factor=classroom_gap)
+        )
+
+        multi_person_hold = float(_track_state.get('multi_person_hold_until', 0.0))
+        if spatially_separated:
+            _track_state['multi_person_hold_until'] = now + 10.0
+            multi_person_hold = _track_state['multi_person_hold_until']
+            selected = boxes[:max_faces]
+            collapse_branch = 'multi_person_all'
+        elif len(boxes) >= 2:
+            from app.vision.geometry import collapse_same_person_face_boxes
+
+            deduped = collapse_same_person_face_boxes(boxes)
+            if len(deduped) == 1:
+                selected = deduped
+                collapse_branch = 'same_person_dedupe'
+            elif _face_boxes_are_spatially_separated(deduped, min_gap_factor=classroom_gap):
+                _track_state['multi_person_hold_until'] = now + 10.0
+                multi_person_hold = _track_state['multi_person_hold_until']
+                selected = deduped[:max_faces]
+                collapse_branch = 'multi_person_all'
+            elif last_count <= 1 and last_box is not None:
+                lcx = last_box[0] + last_box[2] / 2.0
+                lcy = last_box[1] + last_box[3] / 2.0
+
+                def _near_last(b):
+                    cx = b[0] + b[2] / 2.0
+                    cy = b[1] + b[3] / 2.0
+                    return ((cx - lcx) ** 2 + (cy - lcy) ** 2) ** 0.5
+
+                selected = [min(deduped, key=_near_last)]
+                collapse_branch = 'single_person_pick_nearest'
+            else:
+                selected = [max(deduped, key=lambda b: b[2] * b[3])]
+                collapse_branch = 'single_person_pick_largest'
+
+        if not spatially_separated and recent and last_count > 0 and len(boxes) > (last_count + 2):
             def min_dist_to_last(b):
                 cx = b[0] + b[2] / 2.0
                 cy = b[1] + b[3] / 2.0
@@ -578,9 +729,18 @@ def _apply_temporal_single_person_stabilization(boxes):
                     dists.append(((cx - lcx) ** 2 + (cy - lcy) ** 2) ** 0.5)
                 return min(dists)
 
-            selected = sorted(boxes, key=min_dist_to_last)[:max(1, last_count)]
+            keep_n = min(len(boxes), max(last_count + 1, 2), max_faces)
+            selected = sorted(boxes, key=min_dist_to_last)[:keep_n]
+            collapse_branch = 'trim_spike'
 
-        if recent and last_count == 1 and len(selected) > 1:
+        if (
+            not spatially_separated
+            and recent
+            and last_count == 1
+            and len(selected) > 1
+            and now >= multi_person_hold
+            and not _face_boxes_are_spatially_separated(selected, min_gap_factor=classroom_gap)
+        ):
             lcx = last_box[0] + last_box[2] / 2.0
             lcy = last_box[1] + last_box[3] / 2.0
 
@@ -593,10 +753,12 @@ def _apply_temporal_single_person_stabilization(boxes):
 
             best = min(boxes, key=score)
             selected = [best]
+            collapse_branch = 'single_person_collapse'
+        elif last_count >= 2 and len(selected) >= 2:
+            collapse_branch = 'multi_person_maintained'
 
-        # 单框平滑，减少轻微抖动
         smooth_alpha = _calibration.get('smooth_alpha', 0.65)
-        if len(selected) == 1 and recent and last_box is not None:
+        if len(selected) == 1 and recent and last_box is not None and last_count <= 1:
             cx = int(round(last_box[0] * (1 - smooth_alpha) + selected[0][0] * smooth_alpha))
             cy = int(round(last_box[1] * (1 - smooth_alpha) + selected[0][1] * smooth_alpha))
             cw = int(round(last_box[2] * (1 - smooth_alpha) + selected[0][2] * smooth_alpha))
@@ -607,12 +769,240 @@ def _apply_temporal_single_person_stabilization(boxes):
         _track_state['last_count'] = len(selected)
         _track_state['last_box'] = selected[0] if len(selected) == 1 else None
         _track_state['last_boxes'] = selected[:]
+        # region agent log
+        if len(boxes) != len(selected) or collapse_branch != 'none':
+            _debug_log('temporal_face_stabilization', {
+                'inputBoxCount': len(boxes),
+                'outputBoxCount': len(selected),
+                'lastCount': int(last_count),
+                'recent': bool(recent),
+                'collapseBranch': collapse_branch,
+            }, 'H-A')
+        # endregion
         return selected
 
 
 def _center(box):
     x, y, w, h = box
     return (x + w / 2.0, y + h / 2.0)
+
+
+def _face_boxes_are_separated(boxes, min_gap_factor=1.12):
+    """判断多个框是否属于不同位置的独立人脸（而非同一人重复检测）。"""
+    if len(boxes) < 2:
+        return False
+    centers = [_center(b) for b in boxes]
+    sizes = [max(float(b[2]), float(b[3])) for b in boxes]
+    avg_size = sum(sizes) / max(1, len(sizes))
+    max_dist = 0.0
+    for i in range(len(centers)):
+        for j in range(i + 1, len(centers)):
+            d = ((centers[i][0] - centers[j][0]) ** 2 + (centers[i][1] - centers[j][1]) ** 2) ** 0.5
+            max_dist = max(max_dist, d)
+    return max_dist >= avg_size * min_gap_factor
+
+
+def _student_id_str(student):
+    if not student:
+        return ''
+    return str(student.get('id', '') or '')
+
+
+def _spatial_monitor_cell(bbox, image_shape, grid_w=12, grid_h=8):
+    ih, iw = image_shape[:2]
+    x, y, w, h = map(float, bbox)
+    cx = (x + w / 2.0) / max(1.0, float(iw))
+    cy = (y + h / 2.0) / max(1.0, float(ih))
+    gx = int(min(grid_w - 1, max(0, cx * grid_w)))
+    gy = int(min(grid_h - 1, max(0, cy * grid_h)))
+    return gx, gy
+
+
+def _spatial_monitor_keys(bbox, image_shape, grid_w=12, grid_h=8):
+    gx, gy = _spatial_monitor_cell(bbox, image_shape, grid_w=grid_w, grid_h=grid_h)
+    keys = set()
+    for dx in (-1, 0, 1):
+        for dy in (-1, 0, 1):
+            keys.add((gx + dx, gy + dy))
+    return keys
+
+
+def _lookup_spatial_identity(bbox, image_shape, now_ts, exclude_student_ids=None):
+    hold_sec = float(_calibration.get('spatial_identity_hold_sec', 45.0))
+    exclude_student_ids = exclude_student_ids or set()
+    best = None
+    for key in _spatial_monitor_keys(bbox, image_shape):
+        entry = _monitor_spatial_identity.get(key)
+        if not entry:
+            continue
+        if (now_ts - float(entry.get('ts', 0.0))) > hold_sec:
+            continue
+        sid = _student_id_str(entry.get('student'))
+        if sid and sid in exclude_student_ids:
+            continue
+        if best is None or float(entry.get('confidence', 0.0)) > float(best.get('confidence', 0.0)):
+            best = entry
+    if best is None:
+        return None, 0.0
+    return best.get('student'), float(best.get('confidence', 0.0))
+
+
+def _update_spatial_identity(bbox, image_shape, student, confidence, now_ts):
+    if not student:
+        return
+    payload = {
+        'student': student,
+        'confidence': float(confidence),
+        'ts': now_ts,
+    }
+    key = _spatial_monitor_cell(bbox, image_shape)
+    old = _monitor_spatial_identity.get(key)
+    if old is None or float(payload['confidence']) >= float(old.get('confidence', 0.0)) * 0.85:
+        _monitor_spatial_identity[key] = dict(payload)
+
+
+def _bootstrap_track_identity(tr, bbox, image_shape, now_ts, exclude_student_ids=None):
+    if tr is None or image_shape is None:
+        return False
+    if tr.get('identity_cache') is not None:
+        return False
+    state = tr.get('identity_state') or {}
+    if state.get('confirmed') is not None:
+        return False
+    slot_student, slot_conf = _lookup_spatial_identity(
+        bbox, image_shape, now_ts, exclude_student_ids=exclude_student_ids,
+    )
+    if slot_student is None:
+        return False
+    tr['identity_cache'] = {
+        'student': slot_student,
+        'ts': now_ts,
+        'distance': None,
+        'confidence': max(0.12, slot_conf),
+    }
+    tr['identity_state'] = {
+        'confirmed': slot_student,
+        'confirmed_ts': now_ts,
+        'votes': {str(slot_student.get('id', '')): 4},
+    }
+    # region agent log
+    _debug_log('monitor_spatial_identity_bootstrap', {
+        'trackId': tr.get('track_id'),
+        'studentName': slot_student.get('name'),
+        'slotConfidence': round(float(slot_conf), 4),
+    }, 'H-F')
+    # endregion
+    return True
+
+
+def _empty_monitor_result(
+    *,
+    elapsed_ms: float = 0.0,
+    frame_quality: Optional[dict] = None,
+    high_load: bool = False,
+) -> dict:
+    fq = frame_quality or {}
+    return {
+        'faces': [],
+        'totalFaces': 0,
+        'avgAttentionScore': 0,
+        'highAttentionRate': 0,
+        'mediumAttentionRate': 0,
+        'lowAttentionRate': 0,
+        'headDownRate': 0.0,
+        'headUpRate': 0.0,
+        'eyesClosedRate': 0.0,
+        'turningHeadRate': 0.0,
+        'processingTimeMs': round(elapsed_ms, 1),
+        'fpsOptimization': 'high_load' if high_load else 'normal',
+        'skippedFrame': False,
+        'frameQuality': fq,
+        'cameraOccluded': not fq.get('acceptable', True),
+        'attentionClassifier': _attn_cls.get_status(),
+        'behaviorDetector': _beh_det.get_status(),
+    }
+
+
+def _collect_monitor_face_boxes(image_bgr):
+    """优先 YuNet（带置信度与关键点），失败时回退级联/DNN。"""
+    out = []
+    if _use_sface_pipeline():
+        for det in _yunet_detections_for_frame(image_bgr):
+            x, y, wb, hb = det['bbox']
+            out.append({
+                'x': int(x),
+                'y': int(y),
+                'width': int(wb),
+                'height': int(hb),
+                'yunet_confidence': float(det.get('confidence', 0.0)),
+                'has_landmarks': bool(det.get('landmarks')),
+            })
+        if out:
+            return out
+
+    raw = _detect_faces_robust(image_bgr)
+    for (x, y, w, h) in raw:
+        out.append({
+            'x': int(x),
+            'y': int(y),
+            'width': int(w),
+            'height': int(h),
+            'yunet_confidence': None,
+            'has_landmarks': False,
+        })
+    return out
+
+
+def _is_viable_monitor_face(w, h, image_shape, relaxed=False):
+    ih, iw = image_shape[:2]
+    min_px = int(_calibration.get('monitor_min_face_px', 52))
+    min_area = float(_calibration.get('monitor_min_face_area_ratio', 0.01))
+    if relaxed:
+        min_px = max(40, int(min_px * 0.78))
+        min_area = min_area * 0.65
+    area_ratio = float(w * h) / max(1.0, ih * iw)
+    return int(w) >= min_px and int(h) >= min_px and area_ratio >= min_area
+
+
+def _dedupe_same_student_face_results(face_results):
+    """同帧内同一学生只能保留一张脸（置信度最高者）。"""
+    if len(face_results) < 2:
+        return face_results
+    assigned = set()
+    indexed = list(enumerate(face_results))
+    indexed.sort(
+        key=lambda item: (
+            -float(item[1].get('confidence', 0.0)),
+            item[1].get('bbox', [0])[0],
+        )
+    )
+    keep_flags = [True] * len(face_results)
+    for idx, row in indexed:
+        ms = row.get('matched_student')
+        if not ms:
+            continue
+        sid = str(ms.get('id', ''))
+        if not sid:
+            continue
+        if sid in assigned:
+            keep_flags[idx] = False
+            continue
+        assigned.add(sid)
+    out = []
+    for idx, row in enumerate(face_results):
+        if keep_flags[idx]:
+            out.append(row)
+            continue
+        cleared = dict(row)
+        cleared['matched_student'] = None
+        iq = dict(cleared.get('identity_quality') or {})
+        reasons = list(iq.get('reject_reasons') or [])
+        reasons.append('duplicate_student_deduped')
+        iq['reject_reasons'] = reasons
+        cleared['identity_quality'] = iq
+        cleared['identity_match_source'] = 'none'
+        out.append(cleared)
+    return out
 
 
 def _match_track_id(bbox, now_ts):
@@ -622,8 +1012,9 @@ def _match_track_id(bbox, now_ts):
     bx = tuple(map(int, bbox))
     bcx, bcy = _center(bx)
 
+    track_ttl = float(_calibration.get('track_ttl_sec', 8.0))
     for tid, tr in list(tracks.items()):
-        if (now_ts - tr.get('last_seen', 0.0)) > 2.0:
+        if (now_ts - tr.get('last_seen', 0.0)) > track_ttl:
             continue
         tb = tr.get('bbox')
         if not tb:
@@ -638,7 +1029,9 @@ def _match_track_id(bbox, now_ts):
             best_score = score
             best_id = tid
 
-    if best_id is not None and best_score >= 0.33:
+    match_thr = float(_calibration.get('track_match_score', 0.32))
+    if best_id is not None and best_score >= match_thr:
+        tracks[best_id]['last_seen'] = now_ts
         return best_id
 
     tid = _state_tracker['next_id']
@@ -648,8 +1041,36 @@ def _match_track_id(bbox, now_ts):
         'eye_history': [],
         'last_seen': now_ts,
         'identity_cache': None,
+        'track_id': tid,
     }
+    # region agent log
+    _debug_log('monitor_track_created', {
+        'trackId': tid,
+        'bestScore': round(float(best_score), 4),
+        'prevTrackId': best_id,
+    }, 'H-F')
+    # endregion
     return tid
+
+
+def _stabilize_head_state_mode(states):
+    """低头需占缓冲帧多数才输出 head_down，减少抬头偶发误判。"""
+    if not states:
+        return 'looking_forward'
+    down_n = sum(1 for s in states if s == 'head_down')
+    if down_n >= max(2, (len(states) + 1) // 2):
+        return 'head_down'
+    for prefer in (
+        'looking_forward',
+        'head_up',
+        'looking_left',
+        'looking_right',
+        'eyes_closed_both',
+        'eyes_closed_single',
+    ):
+        if prefer in states:
+            return prefer
+    return states[-1]
 
 
 def _monitor_state_mode(state_buf):
@@ -673,8 +1094,8 @@ def _monitor_state_mode(state_buf):
     return states[-1]
 
 
-def _stabilize_face_state(bbox, raw_state, raw_score, raw_eye_status, now_ts):
-    tid = _match_track_id(bbox, now_ts)
+def _stabilize_face_state(bbox, raw_state, raw_score, raw_eye_status, now_ts, track_id=None):
+    tid = int(track_id) if track_id is not None else _match_track_id(bbox, now_ts)
     track = _state_tracker['tracks'][tid]
 
     old_bbox = track.get('bbox', tuple(map(int, bbox)))
@@ -704,7 +1125,11 @@ def _stabilize_face_state(bbox, raw_state, raw_score, raw_eye_status, now_ts):
     stb.append(raw_state)
 
     agg_score = sum(sb) / max(1, len(sb))
-    agg_state = _monitor_state_mode(stb)
+    agg_state, state_locked = stabilize_head_state_mode(
+        list(stb),
+        track.get('state_locked'),
+    )
+    track['state_locked'] = state_locked
 
     eye_history = track.get('eye_history', [])
     eye_history.append(raw_eye_status)
@@ -808,135 +1233,124 @@ def _update_classroom_stats_window(frame_rates, now_ts):
     }
 
 
-def _init_yolov10():
-    global _yolo_model, _yolo_ready, _yolo_names
-    if _yolo_ready and _yolo_model is not None:
-        return True
-    try:
-        from ultralytics import YOLO
-    except Exception as e:
-        logger.warning(f"[YOLOv10] ultralytics not available: {e}")
-        _yolo_ready = False
-        return False
-
-    root = project_root()
+def _pose_weight_candidates() -> list:
+    """YOLO11n-pose 权重查找顺序（本地 models/ → Ultralytics 自动下载）。"""
+    name = str(getattr(Config, 'VISION_POSE_MODEL', DEFAULT_POSE_WEIGHT) or DEFAULT_POSE_WEIGHT).strip()
     back = backend_dir()
-    candidates = [
-        os.path.join(root, 'models', 'yolov10n.pt'),
-        os.path.join(back, 'models', 'yolov10n.pt'),
-        'yolov10n.pt',
+    root = project_root()
+    raw = [
+        os.path.join(back, 'models', name),
+        os.path.join(root, 'models', name),
+        name,
+        # 迁移期兼容旧权重
+        os.path.join(back, 'models', 'yolov8n-pose.pt'),
+        'yolov8n-pose.pt',
     ]
-    for weight in candidates:
-        try:
-            model_path = weight
-            if os.path.exists(weight):
-                import shutil
-                import tempfile
-                tmp_model = os.path.join(tempfile.gettempdir(), 'yolov10n_runtime.pt')
-                shutil.copy2(weight, tmp_model)
-                model_path = tmp_model
-            _yolo_model = YOLO(model_path)
-            _yolo_names = getattr(_yolo_model, 'names', {}) or {}
-            _yolo_ready = True
-            logger.info(f"[YOLOv10] initialized with weights: {model_path}")
-            return True
-        except Exception as e:
-            logger.warning(f"[YOLOv10] failed to load {weight}: {e}")
-            continue
-    _yolo_ready = False
-    logger.warning("[YOLOv10] initialization failed; fallback to face-only mode")
-    return False
-
-
-def _analyze_scene_with_yolo(image_bgr):
-    if not _init_yolov10():
-        return {'ready': False, 'persons': [], 'objects': []}
-    try:
-        common_kw = dict(
-            source=image_bgr,
-            imgsz=int(Config.VISION_YOLO_IMGSZ),
-            conf=float(Config.VISION_YOLO_CONF),
-            iou=float(Config.VISION_YOLO_IOU),
-            verbose=False,
-        )
-        preds = None
-        if bool(getattr(Config, 'VISION_YOLO_USE_TRACK', True)):
-            try:
-                preds = _yolo_model.track(persist=True, **common_kw)
-            except Exception as e:
-                logger.debug('[YOLO] track() fallback to predict(): %s', e)
-        if preds is None:
-            preds = _yolo_model.predict(**common_kw)
-        if not preds:
-            return {'ready': True, 'persons': [], 'objects': []}
-        result = preds[0]
-        boxes = result.boxes
-        if boxes is None:
-            return {'ready': True, 'persons': [], 'objects': []}
-
-        persons = []
-        objects = []
-        xyxy = boxes.xyxy.cpu().numpy()
-        confs = boxes.conf.cpu().numpy()
-        clses = boxes.cls.cpu().numpy().astype(int)
-        track_ids = None
-        try:
-            if hasattr(boxes, 'id') and boxes.id is not None:
-                track_ids = boxes.id.cpu().numpy().astype(int)
-        except Exception:
-            track_ids = None
-        for i in range(len(xyxy)):
-            x1, y1, x2, y2 = xyxy[i]
-            conf = float(confs[i])
-            cls = int(clses[i])
-            name = str(_yolo_names.get(cls, cls))
-            w = max(0, int(x2 - x1))
-            h = max(0, int(y2 - y1))
-            if w <= 0 or h <= 0:
-                continue
-            box = [int(x1), int(y1), w, h]
-            item = {'bbox': box, 'confidence': conf, 'class': name}
-            if track_ids is not None and i < len(track_ids):
-                tid = int(track_ids[i])
-                if tid >= 0:
-                    item['person_track_id'] = tid
-            if name == 'person':
-                persons.append(item)
-            else:
-                objects.append(item)
-        return {'ready': True, 'persons': persons, 'objects': objects}
-    except Exception as e:
-        logger.warning(f"[YOLOv10] inference failed: {e}")
-        return {'ready': bool(_yolo_ready), 'persons': [], 'objects': []}
+    seen = set()
+    out = []
+    for item in raw:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
 
 
 def _init_pose_model():
-    global _pose_model, _pose_ready
+    """加载 YOLO11n-pose（人体框 + 17 关键点，替代原 YOLOv10 + YOLOv8-pose 双路）。"""
+    global _pose_model, _pose_ready, _pose_model_path
     if _pose_ready and _pose_model is not None:
         return True
     try:
         from ultralytics import YOLO
-        _pose_model = YOLO('yolov8n-pose.pt')
-        _pose_ready = True
-        logger.info("[Pose] initialized with yolov8n-pose.pt")
-        return True
     except Exception as e:
-        logger.warning(f"[Pose] initialization failed: {e}")
+        logger.warning('[YOLO11-Pose] ultralytics 不可用: %s', e)
         _pose_ready = False
         return False
 
+    import shutil
+    import tempfile
 
-def _analyze_pose_keypoints(image_bgr):
+    prev_offline = os.environ.get('YOLO_OFFLINE')
+    for weight in _pose_weight_candidates():
+        try:
+            model_path = weight
+            if os.path.isfile(weight):
+                size = os.path.getsize(weight)
+                if size < 5_000_000:
+                    logger.warning('[YOLO11-Pose] 权重过小，跳过: %s (%d bytes)', weight, size)
+                    continue
+                os.environ['YOLO_OFFLINE'] = 'true'
+                tmp_model = os.path.join(
+                    tempfile.gettempdir(),
+                    f'pose_runtime_{os.path.basename(weight)}',
+                )
+                shutil.copy2(weight, tmp_model)
+                model_path = tmp_model
+            _pose_model = YOLO(model_path)
+            _pose_ready = True
+            _pose_model_path = weight if os.path.isfile(weight) else str(model_path)
+            logger.info('[YOLO11-Pose] 已加载权重: %s', _pose_model_path)
+            return True
+        except Exception as e:
+            logger.warning('[YOLO11-Pose] 加载失败 %s: %s', weight, e)
+            continue
+
+    _pose_ready = False
+    _pose_model_path = None
+    if prev_offline is None:
+        os.environ.pop('YOLO_OFFLINE', None)
+    else:
+        os.environ['YOLO_OFFLINE'] = prev_offline
+    logger.warning('[YOLO11-Pose] 初始化失败，监控将仅使用人脸启发式')
+    return False
+
+
+def get_pose_model_status() -> dict:
+    """供健康检查 / 调试：姿态模型就绪状态。"""
+    return {
+        'pose_ready': bool(_pose_ready),
+        'pose_model_path': _pose_model_path,
+        'pose_model': str(getattr(Config, 'VISION_POSE_MODEL', DEFAULT_POSE_WEIGHT)),
+    }
+
+
+def _analyze_pose_keypoints(
+    image_bgr,
+    imgsz: Optional[int] = None,
+    conf: Optional[float] = None,
+    iou: Optional[float] = None,
+    use_track: Optional[bool] = None,
+):
+    """
+    单路推理：人体检测框 + COCO 17 关键点 + 可选 ByteTrack 跟踪 ID。
+    返回 persons 列表，每项含 bbox / keypoints / pose_confidence / person_track_id。
+    """
     if not _init_pose_model():
         return {'ready': False, 'persons': []}
     try:
-        preds = _pose_model.predict(
-            source=image_bgr,
-            imgsz=int(Config.VISION_POSE_IMGSZ),
-            conf=float(Config.VISION_POSE_CONF),
-            iou=float(Config.VISION_POSE_IOU),
-            verbose=False
+        infer_imgsz = int(imgsz if imgsz is not None else Config.VISION_POSE_IMGSZ)
+        infer_conf = float(conf if conf is not None else Config.VISION_POSE_CONF)
+        infer_iou = float(iou if iou is not None else Config.VISION_POSE_IOU)
+        do_track = (
+            bool(use_track)
+            if use_track is not None
+            else bool(getattr(Config, 'VISION_POSE_USE_TRACK', True))
         )
+        common_kw = dict(
+            source=image_bgr,
+            imgsz=infer_imgsz,
+            conf=infer_conf,
+            iou=infer_iou,
+            verbose=False,
+        )
+        preds = None
+        if do_track:
+            try:
+                preds = _pose_model.track(persist=True, **common_kw)
+            except Exception as e:
+                logger.debug('[YOLO11-Pose] track() 回退 predict(): %s', e)
+        if preds is None:
+            preds = _pose_model.predict(**common_kw)
         if not preds:
             return {'ready': True, 'persons': []}
         result = preds[0]
@@ -945,54 +1359,54 @@ def _analyze_pose_keypoints(image_bgr):
 
         xyxy = result.boxes.xyxy.cpu().numpy()
         confs = result.boxes.conf.cpu().numpy()
-        kxy = result.keypoints.xy.cpu().numpy()  # [n, 17, 2]
+        kxy = result.keypoints.xy.cpu().numpy()
         kconf = None
         try:
             if getattr(result.keypoints, 'conf', None) is not None:
                 kconf = result.keypoints.conf.cpu().numpy()
         except Exception:
             kconf = None
+        track_ids = None
+        try:
+            if hasattr(result.boxes, 'id') and result.boxes.id is not None:
+                track_ids = result.boxes.id.cpu().numpy().astype(int)
+        except Exception:
+            track_ids = None
+
         out = []
         for i in range(len(xyxy)):
             x1, y1, x2, y2 = xyxy[i]
             box = [int(x1), int(y1), max(1, int(x2 - x1)), max(1, int(y2 - y1))]
             pts = kxy[i].tolist() if i < len(kxy) else []
-            out.append({
+            item = {
                 'bbox': box,
                 'confidence': float(confs[i]),
                 'keypoints': pts,
-                'keypoint_confidences': kconf[i].tolist() if kconf is not None and i < len(kconf) else []
-            })
+                'keypoint_confidences': (
+                    kconf[i].tolist() if kconf is not None and i < len(kconf) else []
+                ),
+                'pose_confidence': float(confs[i]),
+            }
+            if track_ids is not None and i < len(track_ids):
+                tid = int(track_ids[i])
+                if tid >= 0:
+                    item['person_track_id'] = tid
+            out.append(item)
         return {'ready': True, 'persons': out}
     except Exception as e:
-        logger.warning(f"[Pose] inference failed: {e}")
+        logger.warning('[YOLO11-Pose] 推理失败: %s', e)
         return {'ready': bool(_pose_ready), 'persons': []}
 
 
-def _merge_person_pose(persons, pose_persons):
-    if not persons:
-        return []
-    merged = []
-    for p in persons:
-        best_pose = None
-        best_iou = 0.0
-        for pp in pose_persons:
-            ov = iou(tuple(p['bbox']), tuple(pp['bbox']))
-            if ov > best_iou:
-                best_iou = ov
-                best_pose = pp
-        item = dict(p)
-        min_iou = float(getattr(Config, 'VISION_POSE_PERSON_MATCH_MIN_IOU', 0.25))
-        if best_pose is not None and best_iou >= min_iou:
-            item['keypoints'] = best_pose.get('keypoints', [])
-            item['keypoint_confidences'] = best_pose.get('keypoint_confidences', [])
-            item['pose_confidence'] = best_pose.get('confidence', 0.0)
-        else:
-            item['keypoints'] = []
-            item['keypoint_confidences'] = []
-            item['pose_confidence'] = 0.0
-        merged.append(item)
-    return merged
+def _face_rel_y_in_person(face_bbox, person_bbox) -> Optional[float]:
+    """人脸中心在人体框内的纵向相对位置 0=顶 1=底；低头看桌时通常偏大。"""
+    if not person_bbox:
+        return None
+    fx, fy, fw, fh = face_bbox
+    px, py, pw, ph = person_bbox
+    if ph <= 0:
+        return None
+    return (fy + fh / 2.0 - py) / float(ph)
 
 
 def _pose_behavior_flags(person_bbox, keypoints, keypoint_confidences=None, pose_confidence=0.0):
@@ -1049,19 +1463,39 @@ def _pose_behavior_flags(person_bbox, keypoints, keypoint_confidences=None, pose
 
     sh_y = (ls[1] + rs[1]) / 2.0
     sh_x = (ls[0] + rs[0]) / 2.0
+    sh_w = max(abs(rs[0] - ls[0]), 35.0)
     wrist_offset = float(getattr(Config, 'VISION_HAND_RAISE_WRIST_OFFSET_PX', 16.0))
     left_raise = bool(lw is not None and lw[1] < sh_y - wrist_offset)
     right_raise = bool(rw is not None and rw[1] < sh_y - wrist_offset)
     hand_raised = left_raise or right_raise
-    head_down = bool(nose is not None and nose[1] > sh_y + 10)
+    nose_below_px = float(getattr(Config, 'HEAD_POSE_NOSE_BELOW_SHOULDER_PX', 18.0))
+    nose_ratio = float(getattr(Config, 'HEAD_NOSE_BELOW_SHOULDER_RATIO', 0.10))
+    nose_thr = max(nose_below_px, sh_w * nose_ratio)
+    head_down = bool(nose is not None and nose[1] > sh_y + nose_thr)
     head_up = bool(nose is not None and nose[1] < sh_y - 18)
-    turning = bool(nose is not None and abs(nose[0] - sh_x) > 28)
+    turn_ratio = float(getattr(Config, 'HEAD_TURN_NOSE_OFFSET_RATIO', 0.28))
+    turn_px = max(12.0, sh_w * turn_ratio)
+    turning = bool(nose is not None and abs(nose[0] - sh_x) > turn_px)
+
+    trunk_bow = False
+    if nose is not None and len(keypoints) > 12:
+        lh = keypoints[11] if _is_valid(11) else None
+        rh = keypoints[12] if _is_valid(12) else None
+        if lh is not None and rh is not None:
+            hip_y = (lh[1] + rh[1]) / 2.0
+            torso_h = hip_y - sh_y
+            if torso_h > sh_w * 0.35:
+                bow_ratio = (nose[1] - sh_y) / torso_h
+                bow_min = float(getattr(Config, 'HEAD_TRUNK_BOW_RATIO_MIN', 0.32))
+                trunk_bow = bow_min <= bow_ratio <= 0.88
+
     pose_reliable = bool((lw is not None or rw is not None) and ls is not None and rs is not None)
     return {
         'handRaised': bool(hand_raised),
-        'headDownPose': bool(head_down),
+        'headDownPose': bool(head_down or trunk_bow),
         'headUpPose': bool(head_up),
         'turningHeadPose': bool(turning),
+        'trunkBowPose': bool(trunk_bow),
         'poseReliable': pose_reliable,
     }
 
@@ -1086,7 +1520,12 @@ def _find_person_for_face(face_bbox, persons):
             continue
         if center_ratio > max_center_dist_ratio:
             continue
+        min_iou = float(getattr(Config, 'VISION_POSE_FACE_PERSON_MIN_IOU', 0.12))
+        if not contains and overlap < min_iou:
+            continue
         score = overlap * 0.8 + max(0.0, 1.0 - center_ratio) * 0.2
+        if contains:
+            score += 0.08
         if score > best_score:
             best_score = score
             best = p
@@ -1298,9 +1737,10 @@ def _stabilize_identity_for_track(track_id, candidate_student, candidate_confide
                 vote_weight = 2 if candidate_confidence >= 0.2 else (1 if candidate_confidence >= vote_conf_gate else 0)
             if vote_weight > 0:
                 votes[sid] = votes.get(sid, 0) + vote_weight
-    # decay old votes slowly
+    # decay old votes slowly（监控帧率较低时避免几帧内丢票导致姓名闪烁）
+    vote_decay = float(_calibration.get('identity_vote_decay', 0.05))
     for sid in list(votes.keys()):
-        votes[sid] = max(0, votes[sid] - 0.2)
+        votes[sid] = max(0, votes[sid] - vote_decay)
         if votes[sid] <= 0:
             votes.pop(sid, None)
     state['votes'] = votes
@@ -1364,7 +1804,20 @@ def _stabilize_identity_for_track(track_id, candidate_student, candidate_confide
             _student_spatial_anchor[sid] = (cx, cy)
         else:
             _student_spatial_anchor[sid] = (old[0] * 0.86 + cx * 0.14, old[1] * 0.86 + cy * 0.14)
-    out_student = confirmed if confirmed is not None else candidate_student
+    if confirmed is None and candidate_student is not None:
+        out_student = candidate_student
+    elif confirmed is not None:
+        if candidate_student is None:
+            out_student = confirmed
+        else:
+            cand_sid = str(candidate_student.get('id', ''))
+            cur_sid = str(confirmed.get('id', ''))
+            if cand_sid == cur_sid or float(candidate_confidence) >= vote_conf_gate:
+                out_student = candidate_student
+            else:
+                out_student = confirmed
+    else:
+        out_student = None
     return out_student
 
 
@@ -1442,7 +1895,21 @@ def _apply_startup_calibration_profile():
     logger.info(f"[Calib] startup profile={profile}, distance={distance_m}m, fov={fov_deg}deg")
 
 
-def _update_behavior_context(track_id, state, face_bbox, person_bbox, image_bgr, now_ts, pose_flags=None):
+def _update_behavior_context(
+    track_id,
+    state,
+    face_bbox,
+    person_bbox,
+    image_bgr,
+    now_ts,
+    pose_flags=None,
+    *,
+    keypoints=None,
+    pitch_deg=None,
+    aspect_ratio=None,
+    face_rel_y_in_person=None,
+    eye_closed=False,
+):
     tracks = _state_tracker['tracks']
     tr = tracks.get(track_id)
     if tr is None:
@@ -1450,9 +1917,11 @@ def _update_behavior_context(track_id, state, face_bbox, person_bbox, image_bgr,
             'behavior': 'normal',
             'headDownDurationSec': 0.0,
             'writingActive': False,
+            'writingConfirmed': False,
             'handRaised': False,
             'sleepingOnDesk': False,
-            'concentrationTag': 'medium'
+            'concentrationTag': 'medium',
+            'writingInfo': {},
         }
     if 'behavior' not in tr:
         tr['behavior'] = {
@@ -1465,6 +1934,8 @@ def _update_behavior_context(track_id, state, face_bbox, person_bbox, image_bgr,
             'hand_raise_true_streak': 0,
             'hand_raise_false_streak': 0,
             'hand_raise_latched': False,
+            'writing_streak_sec': 0.0,
+            'writing_last_ts': None,
         }
     b = tr['behavior']
     b['last_seen'] = now_ts
@@ -1494,6 +1965,7 @@ def _update_behavior_context(track_id, state, face_bbox, person_bbox, image_bgr,
     b['writing_ema'] = b.get('writing_ema', 0.0) * 0.72 + write_motion * 0.28
     b['upper_motion_ema'] = b.get('upper_motion_ema', 0.0) * 0.75 + upper_motion * 0.25
 
+    # 仅当最终状态为低头时累计时长（抬头/正视立即清零）
     if state == 'head_down':
         if b.get('down_start') is None:
             b['down_start'] = now_ts
@@ -1501,20 +1973,39 @@ def _update_behavior_context(track_id, state, face_bbox, person_bbox, image_bgr,
         b['down_start'] = None
 
     down_duration = (now_ts - b['down_start']) if b.get('down_start') is not None else 0.0
-    writing_active = b['writing_ema'] >= 0.038
+    desk_motion_active = b['writing_ema'] >= float(getattr(Config, 'WRITING_DESK_MOTION_EMA_MIN', 0.038))
     motion_threshold = float(getattr(Config, 'VISION_HAND_RAISE_MOTION_EMA_THRESHOLD', 0.06))
     pose_flags = pose_flags or {}
+    beh_detect = pose_flags.get('behaviorDetect') or {}
     # Keep motion branch available when pose is temporarily unavailable under load.
     hand_raised_motion = (state in ('head_up', 'looking_forward')) and (b['upper_motion_ema'] >= motion_threshold)
 
     fx, fy, fw, fh = face_bbox
     rel_face_h = fh / float(max(1, ph))
     rel_face_y = (fy + fh / 2.0 - py) / float(max(1, ph))
-    sleeping_on_desk = (state == 'head_down' and rel_face_h < 0.24 and rel_face_y > 0.6 and not writing_active)
-    if pose_flags.get('headDownPose', False) and not writing_active and rel_face_y > 0.56:
+    sleeping_on_desk = (
+        state == 'head_down'
+        and rel_face_h < 0.24
+        and rel_face_y > 0.6
+        and not desk_motion_active
+        and bool(pose_flags.get('headDownPose'))
+    )
+    if beh_detect.get('sleepDetect'):
+        sleeping_on_desk = True
+    if (
+        pose_flags.get('headDownPose', False)
+        and pose_flags.get('poseReliable')
+        and not desk_motion_active
+        and rel_face_y > 0.56
+    ):
         sleeping_on_desk = True
 
-    hand_raised_raw = bool(hand_raised_motion or pose_flags.get('handRaised', False))
+    det_hr = float((pose_flags.get('behaviorDetect') or {}).get('hand_raise_score', 0.0))
+    hand_raised_raw = hand_raise_frame_evidence(
+        pose_flags=pose_flags,
+        upper_motion_raised=hand_raised_motion,
+        det_hand_score=det_hr,
+    )
     confirm_frames = max(1, int(getattr(Config, 'VISION_HAND_RAISE_CONFIRM_FRAMES', 2)))
     release_frames = max(1, int(getattr(Config, 'VISION_HAND_RAISE_RELEASE_FRAMES', 2)))
     if hand_raised_raw:
@@ -1529,6 +2020,52 @@ def _update_behavior_context(track_id, state, face_bbox, person_bbox, image_bgr,
         b['hand_raise_latched'] = False
     hand_raised = bool(b.get('hand_raise_latched', False))
 
+    person_bbox_tuple = tuple(map(int, person_bbox)) if person_bbox is not None else tuple(map(int, face_bbox))
+    writing_last = b.get('writing_last_ts')
+    w_dt = 0.0
+    if writing_last is not None and now_ts > writing_last:
+        w_dt = min(0.5, now_ts - writing_last)
+    b['writing_last_ts'] = now_ts
+
+    frame_eval = evaluate_writing_frame(
+        track_id,
+        keypoints or [],
+        person_bbox_tuple,
+        pitch_deg=pitch_deg,
+        pose_flags=pose_flags,
+        aspect_ratio=aspect_ratio,
+        face_rel_y_in_person=face_rel_y_in_person,
+        hand_raised=hand_raised,
+        eye_closed=eye_closed,
+        write_motion_ema=float(b.get('writing_ema', 0.0)),
+        detection_flags=beh_detect,
+    )
+    if frame_eval.get('writing_frame_active'):
+        b['writing_streak_sec'] = float(b.get('writing_streak_sec', 0.0)) + w_dt
+    else:
+        b['writing_streak_sec'] = 0.0
+
+    writing_confirmed = confirm_writing(
+        track_id,
+        float(b.get('writing_streak_sec', 0.0)),
+        frame_eval,
+    )
+    writing_active = bool(writing_confirmed)
+    if not bool(getattr(Config, 'BEHAVIOR_REQUIRE_PEN_FOR_WRITING', True)):
+        writing_active = bool(
+            writing_confirmed
+            or (
+                b['writing_ema'] >= float(getattr(Config, 'WRITING_DESK_MOTION_EMA_MIN', 0.038))
+                and frame_eval.get('head_down_mild')
+            )
+        )
+
+    writing_info = {
+        **frame_eval,
+        'writing_streak_sec': round(float(b.get('writing_streak_sec', 0.0)), 2),
+        'writing_confirmed': writing_confirmed,
+    }
+
     if down_duration >= 30.0:
         if sleeping_on_desk and not writing_active:
             concentration_tag = 'low'
@@ -1540,17 +2077,19 @@ def _update_behavior_context(track_id, state, face_bbox, person_bbox, image_bgr,
             concentration_tag = 'medium'
             behavior = 'long_head_down_reading'
     else:
-        concentration_tag = 'high' if writing_active else ('medium' if state != 'head_down' else 'low')
+        concentration_tag = 'high' if writing_active else ('medium' if state == 'head_down' else 'high')
         behavior = 'normal'
 
     return {
         'behavior': behavior,
         'headDownDurationSec': round(down_duration, 1),
         'writingActive': bool(writing_active),
+        'writingConfirmed': bool(writing_confirmed),
         'handRaised': bool(hand_raised),
         'sleepingOnDesk': bool(sleeping_on_desk),
         'concentrationTag': concentration_tag,
-        'poseFlags': pose_flags
+        'poseFlags': pose_flags,
+        'writingInfo': writing_info,
     }
 
 
@@ -1943,8 +2482,18 @@ def extract_face_features_with_meta(image_data: str) -> dict:
     if image is None:
         return {'ok': False, 'error': 'decode_failed'}
 
+    enroll_boxes = _collect_enrollment_face_boxes(image)
+    if len(enroll_boxes) > 1:
+        return {
+            'ok': False,
+            'error': 'multi_face_in_photo',
+            'faceCount': len(enroll_boxes),
+            'hint': '照片中检测到多张人脸，请使用仅包含该学生一人的照片进行录入',
+        }
+
     if _use_sface_pipeline():
-        meta = _enrollment_extract_sface(image, _detect_faces_enrollment_robust(image))
+        face_bbox = _pick_best_enrollment_face_box(image, enroll_boxes)
+        meta = _enrollment_extract_sface(image, face_bbox)
         if meta is not None and meta.get('features'):
             return meta
         result, _ = _sface_extract_from_image_data(image_data)
@@ -2088,26 +2637,22 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
     frame_start = time.perf_counter()
 
     process_frame_for_monitoring.last_frame_time = time.perf_counter()
+    last_proc_ms = float(getattr(process_frame_for_monitoring, 'last_processing_ms', 0.0) or 0.0)
 
     cpu_percent, memory_percent = _get_system_load()
 
     high_load = (cpu_percent > Config.VISION_HIGH_LOAD_CPU_THRESHOLD or
-                 memory_percent > Config.VISION_HIGH_LOAD_MEMORY_THRESHOLD)
+                 memory_percent > Config.VISION_HIGH_LOAD_MEMORY_THRESHOLD
+                 or last_proc_ms >= 1800.0)
     medium_load = (cpu_percent > Config.VISION_MEDIUM_LOAD_CPU_THRESHOLD or
                    memory_percent > Config.VISION_MEDIUM_LOAD_MEMORY_THRESHOLD)
 
-    yolo_imgsz = Config.VISION_YOLO_IMGSZ
-    yolo_conf = Config.VISION_YOLO_CONF
-    pose_imgsz = Config.VISION_POSE_IMGSZ
-    pose_conf = Config.VISION_POSE_CONF
+    pose_imgsz = int(Config.VISION_POSE_IMGSZ)
+    pose_conf = float(Config.VISION_POSE_CONF)
     if high_load:
-        yolo_conf = 0.35
-        yolo_imgsz = 640
         pose_conf = 0.35
         pose_imgsz = 640
     elif medium_load:
-        yolo_conf = 0.25
-        yolo_imgsz = 800
         pose_conf = 0.25
         pose_imgsz = 800
 
@@ -2131,6 +2676,20 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
 
     _clear_yunet_frame_cache()
 
+    frame_quality = {'acceptable': True, 'reason': 'ok', 'metrics': {}}
+    if bool(getattr(Config, 'MONITOR_FRAME_QUALITY_ENABLED', True)):
+        frame_quality = assess_monitor_frame(image)
+    if not frame_quality.get('acceptable', True):
+        reason = str(frame_quality.get('reason', 'invalid'))
+        logger.info('[Monitor] 跳过无效帧: %s metrics=%s', reason, frame_quality.get('metrics'))
+        process_frame_for_monitoring.last_nonempty_ts = 0.0
+        process_frame_for_monitoring.last_result = _empty_monitor_result(
+            elapsed_ms=(time.perf_counter() - frame_start) * 1000,
+            frame_quality=frame_quality,
+            high_load=high_load,
+        )
+        return process_frame_for_monitoring.last_result
+
     if not _init_cascades():
         logger.warning("[Monitor] 级联分类器未初始化，尝试重新初始化...")
         if not _init_cascades():
@@ -2144,35 +2703,83 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
                 **default_stats
             }
 
-    # 性能优化：根据负载动态决定是否使用YOLO和姿态估计
-    scene_info = {'ready': False, 'persons': [], 'objects': []}
-    pose_info = {'ready': False, 'persons': []}
+    # 方案 A：YOLO11n-pose 单路（人体框 + 关键点）；高负载时跳过以保帧率
     scene_persons = []
+    pose_info = {'ready': False, 'persons': []}
+
+    behavior_det_frame = {'ready': False, 'detections': []}
+    if not high_load and _beh_det.is_enabled():
+        behavior_det_frame = _beh_det.detect_frame(image, high_load=high_load)
 
     if not high_load:
-        # 仅在非高负载时使用YOLO进行人体检测
-        scene_info = _analyze_scene_with_yolo(image)
+        pose_info = _analyze_pose_keypoints(
+            image,
+            imgsz=pose_imgsz,
+            conf=pose_conf,
+            iou=float(Config.VISION_POSE_IOU),
+        )
+        if pose_info.get('ready'):
+            scene_persons = pose_info.get('persons', [])
 
-    if not high_load and not medium_load:
-        # 仅在负载较低时使用姿态估计
-        pose_info = _analyze_pose_keypoints(image)
+    face_candidates = _collect_monitor_face_boxes(image)
+    faces_raw_tuples = [
+        (c['x'], c['y'], c['width'], c['height']) for c in face_candidates
+    ]
+    faces_stabilized = _apply_temporal_single_person_stabilization(faces_raw_tuples)
+    # region agent log
+    _debug_log('monitor_face_detection_counts', {
+        'detectedCount': len(face_candidates),
+        'afterStabilizationCount': len(faces_stabilized),
+        'imageW': int(image.shape[1]),
+        'imageH': int(image.shape[0]),
+    }, 'H-A')
+    # endregion
 
-    if scene_info.get('ready') and pose_info.get('ready'):
-        scene_persons = _merge_person_pose(scene_info.get('persons', []), pose_info.get('persons', []))
-
-    # 人脸检测始终启用，但根据负载调整参数
-    faces_raw = _detect_faces_robust(image)
-    faces_raw = _apply_temporal_single_person_stabilization(faces_raw)
-
-    logger.info(f"[Monitor] 检测到 {len(faces_raw)} 个人脸区域，图像尺寸: {image.shape[1]}x{image.shape[0]}")
+    logger.info(
+        '[Monitor] 候选人脸 %d（稳定后 %d），图像 %dx%d',
+        len(face_candidates),
+        len(faces_stabilized),
+        image.shape[1],
+        image.shape[0],
+    )
 
     faces = []
-    for (x, y, w, h) in faces_raw:
-        confidence = min(0.95, 0.7 + (w * h) / (image.shape[0] * image.shape[1]) * 5)
+    multi_face_scene = len(faces_stabilized) >= 2
+    for (x, y, w, h) in faces_stabilized:
+        if not _is_viable_monitor_face(w, h, image.shape, relaxed=multi_face_scene):
+            continue
+        best_cand = None
+        best_ov = 0.0
+        for cand in face_candidates:
+            ov = iou((x, y, w, h), (cand['x'], cand['y'], cand['width'], cand['height']))
+            if ov > best_ov:
+                best_ov = ov
+                best_cand = cand
+        yunet_c = best_cand.get('yunet_confidence') if best_cand else None
+        has_lm = bool(best_cand.get('has_landmarks')) if best_cand else False
+        check = validate_face_detection(
+            image,
+            (x, y, w, h),
+            yunet_confidence=yunet_c,
+            has_landmarks=has_lm,
+        )
+        if not check.get('valid'):
+            continue
+        if yunet_c is not None:
+            confidence = float(yunet_c)
+        else:
+            confidence = min(0.75, 0.45 + (w * h) / (image.shape[0] * image.shape[1]) * 4)
         faces.append({
             'x': int(x), 'y': int(y), 'width': int(w), 'height': int(h),
-            'confidence': round(confidence, 4)
+            'confidence': round(confidence, 4),
         })
+    # region agent log
+    if len(faces_stabilized) != len(faces):
+        _debug_log('monitor_face_quality_filter', {
+            'beforeCount': len(faces_stabilized),
+            'afterCount': len(faces),
+        }, 'H-G')
+    # endregion
     
     known_features_list = []
     known_students_info = []
@@ -2214,14 +2821,23 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
     _debug_log('monitor_students_templates_ready', {
         'studentsDataCount': len(students_data or []),
         'knownFeaturesCount': len(known_features_list),
+        'knownStudentNames': [s.get('name', '') for s in known_students_info],
         'knownStudentInfoCount': len(known_students_info),
         'reidBankCount': len(_student_reid_bank),
         'spatialAnchorCount': len(_student_spatial_anchor),
-    }, 'H1')
+    }, 'H-E')
     
     results = []
     total_attention = 0
     high_count = medium_count = low_count = 0
+    frame_assigned_indices = set()
+    frame_assigned_student_ids = set()
+    monitor_match_threshold = None
+    if len(known_features_list) > 1:
+        monitor_match_threshold = min(
+            0.58,
+            _recognition_threshold_for_dim(Config.FACE_EMBEDDING_DIMENSION) + 0.14,
+        )
     
     now_ts = time.perf_counter()
     frame_no = int(getattr(process_frame_for_monitoring, 'frame_no', 0)) + 1
@@ -2230,13 +2846,29 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
     # 开监控前 3s：每帧都做身份识别，尽快显示姓名
     if fast_boot:
         recog_stride = max(1, int(getattr(Config, 'FACE_MONITOR_RECOG_STRIDE_BOOTSTRAP', 1)))
+    elif len(faces) >= 2:
+        recog_stride = 1
     elif high_load:
         recog_stride = 4
     elif medium_load:
         recog_stride = 3
     else:
         recog_stride = 2
-    for face_box in faces:
+    faces = sorted(faces, key=lambda f: int(f.get('x', 0)))
+    face_bboxes_pre = [
+        (int(f['x']), int(f['y']), int(f['width']), int(f['height'])) for f in faces
+    ]
+    match_thr = float(_calibration.get('track_match_score', 0.32))
+    face_to_tid, _state_tracker['next_id'] = assign_tracks_exclusive(
+        face_bboxes_pre,
+        _state_tracker['tracks'],
+        int(_state_tracker['next_id']),
+        now_ts,
+        track_ttl_sec=float(_calibration.get('track_ttl_sec', 8.0)),
+        match_thr=match_thr,
+    )
+
+    for face_idx, face_box in enumerate(faces):
         x, y, w, h = face_box['x'], face_box['y'], face_box['width'], face_box['height']
         pad_w = int(w * 0.2)
         pad_h = int(h * 0.2)
@@ -2266,80 +2898,388 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
         if face_area_ratio < float(_calibration.get('min_face_area_ratio', 0.0045)):
             identity_reject_reasons.append('small_face')
         
-        attention_result = analyze_attention_state(
-            face_region, image, face_box, cascade_eye=_cascade_eye
+        preset_track_id = face_to_tid.get(face_idx)
+        person_match_early = _find_person_for_face((x, y, w, h), scene_persons)
+        _kp_early = person_match_early.get('keypoints', []) if person_match_early else []
+        pitch_deg, yaw_deg, _roll_deg = estimate_head_pose_degrees(_kp_early)
+        pose_flags = _pose_behavior_flags(
+            person_match_early['bbox'] if person_match_early else (x, y, w, h),
+            _kp_early,
+            keypoint_confidences=person_match_early.get('keypoint_confidences', []) if person_match_early else [],
+            pose_confidence=person_match_early.get('pose_confidence', 0.0) if person_match_early else 0.0,
         )
+        person_bbox_early = tuple(person_match_early['bbox']) if person_match_early else None
+        if person_bbox_early and not face_center_inside_person(
+            (x, y, w, h),
+            person_bbox_early,
+            min_iou=float(getattr(Config, 'VISION_POSE_FACE_PERSON_MIN_IOU', 0.12)),
+        ):
+            person_match_early = None
+            person_bbox_early = None
+        det_person_bbox = person_bbox_early if person_bbox_early else (x, y, w, h)
+        det_flags = _beh_det.match_detections_to_person(
+            det_person_bbox,
+            behavior_det_frame.get('detections', []),
+            face_bbox=(x, y, w, h),
+        )
+        pose_flags = _beh_det.merge_into_pose_flags(pose_flags, det_flags)
+        if det_flags.get('headDownDetect'):
+            pose_flags['headDownDetect'] = True
+        face_rel_y = _face_rel_y_in_person(
+            (x, y, w, h),
+            tuple(person_match_early['bbox']) if person_match_early else None,
+        )
+
+        attention_result = analyze_attention_state(
+            face_region,
+            image,
+            face_box,
+            cascade_eye=_cascade_eye,
+            pitch_deg=pitch_deg,
+            yaw_deg=yaw_deg,
+            pose_flags=pose_flags,
+            face_rel_y_in_person=face_rel_y,
+        )
+        pose_flags['eyesNotDetectable'] = bool(attention_result.get('eyesNotDetectable'))
+        pose_flags['eyesObscured'] = bool(
+            attention_result.get('eyesObscured')
+            or (attention_result.get('details') or {}).get('eyesObscured')
+        )
+        aspect_ratio = attention_result.get('aspectRatio')
+        geo_head_down_raw = infer_head_down_from_face_geometry(
+            aspect_ratio=aspect_ratio,
+            pitch_deg=pitch_deg,
+            face_rel_y_in_person=face_rel_y,
+            face_bbox=(x, y, w, h),
+            image_shape=image.shape[:2],
+        )
+        geo_head_down = apply_pose_first_head_down_gate(
+            bool(geo_head_down_raw),
+            pitch_deg=pitch_deg,
+            pose_flags=pose_flags,
+        )
+        pose_flags['geoHeadDown'] = geo_head_down
+        pose_flags['faceBbox'] = (x, y, w, h)
+        pose_flags['imageShape'] = image.shape[:2]
+
         raw_state = attention_result['state']
         attention_score = attention_result['attentionScore']
+        if geo_head_down:
+            raw_state = 'head_down'
+            cap_hd = float(getattr(Config, 'HEAD_POSE_SCORE_HEAD_DOWN', 6.2))
+            attention_score = min(float(attention_score), cap_hd)
+
+        raw_state = reconcile_head_state(
+            raw_state,
+            pitch_deg=pitch_deg,
+            pose_flags=pose_flags,
+            aspect_ratio=aspect_ratio,
+            face_rel_y_in_person=face_rel_y,
+        )
         stable = _stabilize_face_state(
             (x, y, w, h),
             raw_state,
             attention_score,
             attention_result.get('eyeStatus', 'open'),
-            now_ts
+            now_ts,
+            track_id=preset_track_id,
         )
         sx, sy, sw, sh = stable['bbox']
         state = stable['state']
         attention_score = stable['attention_score']
-        person_match = _find_person_for_face((sx, sy, sw, sh), scene_persons)
-        pose_flags = _pose_behavior_flags(
-            person_match['bbox'] if person_match else (sx, sy, sw, sh),
-            person_match.get('keypoints', []) if person_match else [],
-            keypoint_confidences=person_match.get('keypoint_confidences', []) if person_match else [],
-            pose_confidence=person_match.get('pose_confidence', 0.0) if person_match else 0.0,
-        )
-        behavior_ctx = _update_behavior_context(
+        person_match = person_match_early or _find_person_for_face((sx, sy, sw, sh), scene_persons)
+        prelim_ctx = _update_behavior_context(
             stable.get('track_id'),
-            raw_state,
+            state,
             (sx, sy, sw, sh),
             person_match['bbox'] if person_match else None,
             image,
             now_ts,
-            pose_flags=pose_flags
+            pose_flags=pose_flags,
+            keypoints=_kp_early,
+            pitch_deg=pitch_deg,
+            aspect_ratio=aspect_ratio,
+            face_rel_y_in_person=face_rel_y,
+            eye_closed=(attention_result.get('eyeStatus') == 'both_closed'),
         )
 
         attention_source = 'heuristic'
         behavior_cls = None
         behavior_cls_conf = None
         track_id = stable.get('track_id')
+        tr_behavior = _state_tracker['tracks'].get(track_id) if track_id is not None else None
         if track_id is not None and _attn_cls.is_enabled():
             person_bbox_tuple = tuple(person_match['bbox']) if person_match else None
+            if person_bbox_tuple and not face_center_inside_person(
+                (sx, sy, sw, sh),
+                person_bbox_tuple,
+                min_iou=float(getattr(Config, 'VISION_POSE_FACE_PERSON_MIN_IOU', 0.12)),
+            ):
+                person_bbox_tuple = None
             cls_result = _attn_cls.classify_track_roi(
                 image,
                 int(track_id),
                 (sx, sy, sw, sh),
                 person_bbox_tuple,
                 now_ts,
-                writing_active=bool(behavior_ctx.get('writingActive')),
-                sleeping_on_desk=bool(behavior_ctx.get('sleepingOnDesk')),
-                hand_raised=bool(behavior_ctx.get('handRaised')),
+                writing_active=bool(prelim_ctx.get('writingActive')),
+                sleeping_on_desk=bool(prelim_ctx.get('sleepingOnDesk')),
+                hand_raised=bool(prelim_ctx.get('handRaised')),
                 high_load=high_load,
                 frame_no=frame_no,
             )
             if cls_result:
-                blend = float(getattr(Config, 'ATTENTION_CLS_BLEND_WEIGHT', 1.0))
-                blend = max(0.0, min(1.0, blend))
+                blend = classifier_blend_weight(
+                    float(getattr(Config, 'ATTENTION_CLS_BLEND_WEIGHT', 1.0)),
+                    pose_flags=pose_flags,
+                    geo_head_down=geo_head_down,
+                    head_down_state=(state == 'head_down'),
+                )
                 cls_score = float(cls_result['attention_score'])
                 attention_score = round(
                     blend * cls_score + (1.0 - blend) * float(attention_score),
                     2,
                 )
-                if blend >= 0.5:
+                if blend >= 0.5 and not (geo_head_down or state == 'head_down'):
                     state = cls_result.get('state_type', state)
                 behavior_cls = cls_result.get('behavior_cls')
+                if geo_head_down or state == 'head_down':
+                    if behavior_cls in (None, '认真听课', '其他行为'):
+                        behavior_cls = '低头不看黑板'
+                    state = 'head_down'
                 behavior_cls_conf = cls_result.get('behavior_cls_conf')
                 attention_source = cls_result.get('attention_source', 'classifier')
 
-        if attention_score >= 7.0:
-            level = 'high'
+        prev_state = state
+        state = reconcile_head_state(
+            state,
+            behavior_cls=behavior_cls,
+            pitch_deg=pitch_deg,
+            pose_flags=pose_flags,
+            aspect_ratio=aspect_ratio,
+            face_rel_y_in_person=face_rel_y,
+        )
+        chat_evidence = chat_side_frame_evidence(
+            behavior_cls=behavior_cls,
+            state_type=state,
+            yaw_deg=yaw_deg,
+            pose_flags=pose_flags,
+            det_flags=det_flags,
+        )
+        if chat_evidence:
+            state = resolve_chat_state_from_evidence(
+                yaw_deg=yaw_deg,
+                chat_evidence=True,
+                current_state=state,
+            )
+            if behavior_cls in (None, '认真听课', '其他行为'):
+                behavior_cls = '左右聊天'
+                if behavior_cls_conf is None:
+                    behavior_cls_conf = 0.72
+        elif behavior_cls == '左右聊天' and not chat_evidence:
+            behavior_cls = '其他行为'
+        if state == 'looking_forward' and prev_state == 'head_down':
+            attention_score = max(
+                float(attention_score),
+                float(getattr(Config, 'HEAD_POSE_SCORE_FORWARD', 9.0)) * 0.92,
+            )
+
+        stable_eye = stable.get('eye_status', attention_result.get('eyeStatus', 'open'))
+        if not geo_head_down and state != 'head_down':
+            attention_score = apply_eye_status_adjustment(attention_score, stable_eye)
+        elif geo_head_down or state == 'head_down':
+            cap_hd = float(getattr(Config, 'ATTENTION_SCORE_CAP_HEAD_DOWN', 6.4))
+            attention_score = min(float(attention_score), cap_hd)
+
+        _kp = person_match.get('keypoints', []) if person_match else _kp_early
+
+        behavior_ctx = _update_behavior_context(
+            stable.get('track_id'),
+            state,
+            (sx, sy, sw, sh),
+            person_match['bbox'] if person_match else None,
+            image,
+            now_ts,
+            pose_flags=pose_flags,
+            keypoints=_kp,
+            pitch_deg=pitch_deg,
+            aspect_ratio=aspect_ratio,
+            face_rel_y_in_person=face_rel_y,
+            eye_closed=(stable_eye == 'both_closed'),
+        )
+
+        writing_confirmed = bool(behavior_ctx.get('writingConfirmed'))
+        writing_info = behavior_ctx.get('writingInfo') or {}
+
+        eyes_not_detectable = bool(attention_result.get('eyesNotDetectable'))
+
+        head_down_evidence = head_down_timer_evidence(
+            pitch_deg=pitch_deg,
+            pose_flags=pose_flags,
+            aspect_ratio=aspect_ratio,
+            face_rel_y_in_person=face_rel_y,
+            eyes_not_detectable=eyes_not_detectable,
+            eyes_obscured=bool(pose_flags.get('eyesObscured')),
+            face_bbox=(sx, sy, sw, sh),
+            image_shape=image.shape[:2],
+            geo_head_down=geo_head_down,
+        )
+        chat_side_now = chat_side_frame_evidence(
+            behavior_cls=behavior_cls,
+            state_type=state,
+            yaw_deg=yaw_deg,
+            pose_flags=pose_flags,
+            det_flags=det_flags,
+        )
+        phone_frame = phone_near_person(pose_flags)
+        if bool(getattr(Config, 'BEHAVIOR_REQUIRE_PHONE_FOR_PHONE', True)) and not phone_frame:
+            phone_frame = False
+        head_xy = None
+        if _kp and len(_kp) > 0:
+            try:
+                head_xy = (float(_kp[0][0]), float(_kp[0][1]))
+            except (TypeError, ValueError, IndexError):
+                head_xy = None
+
+        timer_info = update_behavior_timers(
+            stable.get('track_id'),
+            now_ts,
+            head_down=head_down_evidence and not writing_confirmed,
+            eye_closed=(stable_eye == 'both_closed'),
+            chat_side=chat_side_now and not writing_confirmed and not behavior_ctx.get('handRaised'),
+            phone_use=phone_frame and not writing_confirmed and not behavior_ctx.get('handRaised'),
+            head_xy=head_xy,
+        )
+        phone_use_confirmed = bool(timer_info.get('phone_use_confirmed'))
+
+        base_score_for_breakdown = round(float(attention_score), 2)
+
+        if timer_info.get('long_eye_closed'):
+            attention_score = min(
+                float(attention_score),
+                float(getattr(Config, 'ATTENTION_EYE_CLOSED_CAP', 3.5)),
+            )
+        if (
+            timer_info.get('chat_side_confirmed')
+            or behavior_cls == '左右聊天'
+            or state in ('looking_left', 'looking_right')
+        ) and not writing_confirmed:
+            chat_penalty = abs(float(getattr(Config, 'ATTENTION_ALPHA_CHAT', -2.2))) * 0.55
+            attention_score = max(0.0, float(attention_score) - chat_penalty)
+        if phone_use_confirmed and not writing_confirmed:
+            cap_phone = float(getattr(Config, 'ATTENTION_SCORE_CAP_PHONE', 4.5))
+            attention_score = min(float(attention_score), cap_phone)
+            if behavior_cls in (None, '认真听课', '其他行为'):
+                behavior_cls = '玩手机'
+        if timer_info.get('stillness_confirmed') and not writing_confirmed:
+            attention_score = min(
+                float(attention_score),
+                float(getattr(Config, 'MEDIUM_ATTENTION_MIN', 3.5)) + 0.5,
+            )
+        if behavior_ctx.get('handRaised'):
+            attention_score = min(
+                10.0,
+                float(attention_score) + float(getattr(Config, 'ATTENTION_BOOST_HAND_RAISE', 0.5)),
+            )
+        if writing_confirmed:
+            attention_score = max(
+                float(attention_score),
+                float(getattr(Config, 'WRITING_SCORE_FLOOR', 7.0)),
+            )
+
+        pre_level = attention_level_from_score(attention_score)
+        coherent = harmonize_monitor_output(
+            state_type=state,
+            attention_score=attention_score,
+            attention_level=pre_level,
+            behavior_cls=behavior_cls,
+            behavior_cls_conf=behavior_cls_conf,
+            pitch_deg=pitch_deg,
+            pose_flags={
+                **pose_flags,
+                'faceBbox': (sx, sy, sw, sh),
+                'imageShape': image.shape[:2],
+                'geoHeadDown': geo_head_down or head_down_evidence,
+            },
+            aspect_ratio=aspect_ratio,
+            face_rel_y_in_person=face_rel_y,
+            writing_confirmed=writing_confirmed,
+            long_head_down=bool(timer_info.get('long_head_down')),
+            long_eye_closed=bool(timer_info.get('long_eye_closed')),
+            chat_side_confirmed=bool(timer_info.get('chat_side_confirmed')),
+            phone_use_confirmed=phone_use_confirmed,
+            stillness_confirmed=bool(timer_info.get('stillness_confirmed')),
+        )
+        state = coherent['state_type']
+        attention_score = coherent['attention_score']
+        level = coherent['attention_level']
+        behavior_cls = coherent['behavior_cls']
+        posture_type = coherent['posture_type']
+        head_orientation = coherent['head_orientation']
+
+        if tr_behavior is not None:
+            switch_ratio = float(getattr(Config, 'VISION_BEHAVIOR_SWITCH_RATIO', 0.55))
+            behavior_cls, behavior_cls_conf = stabilize_behavior_label(
+                tr_behavior,
+                behavior_cls,
+                behavior_cls_conf,
+                switch_ratio=switch_ratio,
+            )
+            locked_state = tr_behavior.get('state_locked')
+            if behavior_cls == '左右聊天' and locked_state in ('looking_forward', 'head_up', None):
+                side = resolve_side_state_from_yaw(yaw_deg)
+                if side:
+                    state = side
+                    tr_behavior['state_locked'] = side
+            elif behavior_cls == '低头不看黑板' or geo_head_down or state == 'head_down':
+                state = 'head_down'
+                tr_behavior['state_locked'] = 'head_down'
+                head_orientation = '低头'
+                if behavior_cls in (None, '认真听课', '其他行为'):
+                    behavior_cls = '低头不看黑板'
+            elif state in ('head_down',) or raw_state == 'head_down' or geo_head_down:
+                if behavior_cls is None:
+                    behavior_cls = '低头不看黑板'
+                head_orientation = '低头'
+
+        primary_reason = resolve_primary_reason(
+            writing_confirmed=writing_confirmed,
+            hand_raised=bool(behavior_ctx.get('handRaised')),
+            long_head_down=bool(timer_info.get('long_head_down')),
+            long_eye_closed=bool(timer_info.get('long_eye_closed')),
+            chat_side_confirmed=bool(timer_info.get('chat_side_confirmed')),
+            phone_use_confirmed=phone_use_confirmed,
+            stillness_confirmed=bool(timer_info.get('stillness_confirmed')),
+            head_orientation=head_orientation,
+            behavior_cls=behavior_cls,
+        )
+        score_breakdown = build_score_breakdown(
+            base_score=base_score_for_breakdown,
+            final_score=attention_score,
+            attention_level=level,
+            primary_reason=primary_reason,
+            writing_confirmed=writing_confirmed,
+            hand_raised=bool(behavior_ctx.get('handRaised')),
+            long_head_down=bool(timer_info.get('long_head_down')),
+            long_eye_closed=bool(timer_info.get('long_eye_closed')),
+            chat_side_confirmed=bool(timer_info.get('chat_side_confirmed')),
+            phone_use_confirmed=phone_use_confirmed,
+            stillness_confirmed=bool(timer_info.get('stillness_confirmed')),
+            eye_status=stable_eye,
+            head_orientation=head_orientation,
+            behavior_cls=behavior_cls,
+            attention_source=attention_source,
+            timer_info=timer_info,
+            writing_info=writing_info,
+        )
+
+        if level == 'high':
             high_count += 1
-        elif attention_score >= 4.0:
-            level = 'medium'
+        elif level == 'medium':
             medium_count += 1
         else:
-            level = 'low'
             low_count += 1
-        
+
         total_attention += attention_score
         
         student_info = None
@@ -2370,10 +3310,16 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
             if do_full_recognition:
                 recog_roi = image[ry1:ry2, rx1:rx2]
                 current_features = extract_face_features_from_roi(recog_roi, image, (x, y, w, h))
-                recog_result = recognize_face_from_features(current_features, known_features_list)
+                recog_result = recognize_face_from_features(
+                    current_features,
+                    known_features_list,
+                    exclude_indices=frame_assigned_indices,
+                    distance_threshold=monitor_match_threshold,
+                )
 
                 if recog_result.get('matched') and recog_result.get('matchIndex', -1) >= 0:
                     mi = recog_result['matchIndex']
+                    frame_assigned_indices.add(mi)
                     if mi < len(known_students_info):
                         candidate_student = known_students_info[mi]
                         candidate_conf = float(recog_result.get('confidence', 0.0))
@@ -2381,7 +3327,8 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
                         live_gate = float(_calibration.get('live_face_conf_gate', 0.18))
                         if fast_boot:
                             live_gate = min(live_gate, 0.12)
-                        if tr is not None and candidate_conf >= live_gate:
+                        live_gate = min(live_gate, float(_calibration.get('min_match_confidence', 0.06)))
+                        if tr is not None:
                             tr['identity_cache'] = {
                                 'student': candidate_student,
                                 'ts': now_ts,
@@ -2398,40 +3345,89 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
                 _debug_log('monitor_face_recognition_attempt', {
                     'frameNo': frame_no,
                     'trackId': track_id,
+                    'bbox': [int(x), int(y), int(w), int(h)],
                     'allowIdentityMatch': bool(allow_identity_match),
                     'doFullRecognition': bool(do_full_recognition),
+                    'faceBlur': round(float(face_blur), 2),
+                    'faceAreaRatio': round(float(face_area_ratio), 6),
                     'faceMatched': bool(recog_result.get('matched')),
                     'matchIndex': int(recog_result.get('matchIndex', -1)),
+                    'matchedName': (
+                        known_students_info[recog_result['matchIndex']].get('name')
+                        if recog_result.get('matched') and 0 <= recog_result.get('matchIndex', -1) < len(known_students_info)
+                        else None
+                    ),
+                    'rejectReason': recog_result.get('rejectReason'),
                     'distance': recog_result.get('distance'),
                     'distanceMargin': recog_result.get('distanceMargin'),
                     'confidence': recog_result.get('confidence'),
-                }, 'H2')
+                }, 'H-B')
 
         if track_id is not None:
             tr = _state_tracker['tracks'].get(track_id)
+            if tr is not None:
+                tr['track_id'] = track_id
+                _bootstrap_track_identity(
+                    tr, (sx, sy, sw, sh), image.shape, now_ts,
+                    exclude_student_ids=frame_assigned_student_ids,
+                )
             cache = tr.get('identity_cache') if tr else None
             cache_keep_sec = float(_calibration.get('cache_keep_sec', 4.5))
             if candidate_student is None and cache and (now_ts - cache.get('ts', 0.0)) <= cache_keep_sec:
-                candidate_student = cache.get('student')
-                candidate_conf = max(candidate_conf, float(cache.get('confidence', 0.0)))
+                cached_student = cache.get('student')
+                cached_sid = _student_id_str(cached_student)
+                if cached_student and cached_sid not in frame_assigned_student_ids:
+                    candidate_student = cached_student
+                    candidate_conf = max(candidate_conf, float(cache.get('confidence', 0.0)))
             if candidate_student is None and person_match is not None:
                 reid_vec = _extract_reid_embedding(image, person_match['bbox'])
                 reid_hit = _match_student_by_reid(reid_vec)
                 if reid_hit:
                     sid = str(reid_hit['studentId'])
-                    reid_id = sid
-                    for info in known_students_info:
-                        if str(info.get('id')) == sid:
-                            candidate_student = info
-                            candidate_conf = max(candidate_conf, float(reid_hit.get('similarity', 0.0)) * 0.6)
-                            break
-                    if candidate_student is not None and tr is not None:
+                    if sid not in frame_assigned_student_ids:
+                        reid_id = sid
+                        for info in known_students_info:
+                            if str(info.get('id')) == sid:
+                                candidate_student = info
+                                candidate_conf = max(candidate_conf, float(reid_hit.get('similarity', 0.0)) * 0.6)
+                                break
+                        if candidate_student is not None and tr is not None:
+                            tr['identity_cache'] = {
+                                'student': candidate_student,
+                                'ts': now_ts,
+                                'distance': None,
+                                'confidence': min(0.92, reid_hit['similarity']),
+                            }
+            if candidate_student is None:
+                slot_stu, slot_conf = _lookup_spatial_identity(
+                    (sx, sy, sw, sh), image.shape, now_ts,
+                    exclude_student_ids=frame_assigned_student_ids,
+                )
+                if slot_stu is not None:
+                    candidate_student = slot_stu
+                    candidate_conf = max(candidate_conf, slot_conf)
+                    if tr is not None and tr.get('identity_cache') is None:
                         tr['identity_cache'] = {
-                            'student': candidate_student,
+                            'student': slot_stu,
                             'ts': now_ts,
                             'distance': None,
-                            'confidence': min(0.92, reid_hit['similarity']),
+                            'confidence': max(0.12, slot_conf),
                         }
+            cand_sid = _student_id_str(candidate_student)
+            if candidate_student is not None and cand_sid in frame_assigned_student_ids:
+                identity_reject_reasons.append('duplicate_student_in_frame')
+                # region agent log
+                _debug_log('monitor_duplicate_student_blocked', {
+                    'frameNo': frame_no,
+                    'trackId': track_id,
+                    'blockedStudentId': cand_sid,
+                    'blockedStudentName': candidate_student.get('name'),
+                    'assignedStudentIds': sorted(frame_assigned_student_ids),
+                    'source': 'pre_stabilize_candidate',
+                }, 'H-H')
+                # endregion
+                candidate_student = None
+                candidate_conf = 0.0
             if (
                 int(_calibration.get('face_reid_consistency_required', 1)) == 1
                 and face_recog_id is not None
@@ -2469,7 +3465,30 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
                 image_shape=image.shape,
                 current_state=raw_state
             )
+            final_sid = _student_id_str(student_info)
+            if student_info is not None and final_sid in frame_assigned_student_ids:
+                identity_reject_reasons.append('duplicate_confirmed_in_frame')
+                # region agent log
+                _debug_log('monitor_duplicate_student_blocked', {
+                    'frameNo': frame_no,
+                    'trackId': track_id,
+                    'blockedStudentId': final_sid,
+                    'blockedStudentName': student_info.get('name'),
+                    'assignedStudentIds': sorted(frame_assigned_student_ids),
+                    'source': 'post_stabilize_confirmed',
+                }, 'H-H')
+                # endregion
+                student_info = None
             is_registered = student_info is not None
+            if student_info is not None:
+                frame_assigned_student_ids.add(final_sid)
+                _update_spatial_identity(
+                    (sx, sy, sw, sh),
+                    image.shape,
+                    student_info,
+                    max(candidate_conf, float(_calibration.get('min_match_confidence', 0.06))),
+                    now_ts,
+                )
         else:
             student_info = candidate_student
             is_registered = student_info is not None
@@ -2478,8 +3497,10 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
         _debug_log('monitor_face_identity_decision', {
             'frameNo': frame_no,
             'trackId': track_id,
+            'bbox': [int(sx), int(sy), int(sw), int(sh)],
             'allowIdentityMatch': bool(allow_identity_match),
             'isRegistered': bool(is_registered),
+            'matchedName': student_info.get('name') if student_info else None,
             'hasMatchedStudent': bool(student_info is not None),
             'faceBlur': round(float(face_blur), 2),
             'faceAreaRatio': round(float(face_area_ratio), 6),
@@ -2487,13 +3508,19 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
             'reidId': reid_id,
             'candidateConf': round(float(candidate_conf), 4),
             'rejectReasons': identity_reject_reasons,
-        }, 'H4')
+            'assignedStudentIds': sorted(frame_assigned_student_ids),
+        }, 'H-C')
         
         if is_registered and student_info:
+            sid_raw = student_info.get('id')
+            try:
+                sid_val = int(sid_raw)
+            except (TypeError, ValueError):
+                sid_val = sid_raw
             matched_student = {
-                'id': student_info['id'],
+                'id': sid_val,
                 'name': student_info['name'],
-                'student_number': student_info['student_number']
+                'student_number': student_info['student_number'],
             }
         else:
             matched_student = None
@@ -2510,34 +3537,8 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
             else:
                 identity_match_source = 'cache'
 
-        expression_map = {
-            'looking_forward': 'neutral',
-            'looking_left': 'neutral',
-            'looking_right': 'neutral',
-            'head_down': 'sad',
-            'head_up': 'neutral',
-            'eyes_closed_both': 'sleepy',
-            'eyes_closed_single': 'sleepy',
-            'talking': 'happy',
-        }
-        posture_map = {
-            'looking_forward': 'sitting_upright',
-            'looking_left': 'turning_head',
-            'looking_right': 'turning_head',
-            'head_down': 'slouching',
-            'head_up': 'leaning_back',
-            'eyes_closed_both': 'sitting_upright',
-            'eyes_closed_single': 'sitting_upright',
-            'talking': 'sitting_upright',
-        }
-        if behavior_cls and attention_source.startswith('classifier'):
-            expression_type = _attn_cls.CLASS_TO_EXPRESSION.get(behavior_cls, expression_map.get(state, 'neutral'))
-            posture_type = _attn_cls.CLASS_TO_POSTURE.get(behavior_cls, posture_map.get(state, 'sitting_upright'))
-        else:
-            expression_type = expression_map.get(state, 'neutral')
-            posture_type = posture_map.get(state, 'sitting_upright')
+        expression_type = expression_type_from_eye_status(stable_eye)
 
-        _kp = person_match.get('keypoints', []) if person_match else []
         _pitch, _yaw, _roll = estimate_head_pose_degrees(_kp)
 
         results.append({
@@ -2546,11 +3547,24 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
             'attention_score': round(attention_score, 2),
             'attention_level': level,
             'state_type': state,
-            'eye_status': stable.get('eye_status', attention_result.get('eyeStatus', 'open')),
+            'eye_status': stable_eye,
             'eye_count': attention_result.get('eyeCount', 0),
+            'ear_avg': attention_result.get('details', {}).get('earAvg'),
+            'ear_source': attention_result.get('details', {}).get('earSource'),
             'track_id': stable.get('track_id'),
             'expression_type': expression_type,
             'posture_type': posture_type,
+            'head_orientation': head_orientation,
+            'primary_reason': primary_reason,
+            'score_breakdown': score_breakdown,
+            'behavior_timers': timer_info,
+            'writing_confirmed': writing_confirmed,
+            'phone_use_confirmed': phone_use_confirmed,
+            'pen_near': bool((pose_flags.get('behaviorDetect') or {}).get('penNear')),
+            'phone_near': bool((pose_flags.get('behaviorDetect') or {}).get('phoneDetect')),
+            'pose_reliable': bool(pose_flags.get('poseReliable')),
+            'behavior_detections': det_flags.get('matched', []),
+            'behavior_detect': pose_flags.get('behaviorDetect'),
             'behavior_cls': behavior_cls,
             'behavior_cls_conf': behavior_cls_conf,
             'attention_source': attention_source,
@@ -2572,6 +3586,9 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
         })
     
     _attn_cls.prune_stale_fusion_buffers(now_ts)
+    prune_stale_timers(now_ts)
+
+    results = _dedupe_same_student_face_results(results)
 
     total = len(results) if results else 1
     elapsed_ms = (time.perf_counter() - frame_start) * 1000
@@ -2590,12 +3607,39 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
         'eyesClosedRate': frame_rates['eyes_closed_rate'],
         'turningHeadRate': frame_rates['turning_head_rate'],
         'processingTimeMs': round(elapsed_ms, 1),
-        'fpsOptimization': 'normal',
+        'fpsOptimization': 'high_load' if high_load else 'normal',
         'skippedFrame': False,
         'attentionClassifier': _attn_cls.get_status(),
+        'behaviorDetector': _beh_det.get_status(),
+        'frameQuality': frame_quality,
+        'cameraOccluded': False,
     }
 
-    # 缓存结果用于可能的帧跳过
+    if results:
+        process_frame_for_monitoring.last_nonempty_ts = now_ts
+        process_frame_for_monitoring.last_result = result.copy()
+    else:
+        hold_sec = float(getattr(Config, 'MONITOR_RESULT_HOLD_SEC', 1.2))
+        last = getattr(process_frame_for_monitoring, 'last_result', None)
+        last_nonempty_ts = float(getattr(process_frame_for_monitoring, 'last_nonempty_ts', 0.0))
+        last_fq = (last or {}).get('frameQuality') or {}
+        last_was_ok = last_fq.get('acceptable', True) and not (last or {}).get('cameraOccluded')
+        if (
+            last
+            and last_was_ok
+            and last.get('faces')
+            and (now_ts - last_nonempty_ts) <= hold_sec
+        ):
+            held = dict(last)
+            held['processingTimeMs'] = round(elapsed_ms, 1)
+            held['skippedFrame'] = True
+            held['heldFromPrevious'] = True
+            held['frameQuality'] = frame_quality
+            held['cameraOccluded'] = False
+            process_frame_for_monitoring.last_processing_ms = float(elapsed_ms)
+            return held
+
+    process_frame_for_monitoring.last_processing_ms = float(elapsed_ms)
     process_frame_for_monitoring.last_result = result.copy()
 
     return result
@@ -2614,12 +3658,20 @@ def _recognition_threshold_for_dim(feature_dim: int) -> float:
     return cfg_thr if cfg_thr >= 0.50 else 0.85
 
 
-def recognize_face_from_features(current_features, known_features_list: list) -> dict:
+def recognize_face_from_features(
+    current_features,
+    known_features_list: list,
+    exclude_indices=None,
+    distance_threshold: Optional[float] = None,
+) -> dict:
     """
     使用已提取的人脸特征向量进行比对（不再触发级联检测）。
     对 L2 归一化向量使用余弦距离，比欧氏距离更稳定。
     多模板取最佳匹配，加权质量分数。
+    exclude_indices: 本帧已占用的 gallery 下标，避免多人同时匹配到同一人。
+    distance_threshold: 监控场景可略放宽距离阈值。
     """
+    excluded = set(exclude_indices or [])
     if current_features is None:
         return {'matched': False, 'error': '未检测到人脸'}
 
@@ -2649,6 +3701,8 @@ def recognize_face_from_features(current_features, known_features_list: list) ->
     second_sim = -1.0
 
     for idx, known in enumerate(known_features_list):
+        if idx in excluded:
+            continue
         template_vectors, quality_weights = _parse_registered_templates(known)
         if len(template_vectors) == 0:
             continue
@@ -2683,7 +3737,11 @@ def recognize_face_from_features(current_features, known_features_list: list) ->
         else 1.0
     )
 
-    threshold = _recognition_threshold_for_dim(feat_dim)
+    threshold = (
+        float(distance_threshold)
+        if distance_threshold is not None
+        else _recognition_threshold_for_dim(feat_dim)
+    )
     gallery_size = max(1, len(known_features_list))
     small_gallery_size = int(getattr(Config, 'FACE_RECOGNITION_SMALL_GALLERY_SIZE', 8))
     is_small_gallery = gallery_size <= max(1, small_gallery_size)
@@ -2733,6 +3791,14 @@ def recognize_face_from_features(current_features, known_features_list: list) ->
     elif best_match >= 0 and best_distance < threshold * 0.68:
         matched = True
         reject_reason = None
+    elif (
+        best_match >= 0
+        and is_small_gallery
+        and margin >= max(min_margin, 0.08)
+        and best_distance < threshold * 1.15
+    ):
+        matched = True
+        reject_reason = None
 
     if matched:
         confidence = round(max(0, (threshold - best_distance) / threshold), 4)
@@ -2745,11 +3811,16 @@ def recognize_face_from_features(current_features, known_features_list: list) ->
             'minConfidence': round(float(min_confidence), 6),
             'matchedByDistanceMargin': bool(matched_by_distance_margin),
             'confidenceBeforeGate': float(confidence),
-        }, 'H5')
+        }, 'H-B')
         if confidence < min_confidence:
-            matched = False
-            confidence = 0.0
-            reject_reason = 'low_confidence'
+            strong_margin = margin >= max(min_margin * 2.0, 0.08)
+            strong_gap = distance_gap >= 0.06
+            if strong_margin or strong_gap:
+                confidence = round(max(min_confidence, min(0.42, margin * 0.85)), 4)
+            else:
+                matched = False
+                confidence = 0.0
+                reject_reason = 'low_confidence'
     else:
         confidence = 0.0
         if best_distance >= threshold:
@@ -2767,7 +3838,7 @@ def recognize_face_from_features(current_features, known_features_list: list) ->
             'minConfidence': round(float(min_confidence), 6),
             'matchedByDistanceMargin': bool(matched_by_distance_margin),
             'rejectReason': reject_reason,
-        }, 'H5')
+        }, 'H-B')
     return {
         'matched': matched,
         'matchIndex': best_match if matched else -1,
@@ -2783,9 +3854,13 @@ def recognize_face_from_features(current_features, known_features_list: list) ->
 def get_performance_stats():
     svc = _get_embedding_service()
     sface_ready = bool(svc and svc.is_ready())
+    pose_status = get_pose_model_status()
     return {
         'cascade_initialized': _init_status,
-        'yolo_ready': _yolo_ready,
+        'pose_ready': pose_status.get('pose_ready', False),
+        'yolo_ready': pose_status.get('pose_ready', False),  # 兼容旧字段
+        'pose_model': pose_status.get('pose_model'),
+        'pose_model_path': pose_status.get('pose_model_path'),
         'sface_ready': sface_ready,
         'face_pipeline': 'yunet_sface' if sface_ready else 'lbp_legacy',
         'status': 'ready' if (_init_status or sface_ready) else 'not_initialized'
