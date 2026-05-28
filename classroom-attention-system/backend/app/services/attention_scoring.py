@@ -119,10 +119,18 @@ def apply_eye_status_adjustment(score: float, eye_status: Optional[str]) -> floa
     return round(max(0.0, min(10.0, s)), 2)
 
 
+def attention_thresholds() -> Dict[str, float]:
+    """全系统统一阈值（监控分档、SQL 统计、API）。"""
+    return {
+        'high_min': float(getattr(Config, 'HIGH_ATTENTION_MIN', 6.5)),
+        'medium_min': float(getattr(Config, 'MEDIUM_ATTENTION_MIN', 3.5)),
+    }
+
+
 def attention_level_from_score(score: float) -> str:
     """高/中/低分档，阈值来自 Config。"""
-    high_min = float(getattr(Config, 'HIGH_ATTENTION_MIN', 6.5))
-    medium_min = float(getattr(Config, 'MEDIUM_ATTENTION_MIN', 3.5))
+    t = attention_thresholds()
+    high_min, medium_min = t['high_min'], t['medium_min']
     if score >= high_min:
         return 'high'
     if score >= medium_min:
@@ -130,11 +138,10 @@ def attention_level_from_score(score: float) -> str:
     return 'low'
 
 
-def attention_thresholds() -> Dict[str, float]:
-    return {
-        'high_min': float(getattr(Config, 'HIGH_ATTENTION_MIN', 7.0)),
-        'medium_min': float(getattr(Config, 'MEDIUM_ATTENTION_MIN', 4.0)),
-    }
+def finalize_attention(score: float) -> Tuple[float, str]:
+    """对外展示分数与等级必须成对一致。"""
+    s = round(max(0.0, min(10.0, float(score))), 2)
+    return s, attention_level_from_score(s)
 
 
 def sql_count_high(score_column: str) -> str:

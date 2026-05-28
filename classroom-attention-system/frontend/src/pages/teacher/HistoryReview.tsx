@@ -54,8 +54,11 @@ const STATE_TYPE_MAP: Record<string, string> = {
   looking_forward: '正视前方',
   looking_left: '向左看',
   looking_right: '向右看',
+  head_up: '抬头',
   head_down: '低头',
   eyes_closed: '闭眼',
+  eyes_closed_both: '双眼闭合',
+  eyes_closed_single: '单眼闭合',
   frowning: '皱眉',
   mouth_open: '张嘴',
   low_light: '光线不足',
@@ -65,8 +68,11 @@ const STATE_COLOR_MAP: Record<string, string> = {
   looking_forward: '#52c41a',
   looking_left: '#faad14',
   looking_right: '#faad14',
+  head_up: '#1890ff',
   head_down: '#f5222d',
   eyes_closed: '#f5222d',
+  eyes_closed_both: '#f5222d',
+  eyes_closed_single: '#ff7875',
   frowning: '#ff7a45',
   mouth_open: '#13c2c2',
   low_light: '#999999',
@@ -144,8 +150,16 @@ const HistoryReview = () => {
   };
 
   const getStateDistribution = (session: SessionData) => {
+    if (session.stateDistribution && session.stateDistribution.length > 0) {
+      return session.stateDistribution.map((item) => ({
+        name: STATE_TYPE_MAP[item.stateType] || item.stateType,
+        value: item.count,
+        color: STATE_COLOR_MAP[item.stateType] || '#999',
+      }));
+    }
+
     if (!session.timeline || session.timeline.length === 0) return [];
-    
+
     const stateMap: Record<string, number> = {};
     session.timeline.forEach((item) => {
       const state = item.state_type || 'unknown';
@@ -237,7 +251,14 @@ const HistoryReview = () => {
     return (
       <Row gutter={16}>
         <Col span={16}>
-          <Card title={`${selectedSession.classroomName} - 状态时间线`}>
+          <Card
+            title={`${selectedSession.classroomName} - 状态时间线`}
+            extra={
+              <Tag color="blue">
+                {selectedSession.windowSeconds ?? 3} 秒滑动窗平均
+              </Tag>
+            }
+          >
             <AntTimeline mode="left">
               {(selectedSession.timeline || []).slice(0, 30).map((item: SessionData['timeline'][0], idx: number) => (
                 <AntTimeline.Item

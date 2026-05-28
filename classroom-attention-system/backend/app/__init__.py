@@ -81,6 +81,24 @@ def create_app(config_name: str = 'development') -> Flask:
     app.register_blueprint(face_bp, url_prefix='/api/face')
     app.register_blueprint(suggestion_bp, url_prefix='/api/suggestions')
 
+    @app.route('/api/debug/client-log', methods=['POST'])
+    def client_debug_log():
+        """Agent debug: append NDJSON lines to workspace debug-e231b1.log"""
+        import json
+        import time
+        from app.paths import project_root
+
+        payload = request.get_json(silent=True) or {}
+        if 'timestamp' not in payload:
+            payload['timestamp'] = int(time.time() * 1000)
+        log_path = os.path.normpath(os.path.join(project_root(), '..', 'debug-e231b1.log'))
+        try:
+            with open(log_path, 'a', encoding='utf-8') as f:
+                f.write(json.dumps(payload, ensure_ascii=False) + '\n')
+        except Exception:
+            pass
+        return jsonify({'ok': True})
+
     @app.route('/api/health')
     def health_check():
         return jsonify({'status': 'ok', 'message': '课堂专注度分析系统后端运行中'})

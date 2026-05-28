@@ -214,7 +214,8 @@ class Config:
     ATTENTION_CLS_FRAME_STRIDE = int(os.getenv('ATTENTION_CLS_FRAME_STRIDE', '1'))
     ATTENTION_CLS_FRAME_STRIDE_HIGH_LOAD = int(os.getenv('ATTENTION_CLS_FRAME_STRIDE_HIGH_LOAD', '3'))
     # 分类器与启发式融合权重（1.0=完全使用分类器结果）
-    ATTENTION_CLS_BLEND_WEIGHT = float(os.getenv('ATTENTION_CLS_BLEND_WEIGHT', '0.55'))
+    # 1.0 = 展示分与等级完全以 3 秒窗内 α 融合分为准（与 ATTENTION_CLS_FUSION_WINDOW_SEC 一致）
+    ATTENTION_CLS_BLEND_WEIGHT = float(os.getenv('ATTENTION_CLS_BLEND_WEIGHT', '1.0'))
     # 几何判定低头时，分类器融合权重上限（避免「认真听课」覆盖低头）
     ATTENTION_CLS_BLEND_WEIGHT_HEAD_DOWN = float(
         os.getenv('ATTENTION_CLS_BLEND_WEIGHT_HEAD_DOWN', '0.15')
@@ -300,12 +301,13 @@ class Config:
     MONITOR_FRAME_QUALITY_ENABLED = os.getenv('MONITOR_FRAME_QUALITY_ENABLED', 'true').lower() in ('1', 'true', 'yes')
     MONITOR_FRAME_MIN_LAPLACIAN = float(os.getenv('MONITOR_FRAME_MIN_LAPLACIAN', '22.0'))
     MONITOR_FRAME_MIN_LUMA = float(os.getenv('MONITOR_FRAME_MIN_LUMA', '18.0'))
-    MONITOR_FRAME_MAX_LUMA = float(os.getenv('MONITOR_FRAME_MAX_LUMA', '238.0'))
+    MONITOR_FRAME_MAX_LUMA = float(os.getenv('MONITOR_FRAME_MAX_LUMA', '252.0'))
     MONITOR_FRAME_MIN_STD = float(os.getenv('MONITOR_FRAME_MIN_STD', '8.0'))
+    MONITOR_BRIGHT_SCENE_LUMA = float(os.getenv('MONITOR_BRIGHT_SCENE_LUMA', '210.0'))
     MONITOR_MAX_LOW_TEXTURE_BLOCK_RATIO = float(os.getenv('MONITOR_MAX_LOW_TEXTURE_BLOCK_RATIO', '0.82'))
     MONITOR_BLOCK_LAPLACIAN_MIN = float(os.getenv('MONITOR_BLOCK_LAPLACIAN_MIN', '18.0'))
-    MONITOR_FACE_MIN_YUNET_SCORE = float(os.getenv('MONITOR_FACE_MIN_YUNET_SCORE', '0.52'))
-    MONITOR_FACE_MIN_BLUR = float(os.getenv('MONITOR_FACE_MIN_BLUR', '58.0'))
+    MONITOR_FACE_MIN_YUNET_SCORE = float(os.getenv('MONITOR_FACE_MIN_YUNET_SCORE', '0.45'))
+    MONITOR_FACE_MIN_BLUR = float(os.getenv('MONITOR_FACE_MIN_BLUR', '42.0'))
     MONITOR_FACE_MIN_ASPECT = float(os.getenv('MONITOR_FACE_MIN_ASPECT', '0.62'))
     MONITOR_FACE_MAX_ASPECT = float(os.getenv('MONITOR_FACE_MAX_ASPECT', '1.55'))
     MONITOR_FACE_REQUIRE_LANDMARKS = os.getenv('MONITOR_FACE_REQUIRE_LANDMARKS', 'true').lower() in ('1', 'true', 'yes')

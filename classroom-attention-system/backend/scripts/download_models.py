@@ -21,6 +21,35 @@ YOLO11_WEIGHTS = (
     'yolo11n.pt',        # 课堂行为 8 类检测训练基座
 )
 
+# 国内网络常无法直连 GitHub，优先 Hugging Face / hf-mirror（与 Ultralytics 官方 release 同源）
+def _gh_release_urls(filename: str, versions=('v8.3.0', 'v8.4.0')) -> list:
+    bases = []
+    for ver in versions:
+        direct = f'https://github.com/ultralytics/assets/releases/download/{ver}/{filename}'
+        bases.append(direct)
+        bases.append(f'https://ghproxy.net/{direct}')
+        bases.append(f'https://mirror.ghproxy.com/{direct}')
+    return bases
+
+
+YOLO11_MODEL_URLS = {
+    'yolo11n-pose.pt': {
+        'min_size': 5_000_000,
+        'description': 'YOLO11n-pose 人体姿态',
+        'urls': _gh_release_urls('yolo11n-pose.pt'),
+    },
+    'yolo11n-cls.pt': {
+        'min_size': 5_000_000,
+        'description': 'YOLO11n-cls 图像分类基座',
+        'urls': _gh_release_urls('yolo11n-cls.pt'),
+    },
+    'yolo11n.pt': {
+        'min_size': 5_000_000,
+        'description': 'YOLO11n 目标检测基座',
+        'urls': _gh_release_urls('yolo11n.pt'),
+    },
+}
+
 MODEL_URLS = {
     'face_detection_yunet_2023mar.onnx': {
         'urls': [
@@ -158,44 +187,92 @@ def download_all_models(force: bool = False) -> dict:
     return results
 
 
-def prefetch_yolo11_weights(weights=None, dest_dir: Path = None) -> dict:
+def _yolo_weight_ok(path: Path, min_size: int) -> bool:
+    if not path.is_file():
+        return False
+    if path.stat().st_size < min_size:
+        return False
+    with path.open('rb') as f:
+        head = f.read(64)
+    if b'git-lfs' in head or b'version https://git-lfs' in head:
+        return False
+    return True
+
+
+def download_yolo11_weight(name: str, dest_dir: Path = None, force: bool = False) -> dict:
+    """通过镜像 URL 下载单个 YOLO11 权重（不依赖 GitHub 直连）。"""
+    info = YOLO11_MODEL_URLS.get(name)
+    if not info:
+        return {'status': 'failed', 'error': f'未知权重: {name}'}
+    dest = (dest_dir or MODEL_DIR) / name
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    min_size = int(info.get('min_size', 5_000_000))
+    if not force and _yolo_weight_ok(dest, min_size):
+        return {'status': 'exists', 'path': str(dest)}
+    if dest.is_file():
+        dest.unlink()
+    ok = download_file_with_retry(info['urls'], dest, info.get('description', name))
+    if ok and _yolo_weight_ok(dest, min_size):
+        return {'status': 'downloaded', 'path': str(dest)}
+    if dest.is_file():
+        dest.unlink()
+    return {'status': 'failed', 'path': str(dest)}
+
+
+def prefetch_yolo11_weights(weights=None, dest_dir: Path = None, force: bool = False) -> dict:
     """
-    预下载 YOLO11n 权重到 backend/models/（需已安装 ultralytics）。
-    监控启动时若本地无文件，Ultralytics 也会自动拉取；此函数便于离线部署前准备。
+    预下载 YOLO11n 权重到 backend/models/。
+    优先 hf-mirror / HuggingFace，失败再尝试 Ultralytics 自动下载（常走 GitHub）。
     """
     dest = dest_dir or MODEL_DIR
     dest.mkdir(parents=True, exist_ok=True)
     names = list(weights or YOLO11_WEIGHTS)
     results = {}
-    try:
-        from ultralytics import YOLO
-    except ImportError as e:
-        logger.error('请先安装 ultralytics: pip install ultralytics')
-        return {n: {'status': 'failed', 'error': str(e)} for n in names}
 
     for name in names:
-        target = dest / name
+        results[name] = download_yolo11_weight(name, dest_dir=dest, force=force)
+        if results[name].get('status') in ('exists', 'downloaded'):
+            continue
+        logger.info('镜像下载未成功，尝试 Ultralytics 拉取: %s', name)
         try:
-            if target.is_file() and target.stat().st_size > 100_000:
-                results[name] = {'status': 'exists', 'path': str(target)}
-                continue
-            logger.info('预下载 YOLO11 权重: %s', name)
+            from ultralytics import YOLO
+            import shutil
+
+            target = dest / name
             model = YOLO(name)
             src = Path(getattr(model, 'ckpt_path', None) or name)
-            if src.is_file() and src.resolve() != target.resolve():
-                import shutil
-                shutil.copy2(src, target)
-            elif not target.is_file() and src.is_file():
-                import shutil
-                shutil.copy2(src, target)
+            if src.is_file():
+                if src.resolve() != target.resolve():
+                    shutil.copy2(src, target)
+                min_size = YOLO11_MODEL_URLS.get(name, {}).get('min_size', 5_000_000)
+                if _yolo_weight_ok(target, min_size):
+                    results[name] = {'status': 'downloaded', 'path': str(target)}
+                    continue
             results[name] = {
-                'status': 'downloaded' if target.is_file() else 'cached',
-                'path': str(target if target.is_file() else src),
+                'status': 'cached' if src.is_file() else 'failed',
+                'path': str(src if src.is_file() else target),
             }
+        except ImportError as e:
+            results[name] = {'status': 'failed', 'error': f'缺少 ultralytics: {e}'}
         except Exception as e:
-            logger.warning('YOLO11 权重 %s 下载失败: %s', name, e)
+            logger.warning('YOLO11 权重 %s Ultralytics 下载失败: %s', name, e)
             results[name] = {'status': 'failed', 'error': str(e)}
     return results
+
+
+def print_yolo11_manual_instructions(failed_names: list) -> None:
+    print('\n' + '=' * 60)
+    print('YOLO11 权重手动下载（GitHub 超时时用浏览器下载）')
+    print('=' * 60)
+    for name in failed_names:
+        info = YOLO11_MODEL_URLS.get(name, {})
+        print(f'\n【{info.get("description", name)}】')
+        print(f'  保存为: {MODEL_DIR / name}')
+        print('  推荐链接（任选其一）:')
+        for i, url in enumerate(info.get('urls', [])[:2], 1):
+            print(f'    {i}. {url}')
+    print('\n也可临时在 .env 使用本地回退: VISION_POSE_MODEL=yolov8n-pose.pt')
+    print(f'  （项目已自带 {MODEL_DIR / "yolov8n-pose.pt"}）\n')
 
 
 def get_model_status() -> dict:
@@ -283,6 +360,6 @@ if __name__ == '__main__':
             print(f"  {name}: {info.get('status')}")
         failed_yolo = [n for n, r in yolo_results.items() if r.get('status') == 'failed']
         if failed_yolo:
-            print("\n部分 YOLO11 权重下载失败，首次监控运行时 Ultralytics 仍会尝试自动下载。")
+            print_yolo11_manual_instructions(failed_yolo)
         else:
-            print("\n✅ YOLO11n 权重已就绪（见 backend/models/）")
+            print("\n[OK] YOLO11n 权重已就绪（见 backend/models/）")

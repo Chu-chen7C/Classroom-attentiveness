@@ -3,6 +3,7 @@ from app.utils.monitoring_history_sql import (
     session_scope_ad,
     session_scope_bd,
     session_scope_params,
+    ATTENTION_EXPR_TO_STATE_SQL,
 )
 from app.utils.query_builder import TimelineQueryBuilder, SessionQueryBuilder
 
@@ -35,3 +36,8 @@ def test_session_students_query_uses_attention_data():
     sql, params = SessionQueryBuilder.build_session_students_query(3, 'session_abc')
     assert 'AttentionData' in sql
     assert params == (3, 'session_abc')
+
+
+def test_attention_expr_to_state_sql_maps_head_down():
+    assert "WHEN N'head_down' THEN N'head_down'" in ATTENTION_EXPR_TO_STATE_SQL
+    assert 'ad.expression_type' in ATTENTION_EXPR_TO_STATE_SQL

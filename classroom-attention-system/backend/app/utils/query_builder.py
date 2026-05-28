@@ -95,6 +95,7 @@ class TimelineQueryBuilder:
             SELECT bd.id, bd.student_id,
                    COALESCE(bd.state_type, 'looking_forward') AS state_type,
                    bd.attention_score,
+                   bd.confidence,
                    bd.recorded_at AS start_time,
                    CAST(NULL AS DATETIME2) AS end_time,
                    0 AS duration_seconds,

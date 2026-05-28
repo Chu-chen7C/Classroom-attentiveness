@@ -1,5 +1,4 @@
 import { Layout, Menu, Avatar, Dropdown, Badge, Space, Typography } from 'antd';
-import { useEffect, useState } from 'react';
 import {
   DashboardOutlined,
   TeamOutlined,
@@ -30,15 +29,8 @@ interface TeacherLayoutProps {
 const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
   const location = useLocation();
   const navigate = useNavigate();
-  const [monitorActivated, setMonitorActivated] = useState(false);
   const normalizedPath = location.pathname.replace(/\/+$/, '') || '/';
   const isMonitorRoute = normalizedPath === '/monitor';
-
-  useEffect(() => {
-    if (isMonitorRoute && !monitorActivated) {
-      setMonitorActivated(true);
-    }
-  }, [isMonitorRoute, monitorActivated]);
 
   const menuItems = [
     {
@@ -420,11 +412,10 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
             boxShadow: 'none',
           }}
         >
-          {(monitorActivated || isMonitorRoute) && (
-            <div style={{ display: isMonitorRoute ? 'block' : 'none' }}>
-              <CameraMonitor />
-            </div>
-          )}
+          {/* 教师端登录后即挂载监控页，仅切换显示，避免进入 /monitor 时重新挂载抢占/中断摄像头 */}
+          <div style={{ display: isMonitorRoute ? 'block' : 'none' }}>
+            <CameraMonitor />
+          </div>
           <div style={{ display: isMonitorRoute ? 'none' : 'block' }}>
             <Outlet />
           </div>

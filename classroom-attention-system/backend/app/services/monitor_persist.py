@@ -172,10 +172,9 @@ def persist_monitoring_frame(
 
             expr_db = _map_expression_to_db(face.get('expression_type'))
             post_db = _map_posture_to_db(face.get('posture_type'))
-            att = float(face.get('attention_score') or 0.0)
-            level = (face.get('attention_level') or 'medium').lower()
-            if level not in ('high', 'medium', 'low'):
-                level = 'medium'
+            from app.services.attention_scoring import finalize_attention
+
+            att, level = finalize_attention(float(face.get('attention_score') or 0.0))
             conf = face.get('confidence')
             try:
                 conf_f = float(conf) if conf is not None else None

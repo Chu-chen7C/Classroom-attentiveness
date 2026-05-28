@@ -69,3 +69,8 @@ baseline_report*.json
 
 # Standalone dev accuracy tests (optional)
 test_hand_raise_accuracy.py
+
+# IDE / agent local config (not needed to run)
+.claude/
+CLAUDE.md
+docs/

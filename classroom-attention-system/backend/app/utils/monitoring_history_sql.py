@@ -37,3 +37,15 @@ def session_scope_bd(alias: str = 'bd') -> str:
 def session_scope_params(session_id, start_time, end_time):
     """Bind order: session_id, start_time, end_time (for OR branch)."""
     return (session_id, start_time, end_time)
+
+
+# AttentionData.expression_type -> monitoring state_type (matches frontend STATE_TYPE_MAP).
+ATTENTION_EXPR_TO_STATE_SQL = """CASE ad.expression_type
+    WHEN N'forward' THEN N'looking_forward'
+    WHEN N'smile' THEN N'looking_forward'
+    WHEN N'head_down' THEN N'head_down'
+    WHEN N'eyes_closed' THEN N'eyes_closed'
+    WHEN N'frown' THEN N'frowning'
+    WHEN N'mouth_open' THEN N'mouth_open'
+    ELSE N'looking_forward'
+END"""

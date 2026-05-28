@@ -54,10 +54,12 @@ def assess_monitor_frame(image_bgr: np.ndarray) -> Dict[str, Any]:
         low_texture_ratio = sum(1 for v in block_vars if v < thr) / float(len(block_vars))
 
     min_luma = _cfg_float('MONITOR_FRAME_MIN_LUMA', 18.0)
-    max_luma = _cfg_float('MONITOR_FRAME_MAX_LUMA', 238.0)
+    max_luma = _cfg_float('MONITOR_FRAME_MAX_LUMA', 252.0)
     min_std = _cfg_float('MONITOR_FRAME_MIN_STD', 8.0)
     min_lap = _cfg_float('MONITOR_FRAME_MIN_LAPLACIAN', 22.0)
     max_low_texture = _cfg_float('MONITOR_MAX_LOW_TEXTURE_BLOCK_RATIO', 0.82)
+    # 过曝/高亮场景下全帧 Laplacian 偏低，易误判 uniform_scene/out_of_focus
+    bright_scene_luma = _cfg_float('MONITOR_BRIGHT_SCENE_LUMA', 210.0)
 
     metrics = {
         'mean_luma': round(mean_luma, 2),
@@ -70,12 +72,15 @@ def assess_monitor_frame(image_bgr: np.ndarray) -> Dict[str, Any]:
         return {'acceptable': False, 'reason': 'too_dark', 'metrics': metrics}
     if mean_luma > max_luma:
         return {'acceptable': False, 'reason': 'too_bright', 'metrics': metrics}
-    if std_luma < min_std and lap_var < min_lap * 1.4:
-        return {'acceptable': False, 'reason': 'uniform_scene', 'metrics': metrics}
-    if lap_var < min_lap:
-        return {'acceptable': False, 'reason': 'out_of_focus', 'metrics': metrics}
-    if low_texture_ratio >= max_low_texture and lap_var < min_lap * 2.2:
-        return {'acceptable': False, 'reason': 'camera_occluded', 'metrics': metrics}
+
+    bright_scene = mean_luma >= bright_scene_luma
+    if not bright_scene:
+        if std_luma < min_std and lap_var < min_lap * 1.4:
+            return {'acceptable': False, 'reason': 'uniform_scene', 'metrics': metrics}
+        if lap_var < min_lap:
+            return {'acceptable': False, 'reason': 'out_of_focus', 'metrics': metrics}
+        if low_texture_ratio >= max_low_texture and lap_var < min_lap * 2.2:
+            return {'acceptable': False, 'reason': 'camera_occluded', 'metrics': metrics}
 
     return {'acceptable': True, 'reason': 'ok', 'metrics': metrics}
 
@@ -86,8 +91,9 @@ def validate_face_detection(
     *,
     yunet_confidence: Optional[float] = None,
     has_landmarks: bool = False,
+    relaxed: bool = False,
 ) -> Dict[str, Any]:
-    """过滤手掌/模糊块等误检「人脸」。"""
+    """过滤手掌/模糊块等误检「人脸」；relaxed 用于远景/小脸，减少漏检。"""
     x, y, w, h = map(int, bbox)
     ih, iw = image_bgr.shape[:2]
     x = max(0, min(x, iw - 1))
@@ -105,17 +111,25 @@ def validate_face_detection(
         return {'valid': False, 'reason': 'bad_aspect', 'aspect': round(aspect, 3)}
 
     if yunet_confidence is not None:
-        min_yunet = _cfg_float('MONITOR_FACE_MIN_YUNET_SCORE', 0.52)
+        min_yunet = _cfg_float('MONITOR_FACE_MIN_YUNET_SCORE', 0.45)
+        if relaxed:
+            min_yunet = min(min_yunet, _cfg_float('MONITOR_FACE_MIN_YUNET_SCORE_RELAXED', 0.36))
         if float(yunet_confidence) < min_yunet:
             return {'valid': False, 'reason': 'low_yunet_score', 'yunet': float(yunet_confidence)}
 
-    if _cfg_bool('MONITOR_FACE_REQUIRE_LANDMARKS', True) and yunet_confidence is not None:
-        if not has_landmarks:
+    require_lm = _cfg_bool('MONITOR_FACE_REQUIRE_LANDMARKS', True)
+    if relaxed:
+        require_lm = False
+    if require_lm and yunet_confidence is not None and not has_landmarks:
+        # 高置信 YuNet 框允许缺少完整五点（侧脸/远景）
+        if float(yunet_confidence) < _cfg_float('MONITOR_FACE_LANDMARKS_OPTIONAL_MIN_SCORE', 0.48):
             return {'valid': False, 'reason': 'no_landmarks'}
 
     gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) if len(roi.shape) == 3 else roi
     blur = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-    min_blur = _cfg_float('MONITOR_FACE_MIN_BLUR', 58.0)
+    min_blur = _cfg_float('MONITOR_FACE_MIN_BLUR', 42.0)
+    if relaxed:
+        min_blur = min(min_blur, _cfg_float('MONITOR_FACE_MIN_BLUR_RELAXED', 32.0))
     if blur < min_blur:
         return {'valid': False, 'reason': 'low_blur', 'blur': round(blur, 2)}
 

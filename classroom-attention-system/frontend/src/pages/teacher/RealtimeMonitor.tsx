@@ -37,6 +37,7 @@ import {
   getRealtimeAttention,
   getRealtimeAttentionTrend,
   type RealtimeAttentionSummary,
+  classifyAttentionScore,
 } from '../../services/attention';
 import { useAttentionScoring } from '../../hooks/useAttentionScoring';
 
@@ -101,14 +102,15 @@ const RealtimeMonitor = () => {
           expressionType: offline ? '—' : record.expression,
           postureType: offline ? '—' : record.posture,
           attentionScore: offline ? 0 : Number(record.score),
+          attentionLevel: offline
+            ? 'offline'
+            : classifyAttentionScore(Number(record.score)),
           behavior: offline
             ? 'offline'
-            : record.level === 'high'
-              ? 'focused'
-              : record.level === 'medium'
-                ? 'distracted'
-                : 'sleeping',
-          attentionLevel: record.level,
+            : (() => {
+              const lvl = classifyAttentionScore(Number(record.score));
+              return lvl === 'high' ? 'focused' : lvl === 'medium' ? 'distracted' : 'sleeping';
+            })(),
         };
       }) as AttentionData[];
       setAttentionData(mapped);

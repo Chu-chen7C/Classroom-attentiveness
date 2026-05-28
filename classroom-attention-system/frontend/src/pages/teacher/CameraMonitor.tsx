@@ -3,24 +3,33 @@ import { useState, useEffect, useRef, useCallback, type CSSProperties } from 're
 
 // #region agent log
 const DEBUG_INGEST = 'http://127.0.0.1:7477/ingest/35d9631c-f20d-4a6f-b8f5-3cb1894ce70e';
+const DEBUG_SESSION = 'e231b1';
 const debugLog = (
   hypothesisId: string,
   location: string,
   message: string,
   data: Record<string, unknown> = {},
+  runId = 'pre-fix',
 ) => {
+  const payload = {
+    sessionId: DEBUG_SESSION,
+    runId,
+    hypothesisId,
+    location,
+    message,
+    data,
+    timestamp: Date.now(),
+  };
   fetch(DEBUG_INGEST, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Debug-Session-Id': 'e712d7' },
-    body: JSON.stringify({
-      sessionId: 'e712d7',
-      runId: 'camera-debug',
-      hypothesisId,
-      location,
-      message,
-      data,
-      timestamp: Date.now(),
-    }),
+    headers: { 'Content-Type': 'application/json', 'X-Debug-Session-Id': DEBUG_SESSION },
+    body: JSON.stringify(payload),
+  }).catch(() => {});
+  fetch('/api/debug/client-log', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify(payload),
   }).catch(() => {});
 };
 // #endregion
@@ -188,13 +197,6 @@ interface MonitoringResult {
   eyesClosedRate?: number
   turningHeadRate?: number
   processingTimeMs?: number
-  cameraOccluded?: boolean
-  heldFromPrevious?: boolean
-  frameQuality?: {
-    acceptable?: boolean
-    reason?: string
-    metrics?: Record<string, number>
-  }
 }
 
 function formatRequestError(err: unknown): string {
@@ -317,8 +319,8 @@ const CameraMonitor = () => {
   const [lastError, setLastError] = useState<string>('');
   const [backendStatus, setBackendStatus] = useState<'checking' | 'online' | 'offline'>('checking');
   const [detectionStats, setDetectionStats] = useState<{ total: number; success: number; failed: number }>({ total: 0, success: 0, failed: 0 });
-  const [cameraFrameWarning, setCameraFrameWarning] = useState('');
   const [isCameraReady, setIsCameraReady] = useState(false);
+  const [videoTrackLive, setVideoTrackLive] = useState(false);
   const [isStartingCamera, setIsStartingCamera] = useState(false);
   const [lastPersistStats, setLastPersistStats] = useState<{
     behaviorRows: number;
@@ -334,8 +336,8 @@ const CameraMonitor = () => {
   const monitorContainerRef = useRef<HTMLDivElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const timerRef = useRef<number | null>(null);
-  const fpsTimerRef = useRef<number | null>(null);
-  const frameCountRef = useRef(0);
+  const videoFpsRafRef = useRef<number | null>(null);
+  const detectedFacesRef = useRef<DetectedFace[]>([]);
   const isMonitoringRef = useRef(isMonitoring);
   const isCameraReadyRef = useRef(isCameraReady);
   const detectionIntervalRef = useRef(detectionInterval);
@@ -345,29 +347,31 @@ const CameraMonitor = () => {
   const latencyEmaRef = useRef<number>(0);
   const autoTuneTsRef = useRef<number>(0);
   const statusStreakRef = useRef({ ok: 0, fail: 0 });
-  const fpsEmaRef = useRef(0);
   const monitorSessionRef = useRef(0);
   const monitorBootstrapUntilRef = useRef(0);
-  const FAST_MONITOR_INTERVAL_MS = 500;
+  const FAST_MONITOR_INTERVAL_MS = 900;
   const MONITOR_BOOTSTRAP_MS = 3500;
-  const MIN_MONITOR_INTERVAL_MS = 500;
-  const MAX_MONITOR_INTERVAL_MS = 2000;
+  const MIN_MONITOR_INTERVAL_MS = 900;
+  const MAX_MONITOR_INTERVAL_MS = 2500;
+  const detectionIntervalUserSetRef = useRef(false);
   const attentionSessionIdRef = useRef<string | null>(null);
   const requestAbortRef = useRef<AbortController | null>(null);
   const lastStatusChangeRef = useRef(0);
-  const lastTickAtRef = useRef<number | null>(null);
   const captureSizeRef = useRef<{ width: number; height: number }>({ width: 640, height: 480 });
   const localModeWarnedRef = useRef(false);
   const lastAnalyzeErrorToastRef = useRef(0);
   const lastNonemptyFacesAtRef = useRef(0);
   const mountGenerationRef = useRef(0);
+  const isComponentActiveRef = useRef(true);
   const cameraStartAbortRef = useRef<AbortController | null>(null);
   const cameraStartInFlightRef = useRef(false);
   const cameraRestartTimerRef = useRef<number | null>(null);
+  const cameraSoftRetryCountRef = useRef(0);
   const cameraSkipLoggedRef = useRef(false);
   const startCameraRef = useRef<() => Promise<boolean>>(async () => false);
   const stopCameraRef = useRef<() => void>(() => {});
   const scheduleCameraRestartRef = useRef<(reason: string) => void>(() => {});
+  const drawDetectionOverlayRef = useRef<(faces: DetectedFace[]) => void>(() => {});
 
   const scheduleCameraRestart = useCallback((reason: string) => {
     // #region agent log
@@ -385,16 +389,43 @@ const CameraMonitor = () => {
     cameraRestartTimerRef.current = window.setTimeout(async () => {
       cameraRestartTimerRef.current = null;
       if (!isMonitoringRef.current || cameraStartInFlightRef.current) return;
-      const trackLive = streamRef.current?.getVideoTracks().some((t) => t.readyState === 'live');
-      const hasFrame = Boolean(videoRef.current && videoRef.current.videoWidth > 0);
-      if (trackLive && hasFrame) {
-        if (!isCameraReadyRef.current) {
-          isCameraReadyRef.current = true;
-          setIsCameraReady(true);
-          setLastError('');
+      const video = videoRef.current;
+      const track = streamRef.current?.getVideoTracks()[0];
+      const trackLive = track?.readyState === 'live';
+      const hasFrame = Boolean(video && video.videoWidth > 0);
+
+      if (trackLive && video) {
+        if (!video.srcObject && streamRef.current) {
+          video.srcObject = streamRef.current;
+          await video.play().catch(() => {});
         }
+        if (!hasFrame) {
+          const recovered = await waitForVideoFrame(video, 5000);
+          if (recovered && track?.readyState === 'live') {
+            cameraSoftRetryCountRef.current = 0;
+            isCameraReadyRef.current = true;
+            setIsCameraReady(true);
+            setLastError('');
+            return;
+          }
+        } else {
+          cameraSoftRetryCountRef.current = 0;
+          if (!isCameraReadyRef.current) {
+            isCameraReadyRef.current = true;
+            setIsCameraReady(true);
+            setLastError('');
+          }
+          return;
+        }
+      }
+
+      if (trackLive && cameraSoftRetryCountRef.current < 6) {
+        cameraSoftRetryCountRef.current += 1;
+        scheduleCameraRestartRef.current(`${reason}-soft-retry`);
         return;
       }
+      cameraSoftRetryCountRef.current = 0;
+
       console.warn('[CameraMonitor] 自动重连摄像头:', reason);
       setIsStartingCamera(true);
       const ok = await startCameraRef.current();
@@ -402,13 +433,65 @@ const CameraMonitor = () => {
       if (ok) {
         setLastError('');
       }
-    }, 600);
+    }, 1200);
   }, []);
   scheduleCameraRestartRef.current = scheduleCameraRestart;
 
   useEffect(() => {
     isMonitoringRef.current = isMonitoring;
   }, [isMonitoring]);
+
+  useEffect(() => {
+    detectedFacesRef.current = detectedFaces;
+  }, [detectedFaces]);
+
+  useEffect(() => {
+    if (!isMonitoring || !isCameraReady) return;
+    drawDetectionOverlayRef.current(detectedFaces);
+  }, [detectedFaces, isMonitoring, isCameraReady]);
+
+  // 预览帧率：基于 requestAnimationFrame 统计真实视频帧
+  useEffect(() => {
+    if (!isMonitoring) {
+      setFps(0);
+      return;
+    }
+    let frames = 0;
+    let t0 = performance.now();
+    const loop = () => {
+      if (!isMonitoringRef.current) return;
+      if ((videoRef.current?.videoWidth ?? 0) > 0) {
+        frames += 1;
+      }
+      const t1 = performance.now();
+      if (t1 - t0 >= 500) {
+        const nextFps = Math.round(frames / ((t1 - t0) / 1000));
+        setFps(nextFps);
+        frames = 0;
+        t0 = t1;
+      }
+      videoFpsRafRef.current = requestAnimationFrame(loop);
+    };
+    videoFpsRafRef.current = requestAnimationFrame(loop);
+    return () => {
+      if (videoFpsRafRef.current) cancelAnimationFrame(videoFpsRafRef.current);
+      videoFpsRafRef.current = null;
+    };
+  }, [isMonitoring]);
+
+  // 容器尺寸变化时重绘跟踪框（含从 display:none 切回可见）
+  useEffect(() => {
+    const el = monitorContainerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      if (!isMonitoringRef.current) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 2 || rect.height < 2) return;
+      drawDetectionOverlayRef.current(detectedFacesRef.current);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   useEffect(() => {
     isCameraReadyRef.current = isCameraReady;
@@ -418,11 +501,13 @@ const CameraMonitor = () => {
     detectionIntervalRef.current = detectionInterval;
     if (isMonitoring && timerRef.current) {
       clearInterval(timerRef.current);
-      lastTickAtRef.current = null;
       timerRef.current = window.setInterval(() => {
         sendFrameToBackend();
       }, detectionInterval);
-      message.success(`检测间隔已调整为 ${(detectionInterval / 1000).toFixed(2)} 秒`);
+      if (detectionIntervalUserSetRef.current) {
+        detectionIntervalUserSetRef.current = false;
+        message.success(`检测间隔已调整为 ${(detectionInterval / 1000).toFixed(2)} 秒`);
+      }
     }
   }, [detectionInterval]);
 
@@ -462,7 +547,6 @@ const CameraMonitor = () => {
     if (timerRef.current) {
       clearInterval(timerRef.current);
     }
-    lastTickAtRef.current = null;
     timerRef.current = window.setInterval(() => {
       sendFrameToBackend();
     }, detectionInterval);
@@ -501,6 +585,13 @@ const CameraMonitor = () => {
   }, []);
 
   const cleanup = useCallback(() => {
+    // #region agent log
+    debugLog('H3', 'CameraMonitor:cleanup', 'cleanup invoked', {
+      monitoring: isMonitoringRef.current,
+      hadStream: Boolean(streamRef.current),
+      mountGen: mountGenerationRef.current,
+    });
+    // #endregion
     const sid = attentionSessionIdRef.current;
     attentionSessionIdRef.current = null;
     if (sid && isMonitoringRef.current) {
@@ -512,7 +603,7 @@ const CameraMonitor = () => {
       cameraRestartTimerRef.current = null;
     }
     if (timerRef.current) clearInterval(timerRef.current);
-    if (fpsTimerRef.current) cancelAnimationFrame(fpsTimerRef.current);
+    if (videoFpsRafRef.current) cancelAnimationFrame(videoFpsRafRef.current);
     if (requestAbortRef.current) {
       try {
         requestAbortRef.current.abort();
@@ -527,15 +618,27 @@ const CameraMonitor = () => {
   }, []);
 
   useEffect(() => {
+    isComponentActiveRef.current = true;
     const mountGeneration = ++mountGenerationRef.current;
     loadClasses();
     initChart();
     checkBackendHealth();
     return () => {
-      // 仅在本轮 mount 真正卸载时清理，避免 StrictMode 二次挂载误杀摄像头
+      isComponentActiveRef.current = false;
+      cameraStartAbortRef.current?.abort();
+      // 仅在本轮 mount 真正卸载时做完整清理；StrictMode 重挂载时只释放本实例摄像头
       setTimeout(() => {
-        if (mountGenerationRef.current === mountGeneration) {
+        const willCleanup = mountGenerationRef.current === mountGeneration;
+        debugLog('H3', 'CameraMonitor:mountCleanup', 'unmount deferred check', {
+          willCleanup,
+          mountGeneration,
+          currentGen: mountGenerationRef.current,
+        });
+        if (willCleanup) {
           cleanup();
+        } else {
+          stopCameraRef.current();
+          cameraStartInFlightRef.current = false;
         }
       }, 0);
     };
@@ -583,29 +686,14 @@ const CameraMonitor = () => {
   };
 
   const performLocalDetection = (): DetectedFace[] => {
-    if (!videoRef.current || !overlayCanvasRef.current) return [];
+    if (!videoRef.current) return [];
 
     const video = videoRef.current;
-    const canvas = overlayCanvasRef.current;
-    const ctx = canvas.getContext('2d');
-    if (!ctx || !video.videoWidth) return [];
+    if (!video.videoWidth) return [];
 
-    // Stabilize overlay canvas sizing to avoid jitter (canvas resize clears buffer and can trigger layout thrash).
-    const rect = (monitorContainerRef.current || video).getBoundingClientRect();
-    const cssW = Math.max(1, Math.round(rect.width || video.clientWidth || video.videoWidth || 640));
-    const cssH = Math.max(1, Math.round(rect.height || video.clientHeight || video.videoHeight || 480));
-    const dpr = Math.max(1, Math.min(2, Math.round((window.devicePixelRatio || 1) * 100) / 100));
-    const prev = overlaySizeRef.current;
-    if (prev.cssW !== cssW || prev.cssH !== cssH || prev.dpr !== dpr) {
-      overlaySizeRef.current = { cssW, cssH, dpr };
-      canvas.width = Math.floor(cssW * dpr);
-      canvas.height = Math.floor(cssH * dpr);
-      // Map drawing units to CSS pixels
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    } else {
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    }
-    ctx.clearRect(0, 0, cssW, cssH);
+    captureSizeRef.current = { width: video.videoWidth, height: video.videoHeight };
+    const scaleToVideoX = video.videoWidth / 320;
+    const scaleToVideoY = video.videoHeight / 240;
 
     const tempCanvas = document.createElement('canvas');
     tempCanvas.width = 320;
@@ -618,8 +706,6 @@ const CameraMonitor = () => {
     const data = imageData.data;
 
     const faces: DetectedFace[] = [];
-    const scaleX = cssW / 320;
-    const scaleY = cssH / 240;
 
     for (let y = 20; y < 220; y += 30) {
       for (let x = 20; x < 300; x += 30) {
@@ -660,12 +746,12 @@ const CameraMonitor = () => {
           }
 
           if (regionSize > 150) {
-            const width = (maxX - minX) * scaleX;
-            const height = (maxY - minY) * scaleY;
-            const posX = minX * scaleX;
-            const posY = minY * scaleY;
+            const width = (maxX - minX) * scaleToVideoX;
+            const height = (maxY - minY) * scaleToVideoY;
+            const posX = minX * scaleToVideoX;
+            const posY = minY * scaleToVideoY;
 
-            if (width > 40 && height > 50 && width < cssW * 0.5 && height < cssH * 0.5) {
+            if (width > 40 && height > 50 && width < video.videoWidth * 0.5 && height < video.videoHeight * 0.5) {
               const isDuplicate = faces.some(f =>
                 Math.abs(f.position.x - posX) < width * 0.5 &&
                 Math.abs(f.position.y - posY) < height * 0.5
@@ -686,6 +772,7 @@ const CameraMonitor = () => {
                   postureType: 'sitting_upright',
                   stateType: 'looking_forward',
                   eyeStatus: 'open',
+                  headOrientation: '抬头/正视',
                 };
                 faces.push(face);
               }
@@ -695,22 +782,6 @@ const CameraMonitor = () => {
         }
       }
     }
-
-    faces.forEach((face) => {
-      const { x, y, width: w, height: h } = face.position;
-      const color = face.attentionLevel === 'high' ? '#00e676' :
-        face.attentionLevel === 'low' ? '#ff5252' : '#faad14';
-
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 3;
-      ctx.strokeRect(x, y, w, h);
-
-      ctx.fillStyle = color;
-      ctx.fillRect(x, y - 24, Math.max(100, w * 0.6), 24);
-      ctx.fillStyle = '#fff';
-      ctx.font = 'bold 14px sans-serif';
-      ctx.fillText(`${face.name} (${(face.confidence * 100).toFixed(0)}%)`, x + 6, y - 6);
-    });
 
     return faces;
   };
@@ -765,6 +836,40 @@ const CameraMonitor = () => {
     });
   };
 
+  const syncVideoTrackLive = (live: boolean) => {
+    setVideoTrackLive(live);
+  };
+
+  const tryHealCameraReady = (): boolean => {
+    const video = videoRef.current;
+    const track = streamRef.current?.getVideoTracks()[0];
+    const trackLive = track?.readyState === 'live';
+    syncVideoTrackLive(!!trackLive);
+    if (!trackLive || !video) {
+      return isCameraReadyRef.current;
+    }
+    if (video.srcObject !== streamRef.current && streamRef.current) {
+      video.srcObject = streamRef.current;
+      video.muted = true;
+      video.playsInline = true;
+      void video.play().catch(() => {});
+    }
+    if (video.videoWidth > 0) {
+      if (!isCameraReadyRef.current) {
+        debugLog('H4', 'CameraMonitor:healReady', 'restored isCameraReady from live track', {
+          videoWidth: video.videoWidth,
+          videoHeight: video.videoHeight,
+        });
+        isCameraReadyRef.current = true;
+        setIsCameraReady(true);
+        setLastError('');
+        cameraSkipLoggedRef.current = false;
+      }
+      return true;
+    }
+    return isCameraReadyRef.current;
+  };
+
   const releaseStream = () => {
     // #region agent log
     debugLog('H7', 'CameraMonitor:releaseStream', 'releasing stream', {
@@ -772,6 +877,7 @@ const CameraMonitor = () => {
       monitoring: isMonitoringRef.current,
     });
     // #endregion
+    syncVideoTrackLive(false);
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => {
         track.onended = null;
@@ -797,18 +903,44 @@ const CameraMonitor = () => {
       hasMediaDevices: Boolean(navigator.mediaDevices?.getUserMedia),
     });
     // #endregion
+    const liveTrackNow = streamRef.current?.getVideoTracks()[0]?.readyState === 'live';
     if (cameraStartInFlightRef.current) {
-      // #region agent log
+      if (liveTrackNow) {
+        for (let i = 0; i < 40; i++) {
+          await new Promise<void>((r) => window.setTimeout(r, 100));
+          if (!cameraStartInFlightRef.current) break;
+        }
+        if (tryHealCameraReady()) {
+          return true;
+        }
+        debugLog('H4', 'CameraMonitor:startCamera:blocked', 'inFlight with live track', {
+          videoWidth: videoRef.current?.videoWidth ?? 0,
+          cameraReady: isCameraReadyRef.current,
+        });
+        return false;
+      }
       debugLog('H4', 'CameraMonitor:startCamera:blocked', 'blocked by inFlight', {});
-      // #endregion
       return false;
     }
     cameraStartInFlightRef.current = true;
-    cameraStartAbortRef.current?.abort();
+    if (!liveTrackNow) {
+      cameraStartAbortRef.current?.abort();
+    }
     const abortController = new AbortController();
     cameraStartAbortRef.current = abortController;
 
-    const finishStart = (ok: boolean) => {
+    const isStartStillValid = () =>
+      isComponentActiveRef.current && !abortController.signal.aborted;
+
+    const finishStart = (ok: boolean, failReason = 'ok') => {
+      // #region agent log
+      debugLog('H4', 'CameraMonitor:startCamera:finish', failReason, {
+        ok,
+        trackLive: streamRef.current?.getVideoTracks()[0]?.readyState ?? 'none',
+        videoWidth: videoRef.current?.videoWidth ?? 0,
+        aborted: abortController.signal.aborted,
+      });
+      // #endregion
       cameraStartInFlightRef.current = false;
       return ok;
     };
@@ -818,6 +950,7 @@ const CameraMonitor = () => {
       return finishStart(false);
     }
 
+    try {
     if (!isVideoContainerVisible()) {
       // #region agent log
       debugLog('H2', 'CameraMonitor:startCamera:notVisible', 'container not visible', {
@@ -831,21 +964,33 @@ const CameraMonitor = () => {
 
     const existingTrack = streamRef.current?.getVideoTracks()[0];
     const existingVideo = videoRef.current;
-    if (
-      existingTrack?.readyState === 'live' &&
-      existingVideo &&
-      existingVideo.videoWidth > 0 &&
-      existingVideo.srcObject === streamRef.current
-    ) {
-      isCameraReadyRef.current = true;
-      setIsCameraReady(true);
-      // #region agent log
-      debugLog('H7', 'CameraMonitor:startCamera:reuse', 'reuse live stream', {
-        videoWidth: existingVideo.videoWidth,
-        videoHeight: existingVideo.videoHeight,
-      });
-      // #endregion
-      return finishStart(true);
+    if (existingTrack?.readyState === 'live' && existingVideo) {
+      if (existingVideo.srcObject !== streamRef.current && streamRef.current) {
+        existingVideo.srcObject = streamRef.current;
+        existingVideo.muted = true;
+        existingVideo.playsInline = true;
+        await existingVideo.play().catch(() => {});
+      }
+      if (existingVideo.videoWidth === 0) {
+        await waitForVideoFrame(existingVideo, 4000);
+      }
+      if (existingVideo.videoWidth > 0 && existingTrack.readyState === 'live') {
+        syncVideoTrackLive(true);
+        isCameraReadyRef.current = true;
+        setIsCameraReady(true);
+        debugLog('H7', 'CameraMonitor:startCamera:reuse', 'reuse live stream', {
+          videoWidth: existingVideo.videoWidth,
+          videoHeight: existingVideo.videoHeight,
+        });
+        return finishStart(true);
+      }
+      if (existingTrack.readyState === 'live') {
+        debugLog('H4', 'CameraMonitor:startCamera:liveNoFrame', 'live track but no frame yet', {
+          videoWidth: existingVideo.videoWidth,
+          readyState: existingVideo.readyState,
+        });
+        return finishStart(false, 'live-track-no-frame');
+      }
     }
 
     releaseStream();
@@ -867,8 +1012,8 @@ const CameraMonitor = () => {
     let stream: MediaStream | null = null;
     let lastErr: unknown = null;
     for (const constraints of constraintCandidates) {
-      if (abortController.signal.aborted) {
-        return finishStart(false);
+      if (!isStartStillValid()) {
+        return finishStart(false, 'aborted');
       }
       try {
         stream = await navigator.mediaDevices.getUserMedia(constraints);
@@ -889,9 +1034,23 @@ const CameraMonitor = () => {
       }
     }
 
-    if (abortController.signal.aborted) {
+    if (!isStartStillValid()) {
       stream?.getTracks().forEach((track) => track.stop());
-      return finishStart(false);
+      return finishStart(false, 'aborted');
+    }
+
+    if (!stream) {
+      const err = lastErr as { name?: string } | null;
+      if (err?.name === 'NotReadableError' || err?.name === 'TrackStartError') {
+        await new Promise<void>((r) => window.setTimeout(r, 400));
+        if (isStartStillValid()) {
+          try {
+            stream = await navigator.mediaDevices.getUserMedia(constraintCandidates[0]);
+          } catch (retryErr) {
+            lastErr = retryErr;
+          }
+        }
+      }
     }
 
     if (!stream) {
@@ -920,30 +1079,34 @@ const CameraMonitor = () => {
 
     streamRef.current = stream;
     const videoTrack = stream.getVideoTracks()[0];
+    syncVideoTrackLive(videoTrack?.readyState === 'live');
     if (videoTrack) {
       videoTrack.onended = () => {
-        // #region agent log
-        debugLog('H5', 'CameraMonitor:track:onended', 'video track ended', {
-          trackState: videoTrack.readyState,
-          monitoring: isMonitoringRef.current,
-        });
-        // #endregion
-        isCameraReadyRef.current = false;
-        setIsCameraReady(false);
-        setLastError('摄像头连接已断开，正在尝试重新连接…');
-        scheduleCameraRestartRef.current('track-ended');
+        window.setTimeout(() => {
+          if (!isMonitoringRef.current) return;
+          if (videoTrack.readyState === 'live') return;
+          debugLog('H5', 'CameraMonitor:track:onended', 'video track ended', {
+            trackState: videoTrack.readyState,
+            monitoring: isMonitoringRef.current,
+          });
+          syncVideoTrackLive(false);
+          isCameraReadyRef.current = false;
+          setIsCameraReady(false);
+          setLastError('摄像头连接已断开，正在尝试重新连接…');
+          scheduleCameraRestartRef.current('track-ended');
+        }, 400);
       };
     }
 
     const videoEl = await waitForVideoElement();
-    if (!videoEl || abortController.signal.aborted) {
+    if (!videoEl || !isStartStillValid()) {
       stream.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
       setIsCameraReady(false);
-      if (!abortController.signal.aborted) {
+      if (isStartStillValid()) {
         message.error('视频组件未就绪，请刷新页面后重试');
       }
-      return finishStart(false);
+      return finishStart(false, 'no-video-element');
     }
 
     try {
@@ -953,9 +1116,12 @@ const CameraMonitor = () => {
       await videoEl.play();
     } catch (playErr) {
       console.error('Camera play error:', playErr);
+      debugLog('H5', 'CameraMonitor:startCamera:playFail', 'video.play failed', {
+        errorName: (playErr as { name?: string })?.name ?? 'unknown',
+      });
       releaseStream();
       message.error('摄像头画面无法播放，请检查浏览器权限或设备状态');
-      return finishStart(false);
+      return finishStart(false, 'play-failed');
     }
 
     const frameReady = await waitForVideoFrame(videoEl);
@@ -969,12 +1135,12 @@ const CameraMonitor = () => {
       trackState: videoTrack?.readyState ?? 'none',
     });
     // #endregion
-    if (!frameReady || abortController.signal.aborted) {
+    if (!frameReady || !isStartStillValid()) {
       releaseStream();
-      if (!abortController.signal.aborted) {
+      if (isStartStillValid()) {
         message.error('摄像头已打开但未收到画面，请检查设备连接或权限');
       }
-      return finishStart(false);
+      return finishStart(false, 'no-frame');
     }
 
     if (videoTrack && videoTrack.readyState !== 'live') {
@@ -983,6 +1149,8 @@ const CameraMonitor = () => {
       return finishStart(false);
     }
 
+    cameraSoftRetryCountRef.current = 0;
+    syncVideoTrackLive(true);
     isCameraReadyRef.current = true;
     setIsCameraReady(true);
     if (cameraStartAbortRef.current === abortController) {
@@ -996,6 +1164,14 @@ const CameraMonitor = () => {
     });
     // #endregion
     return finishStart(true);
+    } catch (err) {
+      console.error('[CameraMonitor] startCamera unexpected error:', err);
+      releaseStream();
+      if (isStartStillValid()) {
+        message.error('摄像头启动异常，请重试');
+      }
+      return finishStart(false, 'unexpected');
+    }
   };
   startCameraRef.current = startCamera;
 
@@ -1073,10 +1249,11 @@ const CameraMonitor = () => {
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    // Same stabilization as local detection to avoid "shaking" when clientWidth/clientHeight fluctuates.
     const rect = (monitorContainerRef.current || video).getBoundingClientRect();
     const cssW = Math.max(1, Math.round(rect.width || video.clientWidth || video.videoWidth || 640));
     const cssH = Math.max(1, Math.round(rect.height || video.clientHeight || video.videoHeight || 480));
+    if (cssW < 2 || cssH < 2) return;
+
     const dpr = Math.max(1, Math.min(2, Math.round((window.devicePixelRatio || 1) * 100) / 100));
     const prev = overlaySizeRef.current;
     if (prev.cssW !== cssW || prev.cssH !== cssH || prev.dpr !== dpr) {
@@ -1089,32 +1266,38 @@ const CameraMonitor = () => {
     }
     ctx.clearRect(0, 0, cssW, cssH);
 
-    const captureSize = captureSizeRef.current;
-    const scaleX = cssW / captureSize.width;
-    const scaleY = cssH / captureSize.height;
+    const cap = captureSizeRef.current;
+    const capW = cap.width > 0 ? cap.width : video.videoWidth;
+    const capH = cap.height > 0 ? cap.height : video.videoHeight;
+    const scaleX = cssW / capW;
+    const scaleY = cssH / capH;
+
+    const mirrorX = (rawX: number, rawW: number) => cssW - (rawX + rawW);
 
     faces.forEach((face) => {
       const fx = face.position.x * scaleX;
       const fy = face.position.y * scaleY;
-      const fw = Math.max(face.position.width * scaleX, 60);
-      const fh = Math.max(face.position.height * scaleY, 60);
+      const fw = Math.max(face.position.width * scaleX, 24);
+      const fh = Math.max(face.position.height * scaleY, 24);
 
-      let personXRaw: number, personYRaw: number, personW: number, personH: number;
+      let personXRaw: number;
+      let personYRaw: number;
+      let personW: number;
+      let personH: number;
 
       if (face.personBbox && face.personBbox.length >= 4) {
         personXRaw = face.personBbox[0] * scaleX;
         personYRaw = face.personBbox[1] * scaleY;
-        personW = Math.max(face.personBbox[2] * scaleX, 60);
-        personH = Math.max(face.personBbox[3] * scaleY, 80);
+        personW = Math.max(face.personBbox[2] * scaleX, 48);
+        personH = Math.max(face.personBbox[3] * scaleY, 64);
       } else {
-        personW = Math.min(canvas.width * 0.7, fw * 2.2);
-        personH = Math.min(canvas.height * 0.95, fh * 3.4);
+        personW = Math.min(cssW * 0.7, fw * 2.2);
+        personH = Math.min(cssH * 0.95, fh * 3.4);
         personXRaw = fx + fw / 2 - personW / 2;
         personYRaw = fy - fh * 0.35;
       }
 
-      // Video is mirrored by CSS; mirror drawing coordinates manually so text stays readable.
-      const x = cssW - (personXRaw + personW);
+      const x = mirrorX(personXRaw, personW);
       const y = personYRaw;
       const w = personW;
       const h = personH;
@@ -1122,11 +1305,8 @@ const CameraMonitor = () => {
       const clampedY = Math.max(0, Math.min(y, cssH - h));
 
       let color = '#faad14';
-      if (face.attentionLevel === 'high') {
-        color = '#00e676';
-      } else if (face.attentionLevel === 'low') {
-        color = '#ff5252';
-      }
+      if (face.attentionLevel === 'high') color = '#00e676';
+      else if (face.attentionLevel === 'low') color = '#ff5252';
 
       ctx.strokeStyle = color;
       ctx.lineWidth = 2.5;
@@ -1136,18 +1316,50 @@ const CameraMonitor = () => {
       const statusText = getAttentionText(face.attentionLevel);
       const confText = `${(face.confidence * 100).toFixed(0)}%`;
       const nameText = face.name || '未知';
+      const topLabel = `${nameText} · ${statusText} · ${face.attentionScore.toFixed(1)}分`;
 
-      const topLabel = `${nameText} ${statusText}`;
-      const behaviorHint = face.handRaised ? '举手' : (face.writingActive ? '写字' : (face.sleepingOnDesk ? '疑似趴桌' : ''));
-      ctx.font = 'bold 13px -apple-system, "SF Pro", "Segoe UI", sans-serif';
-      const topWidth = ctx.measureText(topLabel).width + 10;
+      const stateParts: string[] = [];
+      if (face.headOrientation) stateParts.push(face.headOrientation);
+      else if (face.stateType) stateParts.push(getStateText(face.stateType));
+      if (face.behaviorCls) {
+        stateParts.push(
+          face.behaviorClsConf != null
+            ? `${face.behaviorCls} ${(face.behaviorClsConf * 100).toFixed(0)}%`
+            : face.behaviorCls,
+        );
+      }
+      if (face.primaryReason) stateParts.push(face.primaryReason);
+      const stateLine = stateParts.join(' · ');
+
+      const behaviorHint = face.handRaised
+        ? '举手'
+        : face.writingActive || face.writingConfirmed
+          ? '写字'
+          : face.sleepingOnDesk
+            ? '疑似趴桌'
+            : '';
+
+      let labelY = clampedY - 22;
+      ctx.font = 'bold 13px -apple-system, "Segoe UI", sans-serif';
+      const topWidth = ctx.measureText(topLabel).width + 12;
       ctx.fillStyle = color;
-      ctx.fillRect(clampedX, clampedY - 22, Math.max(topWidth, w * 0.5), 22);
+      ctx.fillRect(clampedX, labelY, Math.max(topWidth, w * 0.55), 22);
       ctx.fillStyle = '#fff';
-      ctx.fillText(topLabel, clampedX + 5, clampedY - 6);
+      ctx.fillText(topLabel, clampedX + 6, labelY + 15);
+      labelY -= 4;
+
+      if (stateLine) {
+        labelY -= 18;
+        ctx.font = 'bold 11px -apple-system, "Segoe UI", sans-serif';
+        const stateWidth = ctx.measureText(stateLine).width + 12;
+        ctx.fillStyle = 'rgba(0,0,0,0.78)';
+        ctx.fillRect(clampedX, labelY, Math.max(stateWidth, w * 0.45), 18);
+        ctx.fillStyle = '#e3f2fd';
+        ctx.fillText(stateLine, clampedX + 6, labelY + 13);
+      }
 
       if (behaviorHint) {
-        ctx.font = 'bold 11px -apple-system, "SF Pro", "Segoe UI", sans-serif';
+        ctx.font = 'bold 11px -apple-system, "Segoe UI", sans-serif';
         const bWidth = ctx.measureText(behaviorHint).width + 10;
         ctx.fillStyle = 'rgba(0,0,0,0.72)';
         ctx.fillRect(clampedX, clampedY + 4, bWidth, 16);
@@ -1155,21 +1367,7 @@ const CameraMonitor = () => {
         ctx.fillText(behaviorHint, clampedX + 5, clampedY + 16);
       }
 
-      const poseBits: string[] = [];
-      if (face.pitchDeg != null && !Number.isNaN(face.pitchDeg)) poseBits.push(`P${face.pitchDeg.toFixed(0)}°`);
-      if (face.yawDeg != null && !Number.isNaN(face.yawDeg)) poseBits.push(`Y${face.yawDeg.toFixed(0)}°`);
-      if (face.personTrackId != null) poseBits.push(`T${face.personTrackId}`);
-      if (poseBits.length > 0) {
-        const poseLine = poseBits.join(' ');
-        ctx.font = 'bold 10px -apple-system, "SF Pro", "Segoe UI", sans-serif';
-        const pw = ctx.measureText(poseLine).width + 8;
-        ctx.fillStyle = 'rgba(25,45,85,0.78)';
-        ctx.fillRect(clampedX, clampedY + h - 34, pw, 15);
-        ctx.fillStyle = '#e3f2fd';
-        ctx.fillText(poseLine, clampedX + 4, clampedY + h - 22);
-      }
-
-      ctx.font = 'bold 11px -apple-system, "SF Pro", "Segoe UI", sans-serif';
+      ctx.font = 'bold 11px -apple-system, "Segoe UI", sans-serif';
       const confWidth = ctx.measureText(confText).width + 8;
       ctx.fillStyle = 'rgba(0,0,0,0.65)';
       ctx.fillRect(clampedX + w - confWidth - 4, clampedY + h - 16, confWidth, 16);
@@ -1177,35 +1375,14 @@ const CameraMonitor = () => {
       ctx.fillText(confText, clampedX + w - confWidth, clampedY + h - 4);
     });
   };
+  drawDetectionOverlayRef.current = drawDetectionOverlay;
 
-  const recordDetectionAttempt = (
-    faceCount: number,
-    isError = false,
-    opts?: { held?: boolean; occluded?: boolean }
-  ) => {
-    const validHit = faceCount > 0 && !opts?.held && !opts?.occluded;
+  const recordDetectionAttempt = (faceCount: number, isError = false) => {
     setDetectionStats((prev) => ({
       total: prev.total + 1,
-      success: prev.success + (validHit ? 1 : 0),
+      success: prev.success + (faceCount > 0 ? 1 : 0),
       failed: prev.failed + (isError ? 1 : 0),
     }));
-  };
-
-  const frameQualityWarningText = (reason?: string) => {
-    switch (reason) {
-      case 'camera_occluded':
-        return '摄像头可能被遮挡（如手挡住镜头）';
-      case 'too_dark':
-        return '画面过暗，请检查摄像头';
-      case 'too_bright':
-        return '画面过亮或强光直射';
-      case 'out_of_focus':
-        return '画面失焦或过于模糊';
-      case 'uniform_scene':
-        return '画面几乎无变化，无法分析';
-      default:
-        return '当前画面无法用于识别，请移开遮挡物';
-    }
   };
 
   const sendFrameToBackend = async () => {
@@ -1213,10 +1390,16 @@ const CameraMonitor = () => {
     // can be outdated. Interval is cleared in `stopMonitoring`, so we only
     // need to guard against concurrent requests via `detecting`.
     const now = Date.now();
-    lastTickAtRef.current = now;
-    if (!isMonitoringRef.current || detecting || !isCameraReadyRef.current) {
+    if (!isMonitoringRef.current) {
+      return;
+    }
+    tryHealCameraReady();
+    if (requestInFlightRef.current) {
+      return;
+    }
+    if (!isCameraReadyRef.current) {
       // #region agent log
-      if (isMonitoringRef.current && !isCameraReadyRef.current && !cameraSkipLoggedRef.current) {
+      if (!cameraSkipLoggedRef.current) {
         cameraSkipLoggedRef.current = true;
         debugLog('H5', 'CameraMonitor:sendFrame:skip', 'monitoring but camera not ready', {
           trackLive: streamRef.current?.getVideoTracks().some((t) => t.readyState === 'live') ?? false,
@@ -1224,10 +1407,9 @@ const CameraMonitor = () => {
         });
       }
       // #endregion
-      return;
-    }
-    if (requestInFlightRef.current) {
-      // 上一帧仍在推理：不再排队/中止，避免后端堆积（中止 fetch 不会取消服务端 YOLO）
+      if (streamRef.current?.getVideoTracks().some((t) => t.readyState === 'live')) {
+        scheduleCameraRestartRef.current('sendFrame-not-ready');
+      }
       return;
     }
     const sessionAtStart = monitorSessionRef.current;
@@ -1239,10 +1421,11 @@ const CameraMonitor = () => {
       if (localFaces.length > 0) {
         setDetectedFaces(localFaces);
         updateAttentionChart(localFaces);
+        drawDetectionOverlay(localFaces);
       } else {
         setDetectedFaces([]);
+        drawDetectionOverlay([]);
       }
-      frameCountRef.current++;
       return;
     }
 
@@ -1256,7 +1439,6 @@ const CameraMonitor = () => {
     requestInFlightRef.current = true;
     requestStartedAtRef.current = now;
     setLastError('');
-    frameCountRef.current++;
     let controller: AbortController | null = null;
 
     try {
@@ -1279,8 +1461,6 @@ const CameraMonitor = () => {
         recordDetectionAttempt(0);
         return;
       }
-      const heldFromPrevious = !!(result as any).heldFromPrevious;
-      const cameraOccluded = !!(result as any).cameraOccluded;
       // 如果监控已停止或会话已切换，丢弃旧响应，避免“关摄像头后还有结果”
       if (!isMonitoringRef.current || sessionAtStart !== monitorSessionRef.current) {
         return;
@@ -1288,7 +1468,7 @@ const CameraMonitor = () => {
 
       const faceCount = result.totalFaces ?? result.faces?.length ?? 0;
       console.log('[CameraMonitor] 后端返回结果:', faceCount, '张人脸');
-      recordDetectionAttempt(faceCount, false, { held: heldFromPrevious, occluded: cameraOccluded });
+      recordDetectionAttempt(faceCount);
       const ps = (result as any).persistStats;
       if (autoRecord && ps) {
         setLastPersistStats({
@@ -1377,31 +1557,13 @@ const CameraMonitor = () => {
 
   const processDetectionResult = (result: MonitoringResult) => {
     console.log('[CameraMonitor] 处理检测结果:', result.totalFaces, '张人脸');
-
-    if (result.cameraOccluded) {
-      const reason = result.frameQuality?.reason;
-      setCameraFrameWarning(frameQualityWarningText(reason));
-      setDetectedFaces([]);
-      drawDetectionOverlay([]);
-      updateAttentionChart([]);
-      return;
-    }
-    setCameraFrameWarning('');
-
-    if (result.heldFromPrevious) {
-      // 仅短暂补帧，不刷新趋势/统计，避免遮挡后仍显示高专注
-      if (detectedFaces.length > 0) {
-        drawDetectionOverlay(detectedFaces);
-      }
-      return;
-    }
     
     const mappedFacesRaw: DetectedFace[] = result.faces.map((face, index) => ({
       id: `face-${index}`,
       studentId: face.matched_student?.id || '',
       name: face.matched_student?.name || `未知-${index + 1}`,
       attentionScore: face.attention_score,
-      attentionLevel: (face.attention_level as 'high' | 'medium' | 'low') || 'medium',
+      attentionLevel: classifyAttentionScore(face.attention_score),
       confidence: face.confidence,
       position: {
         x: face.bbox[0],
@@ -1440,10 +1602,14 @@ const CameraMonitor = () => {
     const mappedFaces = mergeDuplicateFaces(mappedFacesRaw);
 
     if (mappedFaces.length === 0 && detectedFaces.length > 0) {
-      if (Date.now() - lastNonemptyFacesAtRef.current < 1200) {
+      if (Date.now() - lastNonemptyFacesAtRef.current < 4000) {
         drawDetectionOverlay(detectedFaces);
         return;
       }
+      setDetectedFaces([]);
+      drawDetectionOverlay([]);
+      updateAttentionChart([]);
+      return;
     }
     if (mappedFaces.length > 0) {
       lastNonemptyFacesAtRef.current = Date.now();
@@ -1480,26 +1646,6 @@ const CameraMonitor = () => {
     updateAttentionChart(mappedFaces);
   };
 
-  const initializeFPS = () => {
-    frameCountRef.current = 0;
-    lastTickAtRef.current = performance.now();
-    fpsEmaRef.current = 0;
-    console.log('[CameraMonitor] FPS初始化 - 帧数:', frameCountRef.current,
-      '时间戳:', lastTickAtRef.current, 'EMA:', fpsEmaRef.current);
-
-    // 清除之前的定时器
-    if (fpsTimerRef.current) {
-      clearTimeout(fpsTimerRef.current);
-    }
-
-    // 设置新的定时器，每500ms更新一次FPS
-    fpsTimerRef.current = window.setTimeout(() => {
-      if (isMonitoringRef.current) {
-        requestAnimationFrame(updateFPS);
-      }
-    }, 500);
-  };
-
   const startMonitoring = async () => {
     // #region agent log
     debugLog('H4', 'CameraMonitor:startMonitoring', 'user started monitoring', {
@@ -1518,13 +1664,34 @@ const CameraMonitor = () => {
     setLastError('');
     cameraSkipLoggedRef.current = false;
     setIsStartingCamera(true);
-
+    try {
     const ok = await startCamera();
-    setIsStartingCamera(false);
     // #region agent log
-    debugLog('H4', 'CameraMonitor:startMonitoring:afterCamera', 'startCamera finished', { ok });
+    debugLog('H4', 'CameraMonitor:startMonitoring:afterCamera', 'startCamera finished', {
+      ok,
+      isCameraReady: isCameraReadyRef.current,
+      trackLive: streamRef.current?.getVideoTracks().some((t) => t.readyState === 'live') ?? false,
+      videoWidth: videoRef.current?.videoWidth ?? 0,
+      hasSrcObject: Boolean(videoRef.current?.srcObject),
+    });
     // #endregion
-    if (!ok) return;
+    if (!ok) {
+      const trackLive = streamRef.current?.getVideoTracks().some((t) => t.readyState === 'live') ?? false;
+      tryHealCameraReady();
+      if (!trackLive && !(videoRef.current?.videoWidth)) {
+        return;
+      }
+      debugLog('H4', 'CameraMonitor:startMonitoring:partial', 'startCamera failed but stream may exist', {
+        trackLive,
+        videoWidth: videoRef.current?.videoWidth ?? 0,
+      });
+      if (!isCameraReadyRef.current) {
+        scheduleCameraRestartRef.current('start-partial');
+      }
+    }
+    } finally {
+      setIsStartingCamera(false);
+    }
 
     isMonitoringRef.current = true;
     setIsMonitoring(true);
@@ -1540,21 +1707,21 @@ const CameraMonitor = () => {
     setDetectionInterval(FAST_MONITOR_INTERVAL_MS);
     message.success('实时监控已启动');
 
-    window.setTimeout(() => {
-      // #region agent log
-      debugLog('H6', 'CameraMonitor:health3s', 'post-start health', {
+    const logMonitorHealth = (label: string) => {
+      debugLog('H6', `CameraMonitor:health:${label}`, 'monitor heartbeat', {
         monitoring: isMonitoringRef.current,
         cameraReady: isCameraReadyRef.current,
         trackLive: streamRef.current?.getVideoTracks().some((t) => t.readyState === 'live') ?? false,
         videoWidth: videoRef.current?.videoWidth ?? 0,
         hasSrcObject: Boolean(videoRef.current?.srcObject),
-      });
-      // #endregion
-    }, 3000);
+        requestInFlight: requestInFlightRef.current,
+      }, 'post-fix');
+    };
+    window.setTimeout(() => logMonitorHealth('3s'), 3000);
+    window.setTimeout(() => logMonitorHealth('15s'), 15000);
 
     void checkBackendHealth();
 
-    initializeFPS();
     window.setTimeout(() => {
       if (isMonitoringRef.current && isCameraReadyRef.current) {
         void sendFrameToBackend();
@@ -1654,13 +1821,10 @@ const CameraMonitor = () => {
         requestAbortRef.current = null;
       }
 
-      if (fpsTimerRef.current) {
-        cancelAnimationFrame(fpsTimerRef.current);
-        fpsTimerRef.current = null;
+      if (videoFpsRafRef.current) {
+        cancelAnimationFrame(videoFpsRafRef.current);
+        videoFpsRafRef.current = null;
       }
-      frameCountRef.current = 0;
-      lastTickAtRef.current = 0;
-      fpsEmaRef.current = 0;
       setFps(0);
 
       if (timerRef.current) {
@@ -1682,38 +1846,6 @@ const CameraMonitor = () => {
       setIsMonitoring(false);
       stopCamera();
     }
-  };
-
-  const updateFPS = () => {
-    if (!isMonitoringRef.current) return;
-
-    const now = performance.now();
-    const elapsed = now - (lastTickAtRef.current || now);
-
-    // 仅在时间间隔合理时计算FPS（至少100ms）
-    if (elapsed > 100) {
-      const instantFPS = elapsed > 0 ? (frameCountRef.current / (elapsed / 1000)) : 0;
-
-      // 使用EMA（指数移动平均）平滑FPS值，减少波动
-      fpsEmaRef.current = fpsEmaRef.current === 0
-        ? instantFPS
-        : (fpsEmaRef.current * 0.7 + instantFPS * 0.3);
-
-      // 确保FPS值在合理范围内
-      const smoothedFPS = Math.round(fpsEmaRef.current);
-      setFps(smoothedFPS);
-    }
-
-    // 重置帧计数器
-    frameCountRef.current = 0;
-    lastTickAtRef.current = now;
-
-    // 设置下一个定时器
-    fpsTimerRef.current = window.setTimeout(() => {
-      if (isMonitoringRef.current) {
-        requestAnimationFrame(updateFPS);
-      }
-    }, 500);
   };
 
   const stats = {
@@ -1924,6 +2056,8 @@ const CameraMonitor = () => {
                 playsInline
                 muted
                 style={{
+                  position: 'relative',
+                  zIndex: 1,
                   width: '100%',
                   height: '100%',
                   objectFit: 'cover',
@@ -1978,7 +2112,29 @@ const CameraMonitor = () => {
                 </div>
               )}
 
-              {isMonitoring && !isCameraReady && !isStartingCamera && (
+              {isMonitoring && !isCameraReady && !isStartingCamera && videoTrackLive && (
+                <div
+                  style={{
+                    position: 'absolute',
+                    top: 0,
+                    left: 0,
+                    width: '100%',
+                    height: '100%',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    backgroundColor: 'rgba(26,26,46,0.55)',
+                    flexDirection: 'column',
+                    gap: 12,
+                    zIndex: 5,
+                  }}
+                >
+                  <Spin size="large" />
+                  <Text style={{ color: '#ddd', fontSize: 15 }}>正在加载摄像头画面…</Text>
+                </div>
+              )}
+
+              {isMonitoring && !isCameraReady && !isStartingCamera && !videoTrackLive && (
                 <div
                   style={{
                     position: 'absolute',
@@ -2006,14 +2162,39 @@ const CameraMonitor = () => {
                 </div>
               )}
 
-              <canvas ref={overlayCanvasRef} style={{
-                position: 'absolute',
-                top: 0,
-                left: 0,
-                width: '100%',
-                height: '100%',
-                pointerEvents: 'none',
-              }} />
+              <canvas
+                ref={overlayCanvasRef}
+                style={{
+                  position: 'absolute',
+                  top: 0,
+                  left: 0,
+                  width: '100%',
+                  height: '100%',
+                  pointerEvents: 'none',
+                  zIndex: 6,
+                }}
+              />
+
+              {isMonitoring && isCameraReady && (
+                <div
+                  style={{
+                    position: 'absolute',
+                    top: 10,
+                    left: 10,
+                    zIndex: 7,
+                    pointerEvents: 'none',
+                    background: 'rgba(0,0,0,0.72)',
+                    color: '#fff',
+                    padding: '6px 12px',
+                    borderRadius: 8,
+                    fontSize: 13,
+                    fontWeight: 700,
+                    fontFamily: 'ui-monospace, monospace',
+                  }}
+                >
+                  {fps} FPS
+                </div>
+              )}
 
               {detecting && (
                 <div style={{
@@ -2032,27 +2213,7 @@ const CameraMonitor = () => {
                 </div>
               )}
 
-              {cameraFrameWarning && isMonitoring && (
-                <div style={{
-                  position: 'absolute',
-                  bottom: 10,
-                  left: '50%',
-                  transform: 'translateX(-50%)',
-                  background: 'rgba(250,140,22,0.92)',
-                  padding: '8px 20px',
-                  borderRadius: 20,
-                  color: '#fff',
-                  fontSize: 13,
-                  fontWeight: 500,
-                  maxWidth: '85%',
-                  textAlign: 'center',
-                  zIndex: 12,
-                }}>
-                  ⚠️ {cameraFrameWarning}
-                </div>
-              )}
-
-              {lastError && !detecting && !cameraFrameWarning && (
+              {lastError && !detecting && (
                 <div style={{
                   position: 'absolute',
                   bottom: 10,
@@ -2240,7 +2401,7 @@ const CameraMonitor = () => {
                             {' '}| 姿态: {getPostureText(face.postureType)}
                           </Text>
                           <Text type="secondary">
-                            置信度: {(face.confidence * 100).toFixed(0)}% | 分数: {face.attentionScore.toFixed(1)}
+                            置信度: {(face.confidence * 100).toFixed(0)}% | 分数: {face.attentionScore.toFixed(2)}
                             {face.primaryReason ? ` | 主因: ${face.primaryReason}` : ''}
                           </Text>
                           <Text type="secondary">
@@ -2302,7 +2463,10 @@ const CameraMonitor = () => {
               max={2000}
               step={50}
               value={detectionInterval}
-              onChange={(v) => setDetectionInterval(v)}
+              onChange={(v) => {
+                detectionIntervalUserSetRef.current = true;
+                setDetectionInterval(v);
+              }}
               marks={{ 500: '快(0.5s)', 800: '正常(0.8s)', 1200: '稳(1.2s)', 2000: '省资源(2s)' }}
             />
             <Text type="secondary">当前: {(detectionInterval / 1000).toFixed(1)}秒/次</Text>

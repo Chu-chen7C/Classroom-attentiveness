@@ -19,6 +19,8 @@ from pathlib import Path
 
 from ultralytics import YOLO
 
+from app.paths import backend_dir
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description='训练课堂行为 YOLO 检测器')
@@ -33,7 +35,8 @@ def main() -> None:
     parser.add_argument('--batch', type=int, default=8)
     parser.add_argument('--patience', type=int, default=25)
     parser.add_argument('--workers', type=int, default=4)
-    parser.add_argument('--project', default='runs/detect/classroom_behavior')
+    # Ultralytics 检测任务会自动加 runs/detect/ 前缀，此处勿写 runs/detect/ 以免路径重复嵌套
+    parser.add_argument('--project', default='classroom_behavior')
     parser.add_argument('--name', default='exp')
     parser.add_argument('--device', default='', help='cuda device id 或 cpu')
     args = parser.parse_args()
@@ -64,7 +67,7 @@ def main() -> None:
 
     results = model.train(**train_kw)
 
-    run_dir = Path(args.project) / args.name
+    run_dir = Path(backend_dir()) / 'runs' / 'detect' / args.project / args.name
     best = run_dir / 'weights' / 'best.pt'
     meta = {
         'data': str(data_path),

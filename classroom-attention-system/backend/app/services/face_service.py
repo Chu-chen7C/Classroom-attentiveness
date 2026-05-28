@@ -13,6 +13,7 @@ from app.services.attention_scoring import (
     apply_eye_status_adjustment,
     attention_level_from_score,
     expression_type_from_eye_status,
+    finalize_attention,
 )
 from app.paths import project_root, backend_dir
 from app.vision.camera_read import decode_payload_bgr
@@ -861,8 +862,18 @@ def _update_spatial_identity(bbox, image_shape, student, confidence, now_ts):
         _monitor_spatial_identity[key] = dict(payload)
 
 
-def _bootstrap_track_identity(tr, bbox, image_shape, now_ts, exclude_student_ids=None):
+def _bootstrap_track_identity(
+    tr,
+    bbox,
+    image_shape,
+    now_ts,
+    exclude_student_ids=None,
+    *,
+    multi_face_scene: bool = False,
+):
     if tr is None or image_shape is None:
+        return False
+    if multi_face_scene and bool(getattr(Config, 'MONITOR_DISABLE_SPATIAL_BOOTSTRAP_MULTI', True)):
         return False
     if tr.get('identity_cache') is not None:
         return False
@@ -923,34 +934,79 @@ def _empty_monitor_result(
     }
 
 
-def _collect_monitor_face_boxes(image_bgr):
-    """优先 YuNet（带置信度与关键点），失败时回退级联/DNN。"""
-    out = []
-    if _use_sface_pipeline():
-        for det in _yunet_detections_for_frame(image_bgr):
-            x, y, wb, hb = det['bbox']
-            out.append({
-                'x': int(x),
-                'y': int(y),
-                'width': int(wb),
-                'height': int(hb),
-                'yunet_confidence': float(det.get('confidence', 0.0)),
-                'has_landmarks': bool(det.get('landmarks')),
-            })
-        if out:
-            return out
+def _dedupe_face_candidates(candidates: list) -> list:
+    """按 IoU 合并重复检测框，保留 YuNet 分数更高者。"""
+    if len(candidates) < 2:
+        return candidates
+    ordered = sorted(
+        candidates,
+        key=lambda c: float(c.get('yunet_confidence') or 0.0),
+        reverse=True,
+    )
+    kept: list = []
+    for cand in ordered:
+        box = (cand['x'], cand['y'], cand['width'], cand['height'])
+        if any(iou(box, (k['x'], k['y'], k['width'], k['height'])) >= 0.45 for k in kept):
+            continue
+        kept.append(cand)
+    return kept
 
-    raw = _detect_faces_robust(image_bgr)
-    for (x, y, w, h) in raw:
+
+def _collect_monitor_face_boxes(image_bgr, *, high_load: bool = False):
+    """多阈值 YuNet + 级联/DNN 补充，提高课堂远景检出率。"""
+    out: list = []
+
+    def _push(x, y, w, h, yunet_conf, has_lm):
         out.append({
             'x': int(x),
             'y': int(y),
             'width': int(w),
             'height': int(h),
-            'yunet_confidence': None,
-            'has_landmarks': False,
+            'yunet_confidence': yunet_conf,
+            'has_landmarks': bool(has_lm),
         })
-    return out
+
+    svc = _get_embedding_service()
+    if _use_sface_pipeline() and svc is not None and svc.is_ready():
+        base_thr = float(getattr(Config, 'VISION_YUNET_FACE_CONF', 0.45))
+        thresholds = [base_thr, max(0.32, base_thr - 0.08), max(0.28, base_thr - 0.12)]
+        if high_load:
+            thresholds = thresholds[:2]
+        for thr in thresholds:
+            for det in svc.detect_faces_with_rows(image_bgr, conf_threshold=thr):
+                x, y, wb, hb = det['bbox']
+                _push(x, y, wb, hb, float(det.get('confidence', 0.0)), bool(det.get('landmarks')))
+            if out:
+                break
+
+    robust = _detect_faces_robust(image_bgr)
+    for (x, y, w, h) in robust:
+        box = (int(x), int(y), int(w), int(h))
+        if any(
+            iou(box, (c['x'], c['y'], c['width'], c['height'])) >= 0.35
+            for c in out
+        ):
+            continue
+        _push(x, y, w, h, None, False)
+
+    return _dedupe_face_candidates(out)
+
+
+def _match_candidate_meta(face_candidates: list, bbox: tuple) -> Optional[dict]:
+    """稳定化后框与 YuNet 元数据按 IoU 对齐（坐标略有偏移时仍能匹配）。"""
+    best = None
+    best_iou = 0.0
+    for cand in face_candidates:
+        ov = iou(
+            tuple(map(int, bbox)),
+            (cand['x'], cand['y'], cand['width'], cand['height']),
+        )
+        if ov > best_iou:
+            best_iou = ov
+            best = cand
+    if best_iou < 0.18:
+        return None
+    return best
 
 
 def _is_viable_monitor_face(w, h, image_shape, relaxed=False):
@@ -2721,7 +2777,7 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
         if pose_info.get('ready'):
             scene_persons = pose_info.get('persons', [])
 
-    face_candidates = _collect_monitor_face_boxes(image)
+    face_candidates = _collect_monitor_face_boxes(image, high_load=high_load)
     faces_raw_tuples = [
         (c['x'], c['y'], c['width'], c['height']) for c in face_candidates
     ]
@@ -2745,23 +2801,23 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
 
     faces = []
     multi_face_scene = len(faces_stabilized) >= 2
+    ih, iw = image.shape[:2]
     for (x, y, w, h) in faces_stabilized:
-        if not _is_viable_monitor_face(w, h, image.shape, relaxed=multi_face_scene):
+        relaxed_face = multi_face_scene or (
+            max(w, h) < int(_calibration.get('monitor_min_face_px', 52)) * 1.15
+            or (w * h) / max(1.0, ih * iw) < float(_calibration.get('monitor_min_face_area_ratio', 0.01)) * 1.4
+        )
+        if not _is_viable_monitor_face(w, h, image.shape, relaxed=relaxed_face or multi_face_scene):
             continue
-        best_cand = None
-        best_ov = 0.0
-        for cand in face_candidates:
-            ov = iou((x, y, w, h), (cand['x'], cand['y'], cand['width'], cand['height']))
-            if ov > best_ov:
-                best_ov = ov
-                best_cand = cand
-        yunet_c = best_cand.get('yunet_confidence') if best_cand else None
-        has_lm = bool(best_cand.get('has_landmarks')) if best_cand else False
+        meta = _match_candidate_meta(face_candidates, (x, y, w, h))
+        yunet_c = meta.get('yunet_confidence') if meta else None
+        has_lm = bool(meta.get('has_landmarks')) if meta else False
         check = validate_face_detection(
             image,
             (x, y, w, h),
             yunet_confidence=yunet_c,
             has_landmarks=has_lm,
+            relaxed=relaxed_face,
         )
         if not check.get('valid'):
             continue
@@ -3035,11 +3091,15 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
                     geo_head_down=geo_head_down,
                     head_down_state=(state == 'head_down'),
                 )
+                # 3 秒窗内 αᵢ 加权融合分（classifier 缓冲），作为展示分基准
                 cls_score = float(cls_result['attention_score'])
-                attention_score = round(
-                    blend * cls_score + (1.0 - blend) * float(attention_score),
-                    2,
-                )
+                if blend >= 0.99:
+                    attention_score = cls_score
+                else:
+                    attention_score = round(
+                        blend * cls_score + (1.0 - blend) * float(attention_score),
+                        2,
+                    )
                 if blend >= 0.5 and not (geo_head_down or state == 'head_down'):
                     state = cls_result.get('state_type', state)
                 behavior_cls = cls_result.get('behavior_cls')
@@ -3242,6 +3302,8 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
                     behavior_cls = '低头不看黑板'
                 head_orientation = '低头'
 
+        attention_score, level = finalize_attention(attention_score)
+
         primary_reason = resolve_primary_reason(
             writing_confirmed=writing_confirmed,
             hand_raised=bool(behavior_ctx.get('handRaised')),
@@ -3310,11 +3372,15 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
             if do_full_recognition:
                 recog_roi = image[ry1:ry2, rx1:rx2]
                 current_features = extract_face_features_from_roi(recog_roi, image, (x, y, w, h))
+                margin_floor = None
+                if len(faces) >= 2 and len(known_features_list) >= 2:
+                    margin_floor = float(getattr(Config, 'MONITOR_IDENTITY_MIN_MARGIN_MULTI', 0.035))
                 recog_result = recognize_face_from_features(
                     current_features,
                     known_features_list,
                     exclude_indices=frame_assigned_indices,
                     distance_threshold=monitor_match_threshold,
+                    min_margin_floor=margin_floor,
                 )
 
                 if recog_result.get('matched') and recog_result.get('matchIndex', -1) >= 0:
@@ -3370,6 +3436,7 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
                 _bootstrap_track_identity(
                     tr, (sx, sy, sw, sh), image.shape, now_ts,
                     exclude_student_ids=frame_assigned_student_ids,
+                    multi_face_scene=(len(faces) >= 2),
                 )
             cache = tr.get('identity_cache') if tr else None
             cache_keep_sec = float(_calibration.get('cache_keep_sec', 4.5))
@@ -3544,7 +3611,7 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
         results.append({
             'bbox': [int(sx), int(sy), int(sw), int(sh)],
             'confidence': round(face_box.get('confidence', 0.85), 3),
-            'attention_score': round(attention_score, 2),
+            'attention_score': attention_score,
             'attention_level': level,
             'state_type': state,
             'eye_status': stable_eye,
@@ -3663,6 +3730,7 @@ def recognize_face_from_features(
     known_features_list: list,
     exclude_indices=None,
     distance_threshold: Optional[float] = None,
+    min_margin_floor: Optional[float] = None,
 ) -> dict:
     """
     使用已提取的人脸特征向量进行比对（不再触发级联检测）。
@@ -3770,6 +3838,8 @@ def recognize_face_from_features(
     min_margin = max(min_margin, float(_calibration.get('min_match_margin', 0.045)) * margin_scale)
     if is_small_gallery:
         min_margin = min(min_margin, 0.012)
+    if min_margin_floor is not None:
+        min_margin = max(min_margin, float(min_margin_floor))
 
     matched_by_distance_margin = (best_distance < threshold) and (margin >= min_margin)
     matched = matched_by_distance_margin

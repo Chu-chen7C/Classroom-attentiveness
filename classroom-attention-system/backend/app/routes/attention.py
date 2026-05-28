@@ -48,10 +48,17 @@ def _serialize_review_student(row: dict) -> dict:
 
 
 def _serialize_review_timeline(row: dict) -> dict:
+    from app.services.attention_scoring import attention_level_from_score
+
     d = dict(row)
+    score = _json_float(d.get('attention_score'))
+    level = d.get('attention_level')
+    if level not in ('high', 'medium', 'low') and score is not None:
+        level = attention_level_from_score(float(score))
     return {
         'state_type': d.get('state_type') or 'looking_forward',
-        'attention_score': _json_float(d.get('attention_score')),
+        'attention_score': score,
+        'attention_level': level,
         'start_time': format_datetime(d.get('start_time')),
         'end_time': format_datetime(d.get('end_time')),
         'duration_seconds': int(d.get('duration_seconds') or 0),
@@ -355,8 +362,9 @@ def get_realtime_data(classroom_id):
     for r in rows or []:
         online = r.get('recorded_at') is not None
         if online:
-            level = (r.get('attention_level') or 'medium').lower()
-            score = float(r['attention_score'] or 0)
+            from app.services.attention_scoring import finalize_attention
+
+            score, level = finalize_attention(float(r['attention_score'] or 0))
         else:
             level = 'offline'
             score = 0.0
@@ -690,13 +698,12 @@ def review_history(classroom_id):
             (classroom_id, *sess_params),
         )
 
-        timeline_data = execute_query(
+        timeline_raw = execute_query(
             f"""SELECT COALESCE(bd.state_type, 'looking_forward') AS state_type,
                       bd.attention_score,
+                      bd.confidence,
                       bd.recorded_at AS start_time,
-                      CAST(NULL AS DATETIME2) AS end_time,
-                      0 AS duration_seconds,
-                      CAST(NULL AS NVARCHAR(200)) AS state_details,
+                      bd.student_id,
                       s.real_name
                FROM BehaviorDetail bd
                JOIN Students s ON s.id = bd.student_id
@@ -706,6 +713,10 @@ def review_history(classroom_id):
                ORDER BY bd.recorded_at ASC""",
             (classroom_id, *sess_params),
         )
+        from app.utils.timeline_window import aggregate_timeline_windows, fusion_window_sec
+
+        timeline_data = aggregate_timeline_windows(timeline_raw, time_key='start_time')
+        window_sec = fusion_window_sec()
 
         live = compute_scoped_session_stats(
             classroom_id, s['session_id'], s['start_time'], s['end_time'],
@@ -728,6 +739,7 @@ def review_history(classroom_id):
             'lowRate': eff['lowRate'],
             'students': [_serialize_review_student(sd) for sd in students_data],
             'timeline': [_serialize_review_timeline(t) for t in timeline_data],
+            'windowSeconds': window_sec,
         })
 
     overall_stats = _get_overall_classroom_stats(classroom_id, days)

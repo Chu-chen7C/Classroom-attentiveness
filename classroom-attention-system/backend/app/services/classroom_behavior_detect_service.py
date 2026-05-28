@@ -57,6 +57,8 @@ def _discover_model_path() -> Optional[Path]:
     explicit = str(getattr(Config, 'BEHAVIOR_DET_MODEL_PATH', '') or '').strip()
     if explicit:
         p = Path(explicit)
+        if not p.is_file():
+            p = Path(backend_dir()) / explicit
         if p.is_file():
             return p.resolve()
 
@@ -64,6 +66,7 @@ def _discover_model_path() -> Optional[Path]:
     candidates: List[Path] = []
     for base in (
         root / 'runs' / 'detect' / 'classroom_behavior',
+        root / 'runs' / 'detect' / 'runs',
         root / 'runs' / 'classroom_behavior_detect',
         root / 'models',
     ):
@@ -81,16 +84,17 @@ def _init_model() -> bool:
     global _model, _model_ready, _model_path, _model_init_failed, _class_names
     if _model_ready and _model is not None:
         return True
-    if _model_init_failed:
-        return False
     if not getattr(Config, 'BEHAVIOR_DET_ENABLED', True):
         return False
 
     with _init_lock:
         if _model_ready and _model is not None:
             return True
-        if _model_init_failed:
+        explicit = str(getattr(Config, 'BEHAVIOR_DET_MODEL_PATH', '') or '').strip()
+        if _model_init_failed and not explicit:
             return False
+        if _model_init_failed and explicit:
+            _model_init_failed = False
         path = _discover_model_path()
         if path is None:
             _model_init_failed = True
