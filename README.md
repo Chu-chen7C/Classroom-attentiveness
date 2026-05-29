@@ -1,0 +1,154 @@
+# 课堂专注度智能分析系统
+
+基于计算机视觉的课堂学生专注度实时分析系统。通过摄像头采集画面，结合人脸识别、人体姿态与行为检测，对每位学生的专注状态（高 / 中 / 低）进行量化评估，为教师提供实时监控、历史回顾与报表导出等功能。
+
+**Gitee 仓库：** https://gitee.com/tianyou_y/Classroom-attentiveness
+
+---
+
+## 核心功能
+
+| 模块 | 说明 |
+|------|------|
+| 实时监控 | 摄像头画面实时分析，展示全班专注度与行为状态 |
+| 人脸识别 | 检测并匹配已注册学生身份 |
+| 专注度评分 | 融合表情、姿态、行为等多维信号，输出高 / 中 / 低等级 |
+| 行为检测 | 识别趴桌、举手、写字、聊天、低头等课堂行为 |
+| 历史与报表 | 会话记录、趋势统计、数据导出 |
+| 学生门户 | 学生账号登录查看说明（采集与分析在教师端完成） |
+
+---
+
+## 技术栈
+
+| 层级 | 技术 |
+|------|------|
+| 后端 | Python 3.8+、Flask、Flask-SocketIO、SQL Server |
+| 前端 | React 18、TypeScript、Vite、Ant Design 5 |
+| 视觉 | YOLO11n-pose、YuNet / SFace（OpenCV）、自训练 YOLO11n-cls / detect |
+
+---
+
+## 仓库说明
+
+本仓库仅包含**可运行与复现项目所需的核心内容**：
+
+- ✅ 前后端源码（`classroom-attention-system/`）
+- ✅ 依赖配置（`requirements.txt`、`package.json`、`package-lock.json`）
+- ✅ 环境示例（`backend/.env.example`）
+- ✅ 数据库脚本（`schema.sql`、迁移脚本）
+- ✅ 模型下载脚本（`scripts/download_models.py`）
+- ✅ 前端静态资源（图标 SVG 等）
+
+以下内容**不会**提交到 Git（由 `.gitignore` 自动排除，需在本地自行准备）：
+
+- ❌ `node_modules/`、`venv/`、`.idea/` 等本地环境
+- ❌ `dist/`、`build/` 等构建产物
+- ❌ `.env` 等含密钥的配置文件
+- ❌ `*.pt` 模型权重（运行前执行下载脚本）
+- ❌ `uploads/` 运行时上传的人脸与训练图片
+- ❌ 日志、缓存、数据集与训练产物
+
+更详细的目录说明、API 与配置项见：[`classroom-attention-system/README.md`](classroom-attention-system/README.md)
+
+---
+
+## 项目结构
+
+```
+.
+├── README.md                          # 本文件（仓库总览）
+├── classroom-attention-system/        # 主项目目录
+│   ├── README.md                      # 详细安装与 API 文档
+│   ├── backend/                       # Flask 后端
+│   │   ├── app/                       # 路由、服务、视觉算法
+│   │   ├── requirements.txt
+│   │   ├── .env.example               # 环境变量模板（复制为 .env）
+│   │   ├── schema.sql
+│   │   └── scripts/download_models.py # 下载 AI 模型
+│   └── frontend/                      # React 前端
+│       ├── package.json
+│       └── src/
+└── push-gitee.ps1                     # 本地推送到 Gitee 的辅助脚本（可选）
+```
+
+---
+
+## 快速开始
+
+### 环境要求
+
+- Windows 10/11（推荐）
+- Python 3.8+
+- Node.js 16+
+- SQL Server 2019+（支持 Windows 集成身份验证）
+
+### 1. 克隆仓库
+
+```bash
+git clone https://gitee.com/tianyou_y/Classroom-attentiveness.git
+cd Classroom-attentiveness/classroom-attention-system
+```
+
+### 2. 后端
+
+```bash
+cd backend
+python -m venv venv
+venv\Scripts\activate
+pip install -r requirements.txt
+
+copy .env.example .env
+# 编辑 .env：配置 DB_SERVER、DB_DATABASE 等
+
+python init_db.py
+python scripts/download_models.py
+python scripts/download_models.py --yolo11
+
+python run.py
+```
+
+后端默认地址：`http://127.0.0.1:5000`
+
+### 3. 前端
+
+新开终端：
+
+```bash
+cd classroom-attention-system/frontend
+npm install
+npm run dev
+```
+
+前端默认地址：`http://localhost:3000`
+
+### 4. 使用
+
+1. 浏览器打开 `http://localhost:3000`
+2. 注册 / 登录教师账号
+3. 在「人脸注册」录入学生人脸
+4. 进入「摄像头监控」或「实时监控」开始使用
+
+---
+
+## 配置要点
+
+复制 `backend/.env.example` 为 `backend/.env`，至少配置：
+
+| 变量 | 说明 |
+|------|------|
+| `DB_SERVER` | SQL Server 实例名 |
+| `DB_DATABASE` | 数据库名 |
+| `DB_DRIVER` | ODBC 驱动，如 `ODBC Driver 17 for SQL Server` |
+| `DB_TRUSTED_CONNECTION` | Windows 身份验证填 `yes` |
+| `SECRET_KEY` | Flask / JWT 密钥（自行生成） |
+
+AI 互动建议（可选）需配置 `GLM_API_KEY` 等，详见 `.env.example`。
+
+---
+
+## 许可证
+
+本项目仅供学习与研究使用。
+
+如有问题，请在 Gitee 仓库提交 Issue。

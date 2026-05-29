@@ -75,8 +75,8 @@ classroom-attention-system/
 ### 1. 克隆项目
 
 ```bash
-git clone <your-repo-url>
-cd classroom-attention-system
+git clone https://gitee.com/tianyou_y/Classroom-attentiveness.git
+cd Classroom-attentiveness/classroom-attention-system
 ```
 
 ### 2. 后端设置
@@ -177,7 +177,7 @@ npm run dev
 
 ### AI 模型配置
 
-监控与训练统一使用 **YOLO11n**（Ultralytics，见 `docs/yolo11-training.md`）：
+监控与训练统一使用 **YOLO11n**（Ultralytics）：
 
 | 文件 | 用途 |
 |------|------|
