@@ -160,12 +160,11 @@ dmypy.json
 # Cython debug symbols
 cython_debug/
 
-# PyCharm
-#  JetBrains specific template is maintained in a separate JetBrains.gitignore that can
-#  be found at https://github.com/github/gitignore/blob/main/Global/JetBrains.gitignore
-#  and can be added to the global gitignore or merged into this file.  For a more nuclear
-#  option (not recommended) you can uncomment the following to ignore the entire idea folder.
-#.idea/
+# IDE（本地配置，勿提交）
+.idea/
+.vscode/
+*.suo
+*.user
 
 # Ruff stuff:
 .ruff_cache/
@@ -191,7 +190,9 @@ backend-env/
 *.pt
 *.pth
 
-# Debug / runtime logs
+# 日志与缓存（运行时产生）
+*.log
+logs/
 debug*.log
 debug-*.log
 
@@ -215,8 +216,9 @@ Project Description
 /package-lock.json
 /package.json
 
-# Root dev / test scripts
+# 根目录临时测试脚本
 /test_*.py
+/test_recog.py
 /test_photo.jpg
 
 # Push helpers (optional local only)
