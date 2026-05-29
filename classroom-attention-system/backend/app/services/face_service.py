@@ -48,13 +48,27 @@ from app.vision.behavior_evidence import (
 from app.services.attention_breakdown import build_score_breakdown, resolve_primary_reason
 from app.services import attention_classifier_service as _attn_cls
 from app.services import classroom_behavior_detect_service as _beh_det
-
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger('FaceService')
-_DEBUG_LOG_PATH = os.path.join(
-    os.path.abspath(os.path.join(project_root(), '..')),
-    'debug-bafe9a.log',
+from app.services.monitor.calibration import (
+    apply_startup_calibration_profile,
+    get_calibration,
+    get_calibration_state,
+    update_calibration,
 )
+from app.services.monitor.recognition import (
+    parse_registered_templates,
+    recognize_face_from_features,
+    recognition_threshold_for_dim,
+)
+
+logger = logging.getLogger('FaceService')
+_calibration = get_calibration_state()
+
+
+def _debug_log(message, data, hypothesis_id, run_id='pre-fix'):
+    """Legacy hook — 统一走 logger.debug，不再写本地 debug 文件。"""
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug('%s [%s] %s', message, hypothesis_id, data)
+
 
 # 线程锁保护模型初始化
 _init_lock = threading.Lock()
@@ -118,105 +132,6 @@ def _validate_model_files():
             missing.append(f"{name}: {path}")
     if missing:
         raise FileNotFoundError(f"缺少必需模型文件:\n" + "\n".join(missing))
-_calibration = {
-    'min_face_area_ratio': 0.0045,
-    'min_face_blur': 48.0,
-    'min_match_confidence': 0.05,
-    'min_match_margin': 0.03,
-    'reid_similarity': 0.86,
-    'reid_margin': 0.045,
-    'id_confirm_min_votes': 2,
-    'id_switch_min_votes': 4,
-    'id_lock_sec': 2.8,
-    'spatial_gate': 0.22,
-    'spatial_switch_gate': 0.16,
-    'cache_keep_sec': 5.2,
-    'reid_update_min_conf': 0.18,
-    'head_down_switch_extra_votes': 2,
-    'live_face_conf_gate': 0.18,
-    'face_reid_consistency_required': 1,
-    'track_ttl_sec': 8.0,
-    'track_match_score': 0.32,
-    'spatial_identity_hold_sec': 45.0,
-    'identity_vote_decay': 0.05,
-    'result_hold_sec': 4.0,
-    'monitor_min_face_px': 52,
-    'monitor_min_face_area_ratio': 0.01,
-}
-_calibration_profile = 'manual'
-_calibration_profiles = {
-    # 3-6m: close classroom camera (front row emphasis)
-    'classroom_near': {
-        'min_face_area_ratio': 0.0060,
-        'min_face_blur': 62.0,
-        'min_match_confidence': 0.08,
-        'min_match_margin': 0.055,
-        'reid_similarity': 0.86,
-        'reid_margin': 0.05,
-        'id_confirm_min_votes': 2,
-        'id_switch_min_votes': 4,
-        'id_lock_sec': 2.4,
-        'spatial_gate': 0.24,
-        'spatial_switch_gate': 0.18,
-    },
-    # 6-15m: standard classroom view (recommended default)
-    'classroom_mid': {
-        'min_face_area_ratio': 0.0045,
-        'min_face_blur': 65.0,
-        'min_match_confidence': 0.06,
-        'min_match_margin': 0.03,
-        'reid_similarity': 0.87,
-        'reid_margin': 0.055,
-        'id_confirm_min_votes': 2,
-        'id_switch_min_votes': 5,
-        'id_lock_sec': 10.0,
-        'spatial_gate': 0.22,
-        'spatial_switch_gate': 0.16,
-        'cache_keep_sec': 12.0,
-        'reid_update_min_conf': 0.2,
-        'head_down_switch_extra_votes': 2,
-        'live_face_conf_gate': 0.2,
-        'face_reid_consistency_required': 1,
-    },
-    # 15m+ (long distance): stronger anti-false-match constraints
-    'classroom_far': {
-        'min_face_area_ratio': 0.0030,
-        'min_face_blur': 72.0,
-        'min_match_confidence': 0.12,
-        'min_match_margin': 0.08,
-        'reid_similarity': 0.90,
-        'reid_margin': 0.07,
-        'id_confirm_min_votes': 3,
-        'id_switch_min_votes': 6,
-        'id_lock_sec': 3.6,
-        'spatial_gate': 0.18,
-        'spatial_switch_gate': 0.12,
-        'cache_keep_sec': 6.0,
-        'reid_update_min_conf': 0.24,
-        'head_down_switch_extra_votes': 3,
-        'live_face_conf_gate': 0.24,
-        'face_reid_consistency_required': 1,
-    },
-}
-
-
-def _debug_log(message, data, hypothesis_id, run_id='pre-fix'):
-    # region agent log
-    try:
-        payload = {
-            'sessionId': 'bafe9a',
-            'runId': run_id,
-            'hypothesisId': hypothesis_id,
-            'location': 'backend/app/services/face_service.py',
-            'message': message,
-            'data': data,
-            'timestamp': int(time.time() * 1000),
-        }
-        with open(_DEBUG_LOG_PATH, 'a', encoding='utf-8') as f:
-            f.write(json.dumps(payload, ensure_ascii=False) + '\n')
-    except Exception:
-        pass
-    # endregion
 
 
 def _normalize_vector(vec):
@@ -1609,72 +1524,6 @@ def _cosine_similarity(a, b):
     return float(np.dot(va, vb) / (na * nb))
 
 
-def _parse_registered_templates(known_entry):
-    """
-    Parse stored face enrollment payload from DB.
-    Supports:
-    1) Legacy CSV vector string
-    2) JSON payload with prototype + templates
-    """
-    vectors = []
-    quality_weights = []
-
-    if isinstance(known_entry, (bytearray, memoryview)):
-        try:
-            known_entry = bytes(known_entry)
-        except Exception:
-            return vectors, quality_weights
-    if isinstance(known_entry, bytes):
-        try:
-            known_entry = known_entry.decode('utf-8')
-        except Exception:
-            return vectors, quality_weights
-
-    if isinstance(known_entry, str):
-        text = known_entry.strip()
-        if not text:
-            return vectors, quality_weights
-        if text.startswith('{'):
-            try:
-                payload = json.loads(text)
-                if isinstance(payload, dict):
-                    proto = payload.get('prototype')
-                    if isinstance(proto, list) and len(proto) > 0:
-                        vectors.append([float(x) for x in proto])
-                        quality_weights.append(1.0)
-                    templates = payload.get('templates')
-                    if isinstance(templates, list):
-                        for t in templates:
-                            if not isinstance(t, dict):
-                                continue
-                            vec = t.get('vector')
-                            if not isinstance(vec, list) or len(vec) == 0:
-                                continue
-                            vectors.append([float(x) for x in vec])
-                            q = t.get('quality', 0.8)
-                            quality_weights.append(max(0.2, min(1.5, float(q))))
-                    return vectors, quality_weights
-            except Exception:
-                # fallback to CSV parser
-                pass
-
-        try:
-            vec = [float(x) for x in text.split(',') if x != '']
-            if vec:
-                vectors.append(vec)
-                quality_weights.append(1.0)
-            return vectors, quality_weights
-        except Exception:
-            return vectors, quality_weights
-
-    if isinstance(known_entry, (list, np.ndarray)):
-        vec = list(known_entry)
-        if vec:
-            vectors.append([float(x) for x in vec])
-            quality_weights.append(1.0)
-    return vectors, quality_weights
-
-
 def _extract_reid_embedding(image_bgr, person_bbox, target_dim=128):
     if image_bgr is None or person_bbox is None:
         return [0.0] * target_dim
@@ -1877,45 +1726,6 @@ def _stabilize_identity_for_track(track_id, candidate_student, candidate_confide
     return out_student
 
 
-def get_calibration():
-    payload = dict(_calibration)
-    payload['profile'] = _calibration_profile
-    payload['cameraDistanceM'] = float(getattr(Config, 'CAMERA_DISTANCE_M', 10.0))
-    payload['cameraFovDeg'] = float(getattr(Config, 'CAMERA_FOV_DEG', 78.0))
-    return payload
-
-
-def update_calibration(data: dict):
-    global _calibration_profile
-    if not isinstance(data, dict):
-        return get_calibration()
-    profile = data.get('profile')
-    if isinstance(profile, str) and profile in _calibration_profiles:
-        _calibration.update(_calibration_profiles[profile])
-        _calibration_profile = profile
-    float_keys = {
-        'min_face_area_ratio', 'min_face_blur', 'min_match_confidence',
-        'min_match_margin', 'reid_similarity', 'reid_margin', 'id_lock_sec',
-        'spatial_gate', 'spatial_switch_gate', 'cache_keep_sec', 'reid_update_min_conf',
-        'live_face_conf_gate'
-    }
-    int_keys = {'id_confirm_min_votes', 'id_switch_min_votes', 'head_down_switch_extra_votes', 'face_reid_consistency_required'}
-    for k, v in data.items():
-        if k in float_keys:
-            try:
-                _calibration[k] = float(v)
-            except Exception:
-                pass
-        elif k in int_keys:
-            try:
-                _calibration[k] = int(v)
-            except Exception:
-                pass
-    if any(k in data for k in list(float_keys) + list(int_keys)):
-        _calibration_profile = 'manual'
-    return get_calibration()
-
-
 def _get_system_load():
     now = time.perf_counter()
     cache = _system_load_cache
@@ -1928,27 +1738,6 @@ def _get_system_load():
             pass
         cache['ts'] = now
     return cache['cpu'], cache['memory']
-
-
-def _apply_startup_calibration_profile():
-    global _calibration_profile
-    profile = str(getattr(Config, 'RECOG_CALIBRATION_PROFILE', 'classroom_mid')).strip()
-    if profile not in _calibration_profiles:
-        profile = 'classroom_mid'
-
-    # Auto-select by distance/fov if profile not explicitly trusted.
-    distance_m = float(getattr(Config, 'CAMERA_DISTANCE_M', 10.0))
-    fov_deg = float(getattr(Config, 'CAMERA_FOV_DEG', 78.0))
-    if distance_m >= 15.0:
-        profile = 'classroom_far'
-    elif distance_m <= 6.0 and fov_deg <= 75.0:
-        profile = 'classroom_near'
-    elif profile not in _calibration_profiles:
-        profile = 'classroom_mid'
-
-    _calibration.update(_calibration_profiles.get(profile, _calibration_profiles['classroom_mid']))
-    _calibration_profile = profile
-    logger.info(f"[Calib] startup profile={profile}, distance={distance_m}m, fov={fov_deg}deg")
 
 
 def _update_behavior_context(
@@ -3381,6 +3170,7 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
                     exclude_indices=frame_assigned_indices,
                     distance_threshold=monitor_match_threshold,
                     min_margin_floor=margin_floor,
+                    fast_bootstrap=_in_fast_identity_bootstrap(),
                 )
 
                 if recog_result.get('matched') and recog_result.get('matchIndex', -1) >= 0:
@@ -3712,215 +3502,6 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
     return result
 
 
-def _recognition_threshold_for_dim(feature_dim: int) -> float:
-    """
-    SFace 128D 应使用约 0.40 的余弦距离阈值。
-    若 .env 仍保留旧 LBP 的 0.85，自动纠正，避免「距离总通过、区分度总失败」。
-    """
-    cfg_thr = float(getattr(Config, 'FACE_RECOGNITION_THRESHOLD', 0.40))
-    if feature_dim <= 256:
-        if cfg_thr > 0.55:
-            return 0.42
-        return max(0.30, min(0.55, cfg_thr))
-    return cfg_thr if cfg_thr >= 0.50 else 0.85
-
-
-def recognize_face_from_features(
-    current_features,
-    known_features_list: list,
-    exclude_indices=None,
-    distance_threshold: Optional[float] = None,
-    min_margin_floor: Optional[float] = None,
-) -> dict:
-    """
-    使用已提取的人脸特征向量进行比对（不再触发级联检测）。
-    对 L2 归一化向量使用余弦距离，比欧氏距离更稳定。
-    多模板取最佳匹配，加权质量分数。
-    exclude_indices: 本帧已占用的 gallery 下标，避免多人同时匹配到同一人。
-    distance_threshold: 监控场景可略放宽距离阈值。
-    """
-    excluded = set(exclude_indices or [])
-    if current_features is None:
-        return {'matched': False, 'error': '未检测到人脸'}
-
-    cur_arr = np.array(current_features, dtype=np.float32)
-    cur_norm = float(np.linalg.norm(cur_arr))
-    if cur_norm <= 1e-8:
-        return {'matched': False, 'error': '零向量'}
-    cur_normed = cur_arr / cur_norm
-    feat_dim = int(len(cur_normed))
-
-    gallery_dim = None
-    for known in known_features_list:
-        vecs, _ = _parse_registered_templates(known)
-        if vecs and len(vecs[0]) > 0:
-            gallery_dim = len(vecs[0])
-            break
-    if gallery_dim is not None and abs(gallery_dim - feat_dim) > 64:
-        return {
-            'matched': False,
-            'rejectReason': 'feature_version_mismatch',
-            'error': f'特征维度不一致(库{gallery_dim} vs 当前{feat_dim})，请重新录入人脸',
-            'features': current_features,
-        }
-
-    best_match = -1
-    best_sim = -1.0
-    second_sim = -1.0
-
-    for idx, known in enumerate(known_features_list):
-        if idx in excluded:
-            continue
-        template_vectors, quality_weights = _parse_registered_templates(known)
-        if len(template_vectors) == 0:
-            continue
-
-        cand_best_sim = -1.0
-        for i, known_vec in enumerate(template_vectors):
-            k_arr = np.array(known_vec, dtype=np.float32)
-            k_norm = float(np.linalg.norm(k_arr))
-            if k_norm <= 1e-8:
-                continue
-            k_normed = k_arr / k_norm
-            min_len = min(len(cur_normed), len(k_normed))
-            sim = float(np.dot(cur_normed[:min_len], k_normed[:min_len]))
-            q = quality_weights[i] if i < len(quality_weights) else 1.0
-            weighted_sim = sim * max(0.75, (0.85 + 0.15 * q))
-            if weighted_sim > cand_best_sim:
-                cand_best_sim = weighted_sim
-
-        if cand_best_sim > best_sim:
-            second_sim = best_sim
-            best_sim = cand_best_sim
-            best_match = idx
-        elif cand_best_sim > second_sim:
-            second_sim = cand_best_sim
-
-    best_distance = 1.0 - best_sim
-    second_distance = 1.0 - second_sim if second_sim >= 0 else float('inf')
-    margin = best_sim - second_sim if second_sim >= 0 else 1.0
-    distance_gap = (
-        float(second_distance - best_distance)
-        if second_distance < float('inf')
-        else 1.0
-    )
-
-    threshold = (
-        float(distance_threshold)
-        if distance_threshold is not None
-        else _recognition_threshold_for_dim(feat_dim)
-    )
-    gallery_size = max(1, len(known_features_list))
-    small_gallery_size = int(getattr(Config, 'FACE_RECOGNITION_SMALL_GALLERY_SIZE', 8))
-    is_small_gallery = gallery_size <= max(1, small_gallery_size)
-    # Small galleries (e.g., 2 enrolled students) naturally produce smaller top-2 gaps.
-    # Avoid over-strict fixed margin causing all matches to be rejected as "unknown".
-    margin_scale = float(
-        getattr(
-            Config,
-            'FACE_RECOGNITION_MARGIN_SCALE_SMALL_GALLERY' if is_small_gallery else 'FACE_RECOGNITION_MARGIN_SCALE_LARGE_GALLERY',
-            0.35 if is_small_gallery else 0.6
-        )
-    )
-    dynamic_floor = float(
-        getattr(
-            Config,
-            'FACE_RECOGNITION_MIN_MARGIN_FLOOR_SMALL' if is_small_gallery else 'FACE_RECOGNITION_MIN_MARGIN_FLOOR_LARGE',
-            0.008 if is_small_gallery else 0.02
-        )
-    )
-    margin_threshold_factor = float(getattr(Config, 'FACE_RECOGNITION_MIN_MARGIN_THRESHOLD_FACTOR', 0.02))
-    min_margin = max(dynamic_floor, threshold * max(0.0, margin_threshold_factor))
-    min_confidence = float(_calibration.get('min_match_confidence', 0.06))
-    if _in_fast_identity_bootstrap():
-        min_confidence = min(min_confidence, 0.04)
-        min_margin = max(min_margin * 0.55, dynamic_floor)
-    min_margin = max(min_margin, float(_calibration.get('min_match_margin', 0.045)) * margin_scale)
-    if is_small_gallery:
-        min_margin = min(min_margin, 0.012)
-    if min_margin_floor is not None:
-        min_margin = max(min_margin, float(min_margin_floor))
-
-    matched_by_distance_margin = (best_distance < threshold) and (margin >= min_margin)
-    matched = matched_by_distance_margin
-    reject_reason = None
-
-    # 仅一名学生已录入：不做 top2 区分度拦截
-    if best_match >= 0 and gallery_size == 1 and best_distance < threshold:
-        matched = True
-        reject_reason = None
-    # 小班级：距离领先第二名足够明显即可（低头/侧脸时 margin 常偏小）
-    elif best_match >= 0 and is_small_gallery and best_distance < threshold:
-        if distance_gap >= 0.02 or margin >= min_margin:
-            matched = True
-            reject_reason = None
-        elif best_distance <= threshold * 0.72:
-            matched = True
-            reject_reason = None
-    # 高置信匹配：直接通过，避免误报「区分度不足」
-    elif best_match >= 0 and best_distance < threshold * 0.68:
-        matched = True
-        reject_reason = None
-    elif (
-        best_match >= 0
-        and is_small_gallery
-        and margin >= max(min_margin, 0.08)
-        and best_distance < threshold * 1.15
-    ):
-        matched = True
-        reject_reason = None
-
-    if matched:
-        confidence = round(max(0, (threshold - best_distance) / threshold), 4)
-        _debug_log('recognize_gate_pre_confidence', {
-            'bestDistance': round(float(best_distance), 6),
-            'secondDistance': round(float(second_distance), 6) if second_distance < float('inf') else None,
-            'margin': round(float(margin), 6),
-            'threshold': round(float(threshold), 6),
-            'minMargin': round(float(min_margin), 6),
-            'minConfidence': round(float(min_confidence), 6),
-            'matchedByDistanceMargin': bool(matched_by_distance_margin),
-            'confidenceBeforeGate': float(confidence),
-        }, 'H-B')
-        if confidence < min_confidence:
-            strong_margin = margin >= max(min_margin * 2.0, 0.08)
-            strong_gap = distance_gap >= 0.06
-            if strong_margin or strong_gap:
-                confidence = round(max(min_confidence, min(0.42, margin * 0.85)), 4)
-            else:
-                matched = False
-                confidence = 0.0
-                reject_reason = 'low_confidence'
-    else:
-        confidence = 0.0
-        if best_distance >= threshold:
-            reject_reason = 'distance_too_far'
-        elif margin < min_margin:
-            reject_reason = 'margin_too_small'
-        else:
-            reject_reason = 'distance_or_margin'
-        _debug_log('recognize_gate_rejected', {
-            'bestDistance': round(float(best_distance), 6),
-            'secondDistance': round(float(second_distance), 6) if second_distance < float('inf') else None,
-            'margin': round(float(margin), 6),
-            'threshold': round(float(threshold), 6),
-            'minMargin': round(float(min_margin), 6),
-            'minConfidence': round(float(min_confidence), 6),
-            'matchedByDistanceMargin': bool(matched_by_distance_margin),
-            'rejectReason': reject_reason,
-        }, 'H-B')
-    return {
-        'matched': matched,
-        'matchIndex': best_match if matched else -1,
-        'distance': round(best_distance, 6),
-        'secondDistance': round(second_distance, 6) if second_distance < float('inf') else None,
-        'distanceMargin': round(margin, 6),
-        'confidence': confidence,
-        'rejectReason': reject_reason,
-        'features': current_features,
-    }
-
-
 def get_performance_stats():
     svc = _get_embedding_service()
     sface_ready = bool(svc and svc.is_ready())
@@ -3937,4 +3518,4 @@ def get_performance_stats():
     }
 
 
-_apply_startup_calibration_profile()
+apply_startup_calibration_profile()

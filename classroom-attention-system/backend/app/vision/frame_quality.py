@@ -74,6 +74,28 @@ def assess_monitor_frame(image_bgr: np.ndarray) -> Dict[str, Any]:
         return {'acceptable': False, 'reason': 'too_bright', 'metrics': metrics}
 
     bright_scene = mean_luma >= bright_scene_luma
+
+    # 逆光：边缘亮、中心相对暗 — 放宽全帧 Laplacian 误判，仍允许继续检测
+    backlight_detected = False
+    if h >= 64 and w >= 64:
+        cy0, cy1 = h // 4, 3 * h // 4
+        cx0, cx1 = w // 4, 3 * w // 4
+        center = gray[cy0:cy1, cx0:cx1]
+        edge_mask = np.ones_like(gray, dtype=bool)
+        edge_mask[cy0:cy1, cx0:cx1] = False
+        edge = gray[edge_mask]
+        if center.size > 0 and edge.size > 0:
+            center_mean = float(center.mean())
+            edge_mean = float(edge.mean())
+            ratio_thr = _cfg_float('MONITOR_BACKLIGHT_CENTER_DARK_RATIO', 0.72)
+            min_edge_luma = _cfg_float('MONITOR_BACKLIGHT_EDGE_LUMA_MIN', 185.0)
+            if edge_mean >= min_edge_luma and center_mean < edge_mean * ratio_thr:
+                backlight_detected = True
+                metrics['backlight'] = True
+                metrics['center_luma'] = round(center_mean, 2)
+                metrics['edge_luma'] = round(edge_mean, 2)
+                bright_scene = True
+
     if not bright_scene:
         if std_luma < min_std and lap_var < min_lap * 1.4:
             return {'acceptable': False, 'reason': 'uniform_scene', 'metrics': metrics}
@@ -81,6 +103,10 @@ def assess_monitor_frame(image_bgr: np.ndarray) -> Dict[str, Any]:
             return {'acceptable': False, 'reason': 'out_of_focus', 'metrics': metrics}
         if low_texture_ratio >= max_low_texture and lap_var < min_lap * 2.2:
             return {'acceptable': False, 'reason': 'camera_occluded', 'metrics': metrics}
+    elif backlight_detected:
+        # 逆光场景：仅极端失焦才拒绝
+        if lap_var < min_lap * 0.35:
+            return {'acceptable': False, 'reason': 'out_of_focus', 'metrics': metrics}
 
     return {'acceptable': True, 'reason': 'ok', 'metrics': metrics}
 

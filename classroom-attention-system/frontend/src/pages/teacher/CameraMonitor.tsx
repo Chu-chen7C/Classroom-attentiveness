@@ -1,38 +1,14 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { useState, useEffect, useRef, useCallback, type CSSProperties } from 'react';
 
-// #region agent log
-const DEBUG_INGEST = 'http://127.0.0.1:7477/ingest/35d9631c-f20d-4a6f-b8f5-3cb1894ce70e';
-const DEBUG_SESSION = 'e231b1';
 const debugLog = (
-  hypothesisId: string,
-  location: string,
-  message: string,
-  data: Record<string, unknown> = {},
-  runId = 'pre-fix',
-) => {
-  const payload = {
-    sessionId: DEBUG_SESSION,
-    runId,
-    hypothesisId,
-    location,
-    message,
-    data,
-    timestamp: Date.now(),
-  };
-  fetch(DEBUG_INGEST, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Debug-Session-Id': DEBUG_SESSION },
-    body: JSON.stringify(payload),
-  }).catch(() => {});
-  fetch('/api/debug/client-log', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    credentials: 'include',
-    body: JSON.stringify(payload),
-  }).catch(() => {});
-};
-// #endregion
+  _hypothesisId: string,
+  _location: string,
+  _message: string,
+  _data: Record<string, unknown> = {},
+  _runId?: string,
+) => {};
+
 import {
   Card,
   Button,

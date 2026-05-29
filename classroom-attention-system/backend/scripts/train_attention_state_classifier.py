@@ -117,6 +117,11 @@ def main() -> None:
         help="训练输出目录（Ultralytics project）",
     )
     parser.add_argument("--name", default="exp", help="本次训练名称")
+    parser.add_argument(
+        "--augment-strong",
+        action="store_true",
+        help="启用更强在线增强（逆光/遮挡/模糊场景泛化）",
+    )
     args = parser.parse_args()
 
     source_dirs = {
@@ -154,7 +159,7 @@ def main() -> None:
         )
 
     model = YOLO("yolo11n-cls.pt")
-    model.train(
+    train_kwargs = dict(
         data=str(dataset_root),
         epochs=args.epochs,
         imgsz=args.imgsz,
@@ -165,6 +170,24 @@ def main() -> None:
         name=args.name,
         seed=args.seed,
     )
+    if args.augment_strong:
+        train_kwargs.update(
+            hsv_h=0.02,
+            hsv_s=0.75,
+            hsv_v=0.45,
+            degrees=12.0,
+            translate=0.12,
+            scale=0.55,
+            shear=3.0,
+            perspective=0.0008,
+            flipud=0.0,
+            fliplr=0.5,
+            mosaic=0.0,
+            mixup=0.08,
+            erasing=0.25,
+        )
+        print('[train] 已启用强增强: hsv/旋转/擦除/mixup')
+    model.train(**train_kwargs)
 
     run_dir = Path("runs/classify") / Path(args.project) / args.name
     run_dir.mkdir(parents=True, exist_ok=True)

@@ -1,111 +1,110 @@
+#!/usr/bin/env python3
+"""
+离线评估专注四分类模型（验证集准确率 / 混淆矩阵）。
+
+用法:
+  python scripts/evaluate_attention_classifier.py \\
+    --model runs/classify/runs/attention_cls/exp/weights/best.pt \\
+    --data datasets/attention_cls/val
+"""
+from __future__ import annotations
+
 import argparse
 import json
+from collections import defaultdict
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
+import cv2
 from ultralytics import YOLO
 
-IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.bmp'}
 
 
-def collect_images(directory: Path) -> List[Path]:
-    return sorted(
-        p for p in directory.rglob("*")
-        if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
-    )
+def collect_by_class(val_root: Path) -> Dict[str, List[Path]]:
+    out: Dict[str, List[Path]] = {}
+    for class_dir in sorted(val_root.iterdir()):
+        if not class_dir.is_dir():
+            continue
+        imgs = sorted(
+            p for p in class_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+        )
+        if imgs:
+            out[class_dir.name] = imgs
+    return out
 
 
-def safe_div(a: float, b: float) -> float:
-    return (a / b) if b else 0.0
-
-
-def evaluate(model_path: Path, val_root: Path, imgsz: int, conf_thr: float) -> Dict:
+def evaluate(model_path: Path, val_root: Path) -> Tuple[dict, float]:
     model = YOLO(str(model_path))
-    classes = sorted([d.name for d in val_root.iterdir() if d.is_dir()])
-    if not classes:
-        raise ValueError(f"验证集目录无类别子目录: {val_root}")
+    by_class = collect_by_class(val_root)
+    if not by_class:
+        raise ValueError(f'验证集为空: {val_root}')
 
-    name_to_idx = {name: i for i, name in enumerate(classes)}
-    cm = [[0 for _ in classes] for _ in classes]  # rows=true, cols=pred
-    records = []
+    names = model.names or {}
+    idx_to_name = {int(k): v for k, v in names.items()} if names else {}
+    if not idx_to_name:
+        idx_to_name = {i: n for i, n in enumerate(sorted(by_class.keys()))}
 
+    confusion: Dict[str, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
     total = 0
-    for cls_name in classes:
-        cls_dir = val_root / cls_name
-        for img_path in collect_images(cls_dir):
+    correct = 0
+
+    for true_label, paths in by_class.items():
+        for img_path in paths:
+            img = cv2.imread(str(img_path))
+            if img is None:
+                continue
+            results = model.predict(img, verbose=False)
+            if not results:
+                continue
+            r0 = results[0]
+            if not hasattr(r0, 'probs') or r0.probs is None:
+                continue
+            pred_idx = int(r0.probs.top1)
+            pred_label = idx_to_name.get(pred_idx, str(pred_idx))
+            confusion[true_label][pred_label] += 1
             total += 1
-            pred = model.predict(source=str(img_path), imgsz=imgsz, verbose=False)[0]
-            probs = pred.probs
-            pred_idx = int(probs.top1)
-            pred_name = pred.names[pred_idx]
-            pred_conf = float(probs.top1conf)
+            if pred_label == true_label:
+                correct += 1
 
-            true_idx = name_to_idx[cls_name]
-            if pred_conf < conf_thr:
-                pred_name = "其他行为"
-                pred_idx = name_to_idx.get(pred_name, pred_idx)
-
-            cm[true_idx][pred_idx] += 1
-            records.append(
-                {
-                    "image": str(img_path),
-                    "true": cls_name,
-                    "pred": pred_name,
-                    "confidence": round(pred_conf, 4),
-                }
-            )
-
-    per_class = {}
-    f1_sum = 0.0
-    for i, cls_name in enumerate(classes):
-        tp = cm[i][i]
-        fp = sum(cm[r][i] for r in range(len(classes)) if r != i)
-        fn = sum(cm[i][c] for c in range(len(classes)) if c != i)
-        precision = safe_div(tp, tp + fp)
-        recall = safe_div(tp, tp + fn)
-        f1 = safe_div(2 * precision * recall, precision + recall)
-        per_class[cls_name] = {
-            "precision": round(precision, 4),
-            "recall": round(recall, 4),
-            "f1": round(f1, 4),
-            "support": int(sum(cm[i])),
-        }
-        f1_sum += f1
-
-    correct = sum(cm[i][i] for i in range(len(classes)))
-    macro_f1 = safe_div(f1_sum, len(classes))
-    accuracy = safe_div(correct, total)
-    return {
-        "total": total,
-        "accuracy": round(accuracy, 4),
-        "macro_f1": round(macro_f1, 4),
-        "classes": classes,
-        "confusion_matrix": cm,
-        "per_class": per_class,
-        "records": records,
+    accuracy = (correct / total) if total else 0.0
+    report = {
+        'model': str(model_path),
+        'val_root': str(val_root),
+        'total': total,
+        'correct': correct,
+        'accuracy': round(accuracy, 4),
+        'confusion': {k: dict(v) for k, v in confusion.items()},
+        'class_names': idx_to_name,
     }
+    return report, accuracy
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="评估课堂状态分类模型（含宏平均F1和混淆矩阵）")
-    parser.add_argument("--model", required=True, help="best.pt 模型路径")
-    parser.add_argument("--val-root", required=True, help="验证集根目录（下含每个类别子目录）")
-    parser.add_argument("--imgsz", type=int, default=384, help="推理尺寸")
-    parser.add_argument("--conf-thr", type=float, default=0.0, help="低置信度阈值，低于阈值可回退到其他行为")
-    parser.add_argument("--output", default="", help="可选：输出评估json文件路径")
+    parser = argparse.ArgumentParser(description='评估专注四分类模型')
+    parser.add_argument('--model', required=True, help='best.pt 路径')
+    parser.add_argument('--data', default='datasets/attention_cls/val', help='验证集根目录')
+    parser.add_argument('--output', default='', help='可选 JSON 报告路径')
     args = parser.parse_args()
 
-    report = evaluate(
-        model_path=Path(args.model).resolve(),
-        val_root=Path(args.val_root).resolve(),
-        imgsz=args.imgsz,
-        conf_thr=args.conf_thr,
-    )
-    text = json.dumps(report, ensure_ascii=False, indent=2)
+    model_path = Path(args.model).resolve()
+    val_root = Path(args.data).resolve()
+    if not model_path.is_file():
+        raise FileNotFoundError(f'模型不存在: {model_path}')
+    if not val_root.is_dir():
+        raise FileNotFoundError(f'验证集不存在: {val_root}')
+
+    report, accuracy = evaluate(model_path, val_root)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    print(f'\nTop-1 准确率: {accuracy * 100:.2f}% ({report["correct"]}/{report["total"]})')
+
     if args.output:
-        Path(args.output).write_text(text, encoding="utf-8")
-    print(text)
+        out_path = Path(args.output).resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+        print(f'报告已写入: {out_path}')
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

@@ -196,6 +196,10 @@ logs/
 debug*.log
 debug-*.log
 
+# 运行时上传（人脸、训练素材等，本地生成）
+classroom-attention-system/backend/uploads/**
+!classroom-attention-system/backend/uploads/.gitkeep
+
 # IDE & local tooling
 .claude/
 .trae/

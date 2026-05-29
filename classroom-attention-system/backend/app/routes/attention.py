@@ -1,5 +1,6 @@
 from flask import Blueprint, request, jsonify, g
 from datetime import datetime, timedelta
+import logging
 import uuid
 from app.database import execute_query, execute_one, execute_insert, execute_update
 from app.utils.auth import token_required, teacher_required
@@ -20,6 +21,7 @@ from app.services.suggestion_service import generate_suggestions
 from app.services.focus_stats import query_focus_stat_daily, rollup_focus_stat_daily
 from app.config import Config
 
+logger = logging.getLogger(__name__)
 attention_bp = Blueprint('attention', __name__)
 
 _active_sessions: dict = {}
@@ -650,7 +652,7 @@ def save_detection_record():
             )
             saved_count += 1
         except Exception as e:
-            print(f"[Attention] 保存记录失败 (学生{student_id}): {e}")
+            logger.warning('保存记录失败 student_id=%s: %s', student_id, e)
             continue
 
     return jsonify({

@@ -1,4 +1,4 @@
-from flask import Flask, request, jsonify, send_from_directory
+from flask import Flask, request, jsonify, send_from_directory, g
 from flask_cors import CORS
 from flask_socketio import SocketIO
 import os
@@ -8,7 +8,9 @@ import logging
 from app.config import Config
 from app.paths import resolve_under_backend
 from app.database import execute_one
+from app.utils.logging_config import setup_logging, set_request_id, clear_request_id
 
+setup_logging('classroom-attention')
 logger = logging.getLogger(__name__)
 
 
@@ -24,8 +26,15 @@ def create_app(config_name: str = 'development') -> Flask:
 
     CORS(app, resources={r"/api/*": {"origins": cors_origins}}, supports_credentials=True)
 
+    @app.before_request
+    def _assign_request_id():
+        if request.path.startswith('/api/'):
+            set_request_id(request.headers.get('X-Request-Id'))
+
     @app.after_request
     def after_request(response):
+        if request.path.startswith('/api/'):
+            clear_request_id()
         origin = request.headers.get('Origin', '')
         if origin in cors_origins:
             response.headers['Access-Control-Allow-Origin'] = origin
@@ -81,24 +90,6 @@ def create_app(config_name: str = 'development') -> Flask:
     app.register_blueprint(face_bp, url_prefix='/api/face')
     app.register_blueprint(suggestion_bp, url_prefix='/api/suggestions')
 
-    @app.route('/api/debug/client-log', methods=['POST'])
-    def client_debug_log():
-        """Agent debug: append NDJSON lines to workspace debug-e231b1.log"""
-        import json
-        import time
-        from app.paths import project_root
-
-        payload = request.get_json(silent=True) or {}
-        if 'timestamp' not in payload:
-            payload['timestamp'] = int(time.time() * 1000)
-        log_path = os.path.normpath(os.path.join(project_root(), '..', 'debug-e231b1.log'))
-        try:
-            with open(log_path, 'a', encoding='utf-8') as f:
-                f.write(json.dumps(payload, ensure_ascii=False) + '\n')
-        except Exception:
-            pass
-        return jsonify({'ok': True})
-
     @app.route('/api/health')
     def health_check():
         return jsonify({'status': 'ok', 'message': '课堂专注度分析系统后端运行中'})
@@ -138,11 +129,12 @@ def create_app(config_name: str = 'development') -> Flask:
 
     @app.errorhandler(Exception)
     def handle_all_exceptions(e):
-        logger.error(f"未捕获异常: {traceback.format_exc()}")
+        logger.exception('未捕获异常 path=%s', request.path)
+        detail = str(e) if app.debug else None
         return jsonify({
             'error': '服务器内部错误',
             'code': 500,
-            'detail': str(e)
+            'detail': detail,
         }), 500
 
     @app.errorhandler(404)

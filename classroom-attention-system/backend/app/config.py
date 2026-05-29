@@ -72,7 +72,7 @@ class Config:
     COOKIE_PATH = os.getenv('COOKIE_PATH', '/')
 
     # Database settings
-    DB_SERVER = os.getenv('DB_SERVER', 'YANG')
+    DB_SERVER = os.getenv('DB_SERVER', 'localhost')
     DB_DATABASE = os.getenv('DB_DATABASE', 'ClassroomAttention')
     DB_DRIVER = os.getenv('DB_DRIVER', 'ODBC Driver 17 for SQL Server')
     DB_TRUSTED_CONNECTION = os.getenv('DB_TRUSTED_CONNECTION', 'yes')
@@ -304,6 +304,8 @@ class Config:
     MONITOR_FRAME_MAX_LUMA = float(os.getenv('MONITOR_FRAME_MAX_LUMA', '252.0'))
     MONITOR_FRAME_MIN_STD = float(os.getenv('MONITOR_FRAME_MIN_STD', '8.0'))
     MONITOR_BRIGHT_SCENE_LUMA = float(os.getenv('MONITOR_BRIGHT_SCENE_LUMA', '210.0'))
+    MONITOR_BACKLIGHT_EDGE_LUMA_MIN = float(os.getenv('MONITOR_BACKLIGHT_EDGE_LUMA_MIN', '185.0'))
+    MONITOR_BACKLIGHT_CENTER_DARK_RATIO = float(os.getenv('MONITOR_BACKLIGHT_CENTER_DARK_RATIO', '0.72'))
     MONITOR_MAX_LOW_TEXTURE_BLOCK_RATIO = float(os.getenv('MONITOR_MAX_LOW_TEXTURE_BLOCK_RATIO', '0.82'))
     MONITOR_BLOCK_LAPLACIAN_MIN = float(os.getenv('MONITOR_BLOCK_LAPLACIAN_MIN', '18.0'))
     MONITOR_FACE_MIN_YUNET_SCORE = float(os.getenv('MONITOR_FACE_MIN_YUNET_SCORE', '0.45'))

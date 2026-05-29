@@ -67,8 +67,8 @@ htmlcov/
 # ML datasets & training artifacts (not needed to run the app)
 datasets/
 runs/
-uploads/**
-!uploads/.gitkeep
+backend/uploads/**
+!backend/uploads/.gitkeep
 
 # Local evaluation reports
 regression_report*.json
@@ -80,4 +80,5 @@ test_hand_raise_accuracy.py
 # IDE / agent local config (not needed to run)
 .claude/
 CLAUDE.md
-docs/
+# Agent 内部设计稿（非运行必需）
+docs/superpowers/

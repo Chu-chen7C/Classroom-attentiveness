@@ -17,3 +17,4 @@ mediapipe>=0.10.9
 bcrypt==4.1.2          # 安全密码哈希
 redis==5.0.1           # 会话存储和缓存
 openpyxl==3.1.5        # 学生批量导入 Excel
+pytest==8.3.4          # 单元测试（开发环境）
