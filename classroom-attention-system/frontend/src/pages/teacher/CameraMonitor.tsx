@@ -29,6 +29,8 @@ import {
   Tooltip,
   Modal,
   Spin,
+  Segmented,
+  Input,
 } from 'antd';
 import {
   CameraOutlined,
@@ -43,6 +45,7 @@ import {
   PauseCircleOutlined,
   PlayCircleOutlined,
   ScanOutlined,
+  CloudServerOutlined,
 } from '@ant-design/icons';
 import {
   XAxis,
@@ -56,6 +59,14 @@ import {
 import { startAttentionSession, stopAttentionSession, classifyAttentionScore } from '../../services/attention';
 import { getClassrooms } from '../../services/classroom';
 import { api } from '../../services/api';
+import {
+  getRtspConfig,
+  getRtspLatest,
+  getRtspSnapshotUrl,
+  startRtsp,
+  stopRtsp,
+  updateRtsp,
+} from '../../services/rtspMonitor';
 
 const { Text } = Typography;
 const ACTIVE_MONITOR_CLASSROOM_KEY = 'activeMonitorClassroomId';
@@ -304,14 +315,23 @@ const CameraMonitor = () => {
     skippedThrottle: number;
     errors: string[];
   } | null>(null);
+  const [sourceMode, setSourceMode] = useState<'local' | 'rtsp'>('local');
+  const [rtspUrlInput, setRtspUrlInput] = useState('');
+  const [rtspMaskedDefault, setRtspMaskedDefault] = useState('');
+  const [rtspConfigured, setRtspConfigured] = useState(false);
+  const [rtspSnapshotSrc, setRtspSnapshotSrc] = useState('');
+  const [rtspStateLabel, setRtspStateLabel] = useState('');
 
   const videoRef = useRef<HTMLVideoElement>(null);
+  const rtspImgRef = useRef<HTMLImageElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
   const overlaySizeRef = useRef<{ cssW: number; cssH: number; dpr: number }>({ cssW: 0, cssH: 0, dpr: 0 });
   const monitorContainerRef = useRef<HTMLDivElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const timerRef = useRef<number | null>(null);
+  const rtspSnapshotTimerRef = useRef<number | null>(null);
+  const sourceModeRef = useRef<'local' | 'rtsp'>('local');
   const videoFpsRafRef = useRef<number | null>(null);
   const detectedFacesRef = useRef<DetectedFace[]>([]);
   const isMonitoringRef = useRef(isMonitoring);
@@ -418,6 +438,27 @@ const CameraMonitor = () => {
   }, [isMonitoring]);
 
   useEffect(() => {
+    sourceModeRef.current = sourceMode;
+  }, [sourceMode]);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const cfg = await getRtspConfig();
+        if (cancelled) return;
+        setRtspConfigured(!!cfg.configured);
+        setRtspMaskedDefault(cfg.maskedUrl || '');
+      } catch {
+        /* ignore — RTSP optional until used */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
     detectedFacesRef.current = detectedFaces;
   }, [detectedFaces]);
 
@@ -511,12 +552,46 @@ const CameraMonitor = () => {
           /* ignore */
         }
       }
+      if (sourceModeRef.current === 'rtsp' && isMonitoringRef.current) {
+        try {
+          await updateRtsp({
+            classroomId: selectedClassId || null,
+            sessionId: attentionSessionIdRef.current,
+            persist: !!(autoRecord && selectedClassId),
+            monitorSessionId: monitorSessionRef.current,
+          });
+        } catch (e) {
+          console.warn('[CameraMonitor] updateRtsp failed', e);
+        }
+      }
     };
     syncSqlSession();
     return () => {
       cancelled = true;
     };
   }, [autoRecord, isMonitoring, selectedClassId]);
+
+  useEffect(() => {
+    if (!isMonitoring || sourceMode !== 'rtsp') {
+      if (rtspSnapshotTimerRef.current) {
+        clearInterval(rtspSnapshotTimerRef.current);
+        rtspSnapshotTimerRef.current = null;
+      }
+      return;
+    }
+    const refresh = () => {
+      if (!isMonitoringRef.current || sourceModeRef.current !== 'rtsp') return;
+      setRtspSnapshotSrc(getRtspSnapshotUrl(Date.now()));
+    };
+    refresh();
+    rtspSnapshotTimerRef.current = window.setInterval(refresh, 280);
+    return () => {
+      if (rtspSnapshotTimerRef.current) {
+        clearInterval(rtspSnapshotTimerRef.current);
+        rtspSnapshotTimerRef.current = null;
+      }
+    };
+  }, [isMonitoring, sourceMode]);
 
   useEffect(() => {
     if (!isMonitoring) return;
@@ -1219,15 +1294,27 @@ const CameraMonitor = () => {
 
   const drawDetectionOverlay = (faces: DetectedFace[]) => {
     const canvas = overlayCanvasRef.current;
+    if (!canvas) return;
+
+    const isRtsp = sourceModeRef.current === 'rtsp';
     const video = videoRef.current;
-    if (!canvas || !video || !video.videoWidth) return;
+    const img = rtspImgRef.current;
+    const mediaW = isRtsp
+      ? (img?.naturalWidth || captureSizeRef.current.width || 0)
+      : (video?.videoWidth || 0);
+    const mediaH = isRtsp
+      ? (img?.naturalHeight || captureSizeRef.current.height || 0)
+      : (video?.videoHeight || 0);
+    if (!mediaW || !mediaH) return;
 
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const rect = (monitorContainerRef.current || video).getBoundingClientRect();
-    const cssW = Math.max(1, Math.round(rect.width || video.clientWidth || video.videoWidth || 640));
-    const cssH = Math.max(1, Math.round(rect.height || video.clientHeight || video.videoHeight || 480));
+    const rect = (
+      monitorContainerRef.current || (isRtsp ? img : video) || canvas
+    ).getBoundingClientRect();
+    const cssW = Math.max(1, Math.round(rect.width || mediaW || 640));
+    const cssH = Math.max(1, Math.round(rect.height || mediaH || 480));
     if (cssW < 2 || cssH < 2) return;
 
     const dpr = Math.max(1, Math.min(2, Math.round((window.devicePixelRatio || 1) * 100) / 100));
@@ -1243,8 +1330,8 @@ const CameraMonitor = () => {
     ctx.clearRect(0, 0, cssW, cssH);
 
     const cap = captureSizeRef.current;
-    const capW = cap.width > 0 ? cap.width : video.videoWidth;
-    const capH = cap.height > 0 ? cap.height : video.videoHeight;
+    const capW = cap.width > 0 ? cap.width : mediaW;
+    const capH = cap.height > 0 ? cap.height : mediaH;
     const scaleX = cssW / capW;
     const scaleY = cssH / capH;
 
@@ -1273,7 +1360,7 @@ const CameraMonitor = () => {
         personYRaw = fy - fh * 0.35;
       }
 
-      const x = mirrorX(personXRaw, personW);
+      const x = isRtsp ? personXRaw : mirrorX(personXRaw, personW);
       const y = personYRaw;
       const w = personW;
       const h = personH;
@@ -1369,6 +1456,70 @@ const CameraMonitor = () => {
     if (!isMonitoringRef.current) {
       return;
     }
+
+    if (sourceModeRef.current === 'rtsp') {
+      if (requestInFlightRef.current) return;
+      const sessionAtStart = monitorSessionRef.current;
+      setDetecting(true);
+      requestInFlightRef.current = true;
+      requestStartedAtRef.current = now;
+      try {
+        const result: MonitoringResult = await getRtspLatest();
+        if (!isMonitoringRef.current || sessionAtStart !== monitorSessionRef.current) return;
+        const rtspState = String((result as any).rtspState || '');
+        const rtspError = String((result as any).rtspError || '');
+        setRtspStateLabel(rtspState);
+        if (rtspError) setLastError(rtspError);
+        const fw = Number((result as any).frameWidth || 0);
+        const fh = Number((result as any).frameHeight || 0);
+        if (fw > 0 && fh > 0) {
+          captureSizeRef.current = { width: fw, height: fh };
+          if (!isCameraReadyRef.current) {
+            isCameraReadyRef.current = true;
+            setIsCameraReady(true);
+          }
+        }
+        if ((result as any).serverBusy) {
+          recordDetectionAttempt(0);
+          return;
+        }
+        const faceCount = result.totalFaces ?? result.faces?.length ?? 0;
+        recordDetectionAttempt(faceCount);
+        const ps = (result as any).persistStats;
+        if (autoRecord && ps) {
+          setLastPersistStats({
+            behaviorRows: Number(ps.behaviorRows || 0),
+            attentionRows: Number(ps.attentionRows || 0),
+            skippedThrottle: Number(ps.skippedThrottle || 0),
+            errors: Array.isArray(ps.errors) ? ps.errors : [],
+          });
+        }
+        if (Array.isArray(result.faces)) {
+          processDetectionResult(result);
+        }
+        setBackendStatus('online');
+        setUseLocalDetection(false);
+        if (rtspState === 'running') setLastError('');
+      } catch (err: any) {
+        const errMsg = formatRequestError(err);
+        if (err?.name === 'AbortError' || /abort/i.test(errMsg)) return;
+        console.error('[CameraMonitor] RTSP latest poll failed:', err);
+        setLastError(errMsg.includes('fetch') ? '网络连接失败' : errMsg);
+        recordDetectionAttempt(0, true);
+        if (err?.code === 401 || (err?.code === 403 && /csrf/i.test(errMsg))) {
+          message.error('登录已过期，请重新登录');
+          setIsMonitoring(false);
+          void stopRtsp().catch(() => {});
+        }
+      } finally {
+        requestInFlightRef.current = false;
+        requestStartedAtRef.current = null;
+        pendingSendRef.current = false;
+        setDetecting(false);
+      }
+      return;
+    }
+
     tryHealCameraReady();
     if (requestInFlightRef.current) {
       return;
@@ -1458,15 +1609,15 @@ const CameraMonitor = () => {
       setLastError('');
       statusStreakRef.current.ok += 1;
       statusStreakRef.current.fail = 0;
-      const now = Date.now();
+      const nowOk = Date.now();
       if (
         statusStreakRef.current.ok >= 3 &&
         backendStatus !== 'online' &&
-        now - lastStatusChangeRef.current > 1200
+        nowOk - lastStatusChangeRef.current > 1200
       ) {
         setBackendStatus('online');
         setUseLocalDetection(false);
-        lastStatusChangeRef.current = now;
+        lastStatusChangeRef.current = nowOk;
       }
     } catch (err: any) {
       const errMsg = formatRequestError(err);
@@ -1483,7 +1634,7 @@ const CameraMonitor = () => {
       recordDetectionAttempt(0, true);
       statusStreakRef.current.fail += 1;
       statusStreakRef.current.ok = 0;
-      const now = Date.now();
+      const nowFail = Date.now();
       
       if (err?.code === 401 || (err?.code === 403 && /csrf/i.test(errMsg))) {
         setLastError('登录已过期或CSRF失效');
@@ -1493,15 +1644,15 @@ const CameraMonitor = () => {
       } else if (
         (errMsg.includes('Failed to fetch') || errMsg.includes('NetworkError') || errMsg.includes('Network request failed')) &&
         statusStreakRef.current.fail >= 6 &&
-        now - lastStatusChangeRef.current > 1200
+        nowFail - lastStatusChangeRef.current > 1200
       ) {
         console.warn('[CameraMonitor] 网络连接失败，切换到本地检测模式');
         setUseLocalDetection(true);
         setBackendStatus('offline');
-        lastStatusChangeRef.current = now;
+        lastStatusChangeRef.current = nowFail;
         message.error('无法连接后端服务，已切换离线检测：仅框选目标与专注度，不进行姓名识别');
-      } else if (now - lastAnalyzeErrorToastRef.current > 4000) {
-        lastAnalyzeErrorToastRef.current = now;
+      } else if (nowFail - lastAnalyzeErrorToastRef.current > 4000) {
+        lastAnalyzeErrorToastRef.current = nowFail;
         message.error(`检测请求失败: ${errMsg}`);
       }
     } finally {
@@ -1627,6 +1778,7 @@ const CameraMonitor = () => {
     debugLog('H4', 'CameraMonitor:startMonitoring', 'user started monitoring', {
       selectedClassId: selectedClassId || null,
       classCount: classes.length,
+      sourceMode,
     });
     // #endregion
     if (!selectedClassId && classes.length > 0) {
@@ -1640,31 +1792,63 @@ const CameraMonitor = () => {
     setLastError('');
     cameraSkipLoggedRef.current = false;
     setIsStartingCamera(true);
+    setUseLocalDetection(false);
+
     try {
-    const ok = await startCamera();
-    // #region agent log
-    debugLog('H4', 'CameraMonitor:startMonitoring:afterCamera', 'startCamera finished', {
-      ok,
-      isCameraReady: isCameraReadyRef.current,
-      trackLive: streamRef.current?.getVideoTracks().some((t) => t.readyState === 'live') ?? false,
-      videoWidth: videoRef.current?.videoWidth ?? 0,
-      hasSrcObject: Boolean(videoRef.current?.srcObject),
-    });
-    // #endregion
-    if (!ok) {
-      const trackLive = streamRef.current?.getVideoTracks().some((t) => t.readyState === 'live') ?? false;
-      tryHealCameraReady();
-      if (!trackLive && !(videoRef.current?.videoWidth)) {
-        return;
+      if (sourceMode === 'rtsp') {
+        stopCamera();
+        const classIdForStart = selectedClassId || classes[0]?.id || '';
+        const typedUrl = rtspUrlInput.trim();
+        if (!typedUrl && !rtspConfigured) {
+          message.error('请填写萤石 RTSP 地址，或在 backend/.env 配置 CAMERA_RTSP_URL');
+          return;
+        }
+        try {
+          await startRtsp({
+            classroomId: classIdForStart || null,
+            sessionId: attentionSessionIdRef.current,
+            persist: !!(autoRecord && classIdForStart),
+            monitorSessionId: monitorSessionRef.current + 1,
+            rtspUrl: typedUrl || undefined,
+          });
+          setRtspSnapshotSrc(getRtspSnapshotUrl(Date.now()));
+          setRtspStateLabel('running');
+          setBackendStatus('online');
+          // Ready when first snapshot/latest arrives
+          isCameraReadyRef.current = false;
+          setIsCameraReady(false);
+        } catch (err: any) {
+          const errMsg = formatRequestError(err);
+          setLastError(errMsg);
+          message.error(`启动 RTSP 失败: ${errMsg}`, 8);
+          return;
+        }
+      } else {
+        const ok = await startCamera();
+        // #region agent log
+        debugLog('H4', 'CameraMonitor:startMonitoring:afterCamera', 'startCamera finished', {
+          ok,
+          isCameraReady: isCameraReadyRef.current,
+          trackLive: streamRef.current?.getVideoTracks().some((t) => t.readyState === 'live') ?? false,
+          videoWidth: videoRef.current?.videoWidth ?? 0,
+          hasSrcObject: Boolean(videoRef.current?.srcObject),
+        });
+        // #endregion
+        if (!ok) {
+          const trackLive = streamRef.current?.getVideoTracks().some((t) => t.readyState === 'live') ?? false;
+          tryHealCameraReady();
+          if (!trackLive && !(videoRef.current?.videoWidth)) {
+            return;
+          }
+          debugLog('H4', 'CameraMonitor:startMonitoring:partial', 'startCamera failed but stream may exist', {
+            trackLive,
+            videoWidth: videoRef.current?.videoWidth ?? 0,
+          });
+          if (!isCameraReadyRef.current) {
+            scheduleCameraRestartRef.current('start-partial');
+          }
+        }
       }
-      debugLog('H4', 'CameraMonitor:startMonitoring:partial', 'startCamera failed but stream may exist', {
-        trackLive,
-        videoWidth: videoRef.current?.videoWidth ?? 0,
-      });
-      if (!isCameraReadyRef.current) {
-        scheduleCameraRestartRef.current('start-partial');
-      }
-    }
     } finally {
       setIsStartingCamera(false);
     }
@@ -1681,12 +1865,13 @@ const CameraMonitor = () => {
     monitorBootstrapUntilRef.current = Date.now() + MONITOR_BOOTSTRAP_MS;
     detectionIntervalRef.current = FAST_MONITOR_INTERVAL_MS;
     setDetectionInterval(FAST_MONITOR_INTERVAL_MS);
-    message.success('实时监控已启动');
+    message.success(sourceMode === 'rtsp' ? 'RTSP 网络摄像头监控已启动' : '实时监控已启动');
 
     const logMonitorHealth = (label: string) => {
       debugLog('H6', `CameraMonitor:health:${label}`, 'monitor heartbeat', {
         monitoring: isMonitoringRef.current,
         cameraReady: isCameraReadyRef.current,
+        sourceMode: sourceModeRef.current,
         trackLive: streamRef.current?.getVideoTracks().some((t) => t.readyState === 'live') ?? false,
         videoWidth: videoRef.current?.videoWidth ?? 0,
         hasSrcObject: Boolean(videoRef.current?.srcObject),
@@ -1699,7 +1884,7 @@ const CameraMonitor = () => {
     void checkBackendHealth();
 
     window.setTimeout(() => {
-      if (isMonitoringRef.current && isCameraReadyRef.current) {
+      if (isMonitoringRef.current) {
         void sendFrameToBackend();
       }
     }, 120);
@@ -1707,6 +1892,27 @@ const CameraMonitor = () => {
 
   const handleRefresh = async () => {
     if (!isMonitoring) return;
+    if (sourceModeRef.current === 'rtsp') {
+      message.loading({ content: '正在重连 RTSP...', key: 'refresh' });
+      setIsStartingCamera(true);
+      try {
+        await startRtsp({
+          classroomId: selectedClassId || null,
+          sessionId: attentionSessionIdRef.current,
+          persist: !!(autoRecord && selectedClassId),
+          monitorSessionId: monitorSessionRef.current,
+          rtspUrl: rtspUrlInput.trim() || undefined,
+        });
+        setRtspSnapshotSrc(getRtspSnapshotUrl(Date.now()));
+        message.success({ content: 'RTSP 已重连', key: 'refresh' });
+        setLastError('');
+      } catch (err: any) {
+        message.error({ content: `重连失败: ${formatRequestError(err)}`, key: 'refresh' });
+      } finally {
+        setIsStartingCamera(false);
+      }
+      return;
+    }
     if (cameraRestartTimerRef.current) {
       window.clearTimeout(cameraRestartTimerRef.current);
       cameraRestartTimerRef.current = null;
@@ -1745,6 +1951,7 @@ const CameraMonitor = () => {
       (entries) => {
         const visible = entries.some((entry) => entry.isIntersecting);
         if (!visible || !isMonitoringRef.current) return;
+        if (sourceModeRef.current === 'rtsp') return;
         const video = videoRef.current;
         const trackLive = streamRef.current?.getVideoTracks().some((t) => t.readyState === 'live');
         if (trackLive) {
@@ -1785,6 +1992,8 @@ const CameraMonitor = () => {
       requestInFlightRef.current = false;
       pendingSendRef.current = false;
       setLastError('');
+      setRtspStateLabel('');
+      setRtspSnapshotSrc('');
       if (requestAbortRef.current) {
         try {
           requestAbortRef.current.abort();
@@ -1807,8 +2016,19 @@ const CameraMonitor = () => {
         clearInterval(timerRef.current);
         timerRef.current = null;
       }
+      if (rtspSnapshotTimerRef.current) {
+        clearInterval(rtspSnapshotTimerRef.current);
+        rtspSnapshotTimerRef.current = null;
+      }
 
+      if (sourceModeRef.current === 'rtsp') {
+        void stopRtsp().catch((e) => {
+          console.warn('[CameraMonitor] stopRtsp error:', e);
+        });
+      }
       stopCamera();
+      isCameraReadyRef.current = false;
+      setIsCameraReady(false);
 
       const overlay = overlayCanvasRef.current;
       if (overlay) {
@@ -1821,6 +2041,7 @@ const CameraMonitor = () => {
       console.warn('[CameraMonitor] stopMonitoring error:', err);
       setIsMonitoring(false);
       stopCamera();
+      void stopRtsp().catch(() => {});
     }
   };
 
@@ -1955,6 +2176,15 @@ const CameraMonitor = () => {
         <Row align="middle" justify="space-between">
           <Col>
             <Space size={16} wrap>
+              <Segmented
+                disabled={isMonitoring}
+                value={sourceMode}
+                onChange={(v) => setSourceMode(v as 'local' | 'rtsp')}
+                options={[
+                  { label: '本机摄像头', value: 'local', icon: <CameraOutlined /> },
+                  { label: '网络摄像头', value: 'rtsp', icon: <CloudServerOutlined /> },
+                ]}
+              />
               <Select
                 placeholder="选择班级（可选）"
                 style={{ width: 200 }}
@@ -1976,6 +2206,25 @@ const CameraMonitor = () => {
                 设置
               </Button>
             </Space>
+            {sourceMode === 'rtsp' && (
+              <div style={{ marginTop: 12, maxWidth: 720 }}>
+                <Input.Password
+                  disabled={isMonitoring}
+                  value={rtspUrlInput}
+                  onChange={(e) => setRtspUrlInput(e.target.value)}
+                  placeholder={
+                    rtspConfigured
+                      ? `留空则使用服务器默认：${rtspMaskedDefault || '已配置'}`
+                      : 'rtsp://admin:验证码@摄像头IP:554/h264/ch1/main/av_stream'
+                  }
+                  visibilityToggle
+                />
+                <Text type="secondary" style={{ display: 'block', marginTop: 6, fontSize: 12 }}>
+                  萤石需先在 App 开启局域网 RTSP；卡顿可把路径中的 main 换成 sub。
+                  {rtspStateLabel ? ` 当前状态：${rtspStateLabel}` : ''}
+                </Text>
+              </div>
+            )}
           </Col>
           <Col>
             <Space size={12} wrap>
@@ -2010,8 +2259,13 @@ const CameraMonitor = () => {
             title={
               <Space>
                 <VideoCameraOutlined />
-                <span>实时摄像头画面</span>
+                <span>{sourceMode === 'rtsp' ? '网络摄像头画面' : '实时摄像头画面'}</span>
                 {isMonitoring && <Tag color="red" icon={<ScanOutlined />}>AI 检测中</Tag>}
+                {sourceMode === 'rtsp' && isMonitoring && rtspStateLabel && (
+                  <Tag color={rtspStateLabel === 'running' ? 'green' : rtspStateLabel === 'error' ? 'red' : 'blue'}>
+                    RTSP {rtspStateLabel}
+                  </Tag>
+                )}
               </Space>
             }
           >
@@ -2026,20 +2280,53 @@ const CameraMonitor = () => {
                 overflow: 'hidden',
               }}
             >
-              <video
-                ref={videoRef}
-                autoPlay
-                playsInline
-                muted
-                style={{
-                  position: 'relative',
-                  zIndex: 1,
-                  width: '100%',
-                  height: '100%',
-                  objectFit: 'cover',
-                  transform: 'scaleX(-1)',
-                }}
-              />
+              {sourceMode === 'rtsp' ? (
+                <img
+                  ref={rtspImgRef}
+                  src={rtspSnapshotSrc || undefined}
+                  alt="RTSP preview"
+                  onLoad={() => {
+                    const img = rtspImgRef.current;
+                    if (img && img.naturalWidth > 0) {
+                      captureSizeRef.current = {
+                        width: img.naturalWidth,
+                        height: img.naturalHeight,
+                      };
+                      if (!isCameraReadyRef.current) {
+                        isCameraReadyRef.current = true;
+                        setIsCameraReady(true);
+                      }
+                      setFps((prev) => Math.max(prev, 3));
+                    }
+                  }}
+                  onError={() => {
+                    /* snapshot may 404 before first frame */
+                  }}
+                  style={{
+                    position: 'relative',
+                    zIndex: 1,
+                    width: '100%',
+                    height: '100%',
+                    objectFit: 'cover',
+                    display: rtspSnapshotSrc ? 'block' : 'none',
+                  }}
+                />
+              ) : (
+                <video
+                  ref={videoRef}
+                  autoPlay
+                  playsInline
+                  muted
+                  style={{
+                    position: 'relative',
+                    zIndex: 1,
+                    width: '100%',
+                    height: '100%',
+                    objectFit: 'cover',
+                    transform: 'scaleX(-1)',
+                  }}
+                />
+              )}
 
               {!isMonitoring && !isStartingCamera && !isCameraReady && (
                 <div
@@ -2058,8 +2345,16 @@ const CameraMonitor = () => {
                   }}
                 >
                   <CameraOutlined style={{ fontSize: 64, color: '#4a4a6a' }} />
-                  <Text style={{ color: '#888', fontSize: 15 }}>点击「开始监控」启动摄像头</Text>
-                  <Text type="secondary" style={{ fontSize: 13 }}>支持实时人脸检测与专注度分析</Text>
+                  <Text style={{ color: '#888', fontSize: 15 }}>
+                    {sourceMode === 'rtsp'
+                      ? '点击「开始监控」拉取网络摄像头画面'
+                      : '点击「开始监控」启动摄像头'}
+                  </Text>
+                  <Text type="secondary" style={{ fontSize: 13 }}>
+                    {sourceMode === 'rtsp'
+                      ? '后端拉流分析，预览为 JPEG 快照'
+                      : '支持实时人脸检测与专注度分析'}
+                  </Text>
                 </div>
               )}
 
@@ -2081,14 +2376,18 @@ const CameraMonitor = () => {
                   }}
                 >
                   <Spin size="large" />
-                  <Text style={{ color: '#aaa', fontSize: 15 }}>正在启动摄像头...</Text>
+                  <Text style={{ color: '#aaa', fontSize: 15 }}>
+                    {sourceMode === 'rtsp' ? '正在连接网络摄像头...' : '正在启动摄像头...'}
+                  </Text>
                   <Text type="secondary" style={{ fontSize: 13, color: '#888' }}>
-                    请在浏览器弹窗中允许摄像头权限
+                    {sourceMode === 'rtsp'
+                      ? '后端正在拉流，请稍候'
+                      : '请在浏览器弹窗中允许摄像头权限'}
                   </Text>
                 </div>
               )}
 
-              {isMonitoring && !isCameraReady && !isStartingCamera && videoTrackLive && (
+              {isMonitoring && !isCameraReady && !isStartingCamera && (videoTrackLive || sourceMode === 'rtsp') && (
                 <div
                   style={{
                     position: 'absolute',
@@ -2106,11 +2405,16 @@ const CameraMonitor = () => {
                   }}
                 >
                   <Spin size="large" />
-                  <Text style={{ color: '#ddd', fontSize: 15 }}>正在加载摄像头画面…</Text>
+                  <Text style={{ color: '#ddd', fontSize: 15 }}>
+                    {sourceMode === 'rtsp' ? '正在等待 RTSP 首帧…' : '正在加载摄像头画面…'}
+                  </Text>
+                  {sourceMode === 'rtsp' && lastError && (
+                    <Text type="secondary" style={{ fontSize: 12, color: '#ffccc7' }}>{lastError}</Text>
+                  )}
                 </div>
               )}
 
-              {isMonitoring && !isCameraReady && !isStartingCamera && !videoTrackLive && (
+              {isMonitoring && !isCameraReady && !isStartingCamera && !videoTrackLive && sourceMode !== 'rtsp' && (
                 <div
                   style={{
                     position: 'absolute',

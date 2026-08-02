@@ -1,4 +1,4 @@
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, request, jsonify, Response
 from app.services.face_service import (
     detect_faces,
     extract_face_features,
@@ -10,54 +10,43 @@ from app.services.face_service import (
 )
 from app.database import execute_query, execute_one
 from app.services.monitor_persist import persist_monitoring_frame
+from app.services.monitor.analyze_lock import monitor_analyze_lock
+from app.services.monitor.students_cache import (
+    get_cached_students_for_classroom,
+    invalidate_students_cache,
+)
 from app.utils.auth import token_required
+from app.config import Config
 import logging
-import threading
 import time
+from typing import Any, Dict
 
 logger = logging.getLogger('FaceService')
 
 face_bp = Blueprint('face', __name__)
 
-# 监控帧分析全局互斥：避免多线程并发跑 YOLO11-Pose 导致内存暴涨或进程崩溃
-_monitor_analyze_lock = threading.Lock()
-
-# Classroom students template cache (hot path optimization)
-_students_cache_lock = threading.Lock()
-_students_cache = {}  # classroom_id -> {'ts': float, 'rows': list[dict]}
-_students_cache_ttl_sec = 30.0
+# 兼容旧导入路径：from app.routes.face import invalidate_students_cache
+__all__ = ['face_bp', 'invalidate_students_cache']
 
 
-def invalidate_students_cache(classroom_id: int = None):
-    """
-    Invalidate classroom student feature cache used by monitoring analyze API.
-    If classroom_id is None, clear all classroom caches.
-    """
-    with _students_cache_lock:
-        if classroom_id is None:
-            _students_cache.clear()
-            return
-        _students_cache.pop(int(classroom_id), None)
-
-
-def _get_cached_students_for_classroom(classroom_id: int):
-    now = time.time()
-    with _students_cache_lock:
-        entry = _students_cache.get(classroom_id)
-        if entry and (now - entry.get('ts', 0.0)) <= _students_cache_ttl_sec:
-            return entry.get('rows') or []
-    # cache miss: query outside lock
-    students = execute_query(
-        """SELECT s.id, s.student_number, s.real_name, s.seat_row,
-                  s.seat_col, s.face_features
-           FROM Students s
-           WHERE s.classroom_id = ? AND s.face_registered = 1""",
-        (int(classroom_id),)
-    )
-    rows = [dict(s) for s in students] if students else []
-    with _students_cache_lock:
-        _students_cache[classroom_id] = {'ts': now, 'rows': rows}
-    return rows
+def _monitoring_busy_response():
+    """上一帧仍在处理时快速返回，避免 Flask 线程堆积重推理任务。"""
+    cached = getattr(process_frame_for_monitoring, 'last_result', None)
+    if isinstance(cached, dict) and cached.get('faces') is not None:
+        payload = dict(cached)
+    else:
+        payload = {
+            'faces': [],
+            'totalFaces': 0,
+            'avgAttentionScore': 0,
+            'highAttentionRate': 0,
+            'mediumAttentionRate': 0,
+            'lowAttentionRate': 0,
+        }
+    payload['serverBusy'] = True
+    payload['processingTimeMs'] = 0
+    payload['skippedFrame'] = True
+    return jsonify(payload)
 
 
 @face_bp.route('/detect', methods=['POST'])
@@ -153,30 +142,10 @@ def recognize():
         return jsonify({'error': f'人脸识别处理失败: {str(e)}', 'code': 500}), 500
 
 
-def _monitoring_busy_response():
-    """上一帧仍在处理时快速返回，避免 Flask 线程堆积重推理任务。"""
-    cached = getattr(process_frame_for_monitoring, 'last_result', None)
-    if isinstance(cached, dict) and cached.get('faces') is not None:
-        payload = dict(cached)
-    else:
-        payload = {
-            'faces': [],
-            'totalFaces': 0,
-            'avgAttentionScore': 0,
-            'highAttentionRate': 0,
-            'mediumAttentionRate': 0,
-            'lowAttentionRate': 0,
-        }
-    payload['serverBusy'] = True
-    payload['processingTimeMs'] = 0
-    payload['skippedFrame'] = True
-    return jsonify(payload)
-
-
 @face_bp.route('/monitoring/analyze', methods=['POST'])
 @token_required
 def monitoring_analyze():
-    if not _monitor_analyze_lock.acquire(blocking=False):
+    if not monitor_analyze_lock.acquire(blocking=False):
         logger.debug('监控分析跳过：上一帧仍在处理')
         return _monitoring_busy_response()
 
@@ -215,7 +184,7 @@ def monitoring_analyze():
 
         if classroom_id:
             try:
-                students_data = _get_cached_students_for_classroom(int(classroom_id))
+                students_data = get_cached_students_for_classroom(int(classroom_id))
             except (ValueError, TypeError) as e:
                 logger.error(f"班级ID转换失败: {e}")
                 return jsonify({'error': '班级ID格式错误', 'code': 400}), 400
@@ -249,10 +218,167 @@ def monitoring_analyze():
         return jsonify(result)
 
     except Exception as e:
+        # #region agent log
+        try:
+            import json as _json
+            import time as _t
+            import app.services.face_service as _fs
+            with open(r'd:\专注度\debug-1f9d0d.log', 'a', encoding='utf-8') as _df:
+                _df.write(_json.dumps({
+                    'sessionId': '1f9d0d',
+                    'location': 'face.py:monitoring_analyze',
+                    'message': 'monitor_analyze_exception',
+                    'data': {
+                        'exc': str(e),
+                        'exc_type': type(e).__name__,
+                        'face_service_file': getattr(_fs, '__file__', None),
+                        'has_correct_fn': 'recognition_threshold_for_dim' in getattr(_fs, '__dict__', {}),
+                        'has_wrong_fn': '_recognition_threshold_for_dim' in getattr(_fs, '__dict__', {}),
+                    },
+                    'timestamp': int(_t.time() * 1000),
+                    'hypothesisId': 'A,D,E',
+                    'runId': 'pre-fix',
+                }, ensure_ascii=False) + '\n')
+        except Exception:
+            pass
+        # #endregion
         logger.error(f"监控分析处理异常: {e}")
         return jsonify({'error': f'监控分析处理失败: {str(e)}', 'code': 500}), 500
     finally:
-        _monitor_analyze_lock.release()
+        monitor_analyze_lock.release()
+
+
+def _parse_bool(value, default=False) -> bool:
+    if value is None:
+        return bool(default)
+    return str(value).lower() in ('1', 'true', 'yes', 'on')
+
+
+@face_bp.route('/monitoring/rtsp/config', methods=['GET'])
+@token_required
+def monitoring_rtsp_config():
+    from app.services.rtsp_monitor_service import mask_rtsp_url
+
+    default_url = Config.CAMERA_RTSP_URL or ''
+    return jsonify({
+        'configured': bool(default_url),
+        'maskedUrl': mask_rtsp_url(default_url) if default_url else '',
+        'analyzeIntervalMs': int(Config.CAMERA_RTSP_ANALYZE_INTERVAL_MS),
+        'previewJpegQuality': int(Config.CAMERA_RTSP_PREVIEW_JPEG_QUALITY),
+        'reconnectSec': float(Config.CAMERA_RTSP_RECONNECT_SEC),
+    })
+
+
+@face_bp.route('/monitoring/rtsp/start', methods=['POST'])
+@token_required
+def monitoring_rtsp_start():
+    from app.services.rtsp_monitor_service import rtsp_monitor_worker
+
+    data = request.get_json(silent=True) or {}
+    override_url = (data.get('rtspUrl') or data.get('rtsp_url') or '').strip()
+    rtsp_url = override_url or (Config.CAMERA_RTSP_URL or '').strip()
+    if not rtsp_url:
+        return jsonify({
+            'error': '未配置 RTSP 地址：请在 .env 设置 CAMERA_RTSP_URL，或在请求中传 rtspUrl',
+            'code': 400,
+        }), 400
+
+    classroom_raw = data.get('classroomId') if 'classroomId' in data else data.get('classroom_id')
+    classroom_id = None
+    if classroom_raw not in (None, ''):
+        try:
+            classroom_id = int(classroom_raw)
+        except (TypeError, ValueError):
+            return jsonify({'error': '班级ID格式错误', 'code': 400}), 400
+
+    session_id = data.get('sessionId') or data.get('session_id')
+    persist = _parse_bool(data.get('persist'), False)
+    monitor_session_id = data.get('monitorSessionId') or data.get('monitor_session_id')
+
+    try:
+        status = rtsp_monitor_worker.start(
+            rtsp_url=rtsp_url,
+            classroom_id=classroom_id,
+            session_id=session_id,
+            persist=persist,
+            monitor_session_id=monitor_session_id,
+        )
+        return jsonify({'message': 'RTSP 监控已启动', 'status': status})
+    except ValueError as e:
+        return jsonify({'error': str(e), 'code': 400}), 400
+    except RuntimeError as e:
+        logger.warning('启动 RTSP 监控失败: %s', e)
+        return jsonify({'error': str(e), 'code': 400}), 400
+    except Exception as e:
+        logger.error('启动 RTSP 监控失败: %s', e)
+        return jsonify({'error': f'启动 RTSP 监控失败: {str(e)}', 'code': 500}), 500
+
+
+@face_bp.route('/monitoring/rtsp/update', methods=['POST'])
+@token_required
+def monitoring_rtsp_update():
+    from app.services.rtsp_monitor_service import rtsp_monitor_worker
+
+    data = request.get_json(silent=True) or {}
+    classroom_raw = data.get('classroomId') if 'classroomId' in data else data.get('classroom_id')
+    classroom_id = None
+    if classroom_raw not in (None, ''):
+        try:
+            classroom_id = int(classroom_raw)
+        except (TypeError, ValueError):
+            return jsonify({'error': '班级ID格式错误', 'code': 400}), 400
+
+    kwargs: Dict[str, Any] = {}
+    if classroom_raw is not None:
+        kwargs['classroom_id'] = classroom_id
+    if 'sessionId' in data or 'session_id' in data:
+        kwargs['session_id'] = data.get('sessionId') or data.get('session_id') or ''
+    if 'persist' in data:
+        kwargs['persist'] = _parse_bool(data.get('persist'), False)
+    if 'monitorSessionId' in data or 'monitor_session_id' in data:
+        kwargs['monitor_session_id'] = data.get('monitorSessionId') or data.get('monitor_session_id')
+
+    rtsp_monitor_worker.update_runtime(**kwargs)
+    return jsonify({'message': 'RTSP 运行参数已更新', 'status': rtsp_monitor_worker.status()})
+
+
+@face_bp.route('/monitoring/rtsp/stop', methods=['POST'])
+@token_required
+def monitoring_rtsp_stop():
+    from app.services.rtsp_monitor_service import rtsp_monitor_worker
+
+    status = rtsp_monitor_worker.stop(wait=True)
+    return jsonify({'message': 'RTSP 监控已停止', 'status': status})
+
+
+@face_bp.route('/monitoring/rtsp/status', methods=['GET'])
+@token_required
+def monitoring_rtsp_status():
+    from app.services.rtsp_monitor_service import rtsp_monitor_worker
+
+    return jsonify(rtsp_monitor_worker.status())
+
+
+@face_bp.route('/monitoring/rtsp/latest', methods=['GET'])
+@token_required
+def monitoring_rtsp_latest():
+    from app.services.rtsp_monitor_service import rtsp_monitor_worker
+
+    return jsonify(rtsp_monitor_worker.latest_result())
+
+
+@face_bp.route('/monitoring/rtsp/snapshot', methods=['GET'])
+@token_required
+def monitoring_rtsp_snapshot():
+    from app.services.rtsp_monitor_service import rtsp_monitor_worker
+
+    jpeg = rtsp_monitor_worker.snapshot_jpeg()
+    if not jpeg:
+        return jsonify({'error': '暂无预览帧', 'code': 404}), 404
+    return Response(jpeg, mimetype='image/jpeg', headers={
+        'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+        'Pragma': 'no-cache',
+    })
 
 
 @face_bp.route('/compare', methods=['POST'])

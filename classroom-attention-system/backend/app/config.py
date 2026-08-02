@@ -157,6 +157,13 @@ class Config:
     CAMERA_FOV_DEG = float(os.getenv('CAMERA_FOV_DEG', '78.0'))
     RECOG_CALIBRATION_PROFILE = os.getenv('RECOG_CALIBRATION_PROFILE', 'classroom_mid')
 
+    # RTSP / 网络摄像头（萤石等局域网流）
+    CAMERA_RTSP_URL = (os.getenv('CAMERA_RTSP_URL') or '').strip()
+    CAMERA_RTSP_ANALYZE_INTERVAL_MS = int(os.getenv('CAMERA_RTSP_ANALYZE_INTERVAL_MS', '800'))
+    CAMERA_RTSP_PREVIEW_JPEG_QUALITY = int(os.getenv('CAMERA_RTSP_PREVIEW_JPEG_QUALITY', '70'))
+    CAMERA_RTSP_RECONNECT_SEC = float(os.getenv('CAMERA_RTSP_RECONNECT_SEC', '3'))
+    CAMERA_RTSP_CONNECT_TIMEOUT_SEC = float(os.getenv('CAMERA_RTSP_CONNECT_TIMEOUT_SEC', '12'))
+
     # HTTP server settings
     FLASK_HOST = os.getenv('FLASK_HOST', '0.0.0.0')
     FLASK_PORT = int(os.getenv('FLASK_PORT', '5000'))

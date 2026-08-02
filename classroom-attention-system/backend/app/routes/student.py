@@ -373,7 +373,7 @@ def _persist_face_enrollment(student_id: int, classroom_id: int, prep: dict):
                WHERE id = ?""",
             (prep['features_bytes'], image_path, int(student_id)),
         )
-    from app.routes.face import invalidate_students_cache
+    from app.services.monitor.students_cache import invalidate_students_cache
     invalidate_students_cache(classroom_id)
 
 
@@ -555,7 +555,7 @@ def import_students():
                 "UPDATE Classrooms SET student_count = student_count + ? WHERE id = ?",
                 (len(students), classroom_id_int),
             )
-        from app.routes.face import invalidate_students_cache
+        from app.services.monitor.students_cache import invalidate_students_cache
         invalidate_students_cache(classroom_id_int)
     except Exception as e:
         print(f"[ImportStudents] 事务失败: {e}")
@@ -713,7 +713,7 @@ def import_students_from_images():
         )
 
     if processed_students > 0:
-        from app.routes.face import invalidate_students_cache
+        from app.services.monitor.students_cache import invalidate_students_cache
         invalidate_students_cache(classroom_id_int)
 
     if processed_students == 0:
@@ -858,7 +858,7 @@ def delete_student(student_id):
             'H1',
         )
         # #endregion
-        from app.routes.face import invalidate_students_cache
+        from app.services.monitor.students_cache import invalidate_students_cache
         invalidate_students_cache(int(student['classroom_id']))
         return jsonify({'message': '学生已删除'})
     except Exception as e:
@@ -939,7 +939,7 @@ def delete_face():
         (parsed_student_id,)
     )
     if student_row and student_row.get('classroom_id') is not None:
-        from app.routes.face import invalidate_students_cache
+        from app.services.monitor.students_cache import invalidate_students_cache
         invalidate_students_cache(int(student_row['classroom_id']))
 
     return jsonify({'message': '人脸数据已删除'})
