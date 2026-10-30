@@ -10,9 +10,8 @@ import threading
 from collections import deque
 from app.config import Config
 from app.services.attention_scoring import (
-    apply_eye_status_adjustment,
     attention_level_from_score,
-    expression_type_from_eye_status,
+    expression_type_from_state,
     finalize_attention,
 )
 from app.paths import project_root, backend_dir
@@ -837,7 +836,6 @@ def _empty_monitor_result(
         'lowAttentionRate': 0,
         'headDownRate': 0.0,
         'headUpRate': 0.0,
-        'eyesClosedRate': 0.0,
         'turningHeadRate': 0.0,
         'processingTimeMs': round(elapsed_ms, 1),
         'fpsOptimization': 'high_load' if high_load else 'normal',
@@ -1009,7 +1007,6 @@ def _match_track_id(bbox, now_ts):
     _state_tracker['next_id'] += 1
     tracks[tid] = {
         'bbox': bx,
-        'eye_history': [],
         'last_seen': now_ts,
         'identity_cache': None,
         'track_id': tid,
@@ -1036,8 +1033,6 @@ def _stabilize_head_state_mode(states):
         'head_up',
         'looking_left',
         'looking_right',
-        'eyes_closed_both',
-        'eyes_closed_single',
     ):
         if prefer in states:
             return prefer
@@ -1065,7 +1060,8 @@ def _monitor_state_mode(state_buf):
     return states[-1]
 
 
-def _stabilize_face_state(bbox, raw_state, raw_score, raw_eye_status, now_ts, track_id=None):
+def _stabilize_face_state(bbox, raw_state, raw_score, now_ts, track_id=None):
+    """跨帧平滑：平滑框、滑窗平均分与状态众数（不含眼部状态）。"""
     tid = int(track_id) if track_id is not None else _match_track_id(bbox, now_ts)
     track = _state_tracker['tracks'][tid]
 
@@ -1102,21 +1098,6 @@ def _stabilize_face_state(bbox, raw_state, raw_score, raw_eye_status, now_ts, tr
     )
     track['state_locked'] = state_locked
 
-    eye_history = track.get('eye_history', [])
-    eye_history.append(raw_eye_status)
-    eye_max = int(getattr(Config, 'VISION_TRACK_EYE_HISTORY', 5))
-    if len(eye_history) > eye_max:
-        eye_history = eye_history[-eye_max:]
-    track['eye_history'] = eye_history
-
-    stable_eye = raw_eye_status
-    if agg_state == 'eyes_closed_both':
-        stable_eye = 'both_closed'
-    elif agg_state == 'eyes_closed_single':
-        stable_eye = 'single_closed'
-    elif eye_history:
-        stable_eye = max(set(eye_history), key=eye_history.count)
-
     # 周期清理过期轨迹，避免追踪字典无限增长
     if len(_state_tracker['tracks']) > 32:
         for k in list(_state_tracker['tracks'].keys()):
@@ -1127,7 +1108,6 @@ def _stabilize_face_state(bbox, raw_state, raw_score, raw_eye_status, now_ts, tr
         'bbox': smooth_bbox,
         'state': agg_state,
         'attention_score': round(agg_score, 2),
-        'eye_status': stable_eye,
         'track_id': tid,
     }
 
@@ -1138,13 +1118,11 @@ def _compute_frame_classroom_rates(results):
         return {
             'head_down_rate': 0.0,
             'head_up_rate': 0.0,
-            'eyes_closed_rate': 0.0,
             'turning_head_rate': 0.0,
         }
 
     head_down = 0
     head_up = 0
-    eyes_closed = 0
     turning = 0
 
     for r in results:
@@ -1153,15 +1131,12 @@ def _compute_frame_classroom_rates(results):
             head_down += 1
         if s == 'head_up':
             head_up += 1
-        if s in ('eyes_closed_both', 'eyes_closed_single'):
-            eyes_closed += 1
         if s in ('looking_left', 'looking_right'):
             turning += 1
 
     return {
         'head_down_rate': round(head_down / total * 100, 1),
         'head_up_rate': round(head_up / total * 100, 1),
-        'eyes_closed_rate': round(eyes_closed / total * 100, 1),
         'turning_head_rate': round(turning / total * 100, 1),
     }
 
@@ -1175,7 +1150,6 @@ def _update_classroom_stats_window(frame_rates, now_ts):
         'ts': now_ts,
         'head_down_rate': float(frame_rates.get('head_down_rate', 0.0)),
         'head_up_rate': float(frame_rates.get('head_up_rate', 0.0)),
-        'eyes_closed_rate': float(frame_rates.get('eyes_closed_rate', 0.0)),
         'turning_head_rate': float(frame_rates.get('turning_head_rate', 0.0)),
     })
 
@@ -1188,7 +1162,6 @@ def _update_classroom_stats_window(frame_rates, now_ts):
             'windowSec': window_sec,
             'headDownRate': 0.0,
             'headUpRate': 0.0,
-            'eyesClosedRate': 0.0,
             'turningHeadRate': 0.0,
             'sampleCount': 0,
         }
@@ -1198,7 +1171,6 @@ def _update_classroom_stats_window(frame_rates, now_ts):
         'windowSec': window_sec,
         'headDownRate': round(sum(s['head_down_rate'] for s in samples) / n, 1),
         'headUpRate': round(sum(s['head_up_rate'] for s in samples) / n, 1),
-        'eyesClosedRate': round(sum(s['eyes_closed_rate'] for s in samples) / n, 1),
         'turningHeadRate': round(sum(s['turning_head_rate'] for s in samples) / n, 1),
         'sampleCount': int(n),
     }
@@ -1753,7 +1725,6 @@ def _update_behavior_context(
     pitch_deg=None,
     aspect_ratio=None,
     face_rel_y_in_person=None,
-    eye_closed=False,
 ):
     tracks = _state_tracker['tracks']
     tr = tracks.get(track_id)
@@ -1881,7 +1852,6 @@ def _update_behavior_context(
         aspect_ratio=aspect_ratio,
         face_rel_y_in_person=face_rel_y_in_person,
         hand_raised=hand_raised,
-        eye_closed=eye_closed,
         write_motion_ema=float(b.get('writing_ema', 0.0)),
         detection_flags=beh_detect,
     )
@@ -2461,6 +2431,28 @@ def _compute_lbp(gray_img):
     return lbp
 
 
+def _record_score_cap(caps, *, key, label, value, mode, before):
+    """记录封顶/保底规则（mode: cap=上限, floor=下限）。
+
+    同一规则在一次评分中可能被触发多次（如封顶后分类器又抬高分数），
+    这里按展示名称去重并保留最后一次生效值，避免前端出现重复且数值矛盾的行。
+    """
+    for item in caps:
+        if item.get('label') == label:
+            item['key'] = key
+            item['value'] = value
+            item['before'] = before
+            item['mode'] = mode
+            return
+    caps.append({
+        'key': key,
+        'label': label,
+        'value': value,
+        'before': before,
+        'mode': mode,
+    })
+
+
 def recognize_face(image_data: str, known_features_list: list) -> dict:
     """识别人脸身份"""
     
@@ -2525,7 +2517,6 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
     default_stats = {
         'headDownRate': 0.0,
         'headUpRate': 0.0,
-        'eyesClosedRate': 0.0,
         'turningHeadRate': 0.0,
     }
 
@@ -2835,16 +2826,10 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
             face_region,
             image,
             face_box,
-            cascade_eye=_cascade_eye,
             pitch_deg=pitch_deg,
             yaw_deg=yaw_deg,
             pose_flags=pose_flags,
             face_rel_y_in_person=face_rel_y,
-        )
-        pose_flags['eyesNotDetectable'] = bool(attention_result.get('eyesNotDetectable'))
-        pose_flags['eyesObscured'] = bool(
-            attention_result.get('eyesObscured')
-            or (attention_result.get('details') or {}).get('eyesObscured')
         )
         aspect_ratio = attention_result.get('aspectRatio')
         geo_head_down_raw = infer_head_down_from_face_geometry(
@@ -2865,9 +2850,19 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
 
         raw_state = attention_result['state']
         attention_score = attention_result['attentionScore']
+        # 基准分取封顶/保底之前的原始分，保证前端「基准分 + 加减项」可对齐
+        base_score_for_breakdown = round(float(attention_score), 2)
+        # 记录所有封顶/保底规则，供前端解释最终得分
+        score_caps: List[Dict[str, Any]] = []
         if geo_head_down:
             raw_state = 'head_down'
             cap_hd = float(getattr(Config, 'HEAD_POSE_SCORE_HEAD_DOWN', 6.2))
+            if float(attention_score) > cap_hd:
+                _record_score_cap(
+                    score_caps,
+                    key='head_down_pose', label='低头封顶', value=cap_hd,
+                    mode='cap', before=round(float(attention_score), 2),
+                )
             attention_score = min(float(attention_score), cap_hd)
 
         raw_state = reconcile_head_state(
@@ -2881,7 +2876,6 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
             (x, y, w, h),
             raw_state,
             attention_score,
-            attention_result.get('eyeStatus', 'open'),
             now_ts,
             track_id=preset_track_id,
         )
@@ -2901,7 +2895,6 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
             pitch_deg=pitch_deg,
             aspect_ratio=aspect_ratio,
             face_rel_y_in_person=face_rel_y,
-            eye_closed=(attention_result.get('eyeStatus') == 'both_closed'),
         )
 
         attention_source = 'heuristic'
@@ -2989,11 +2982,14 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
                 float(getattr(Config, 'HEAD_POSE_SCORE_FORWARD', 9.0)) * 0.92,
             )
 
-        stable_eye = stable.get('eye_status', attention_result.get('eyeStatus', 'open'))
-        if not geo_head_down and state != 'head_down':
-            attention_score = apply_eye_status_adjustment(attention_score, stable_eye)
-        elif geo_head_down or state == 'head_down':
+        if geo_head_down or state == 'head_down':
             cap_hd = float(getattr(Config, 'ATTENTION_SCORE_CAP_HEAD_DOWN', 6.4))
+            if float(attention_score) > cap_hd:
+                _record_score_cap(
+                    score_caps,
+                    key='head_down_state', label='低头封顶', value=cap_hd,
+                    mode='cap', before=round(float(attention_score), 2),
+                )
             attention_score = min(float(attention_score), cap_hd)
 
         _kp = person_match.get('keypoints', []) if person_match else _kp_early
@@ -3010,21 +3006,16 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
             pitch_deg=pitch_deg,
             aspect_ratio=aspect_ratio,
             face_rel_y_in_person=face_rel_y,
-            eye_closed=(stable_eye == 'both_closed'),
         )
 
         writing_confirmed = bool(behavior_ctx.get('writingConfirmed'))
         writing_info = behavior_ctx.get('writingInfo') or {}
-
-        eyes_not_detectable = bool(attention_result.get('eyesNotDetectable'))
 
         head_down_evidence = head_down_timer_evidence(
             pitch_deg=pitch_deg,
             pose_flags=pose_flags,
             aspect_ratio=aspect_ratio,
             face_rel_y_in_person=face_rel_y,
-            eyes_not_detectable=eyes_not_detectable,
-            eyes_obscured=bool(pose_flags.get('eyesObscured')),
             face_bbox=(sx, sy, sw, sh),
             image_shape=image.shape[:2],
             geo_head_down=geo_head_down,
@@ -3050,47 +3041,56 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
             stable.get('track_id'),
             now_ts,
             head_down=head_down_evidence and not writing_confirmed,
-            eye_closed=(stable_eye == 'both_closed'),
             chat_side=chat_side_now and not writing_confirmed and not behavior_ctx.get('handRaised'),
             phone_use=phone_frame and not writing_confirmed and not behavior_ctx.get('handRaised'),
             head_xy=head_xy,
         )
         phone_use_confirmed = bool(timer_info.get('phone_use_confirmed'))
 
-        base_score_for_breakdown = round(float(attention_score), 2)
+        chat_penalty_applied = 0.0
 
-        if timer_info.get('long_eye_closed'):
-            attention_score = min(
-                float(attention_score),
-                float(getattr(Config, 'ATTENTION_EYE_CLOSED_CAP', 3.5)),
-            )
         if (
             timer_info.get('chat_side_confirmed')
             or behavior_cls == '左右聊天'
             or state in ('looking_left', 'looking_right')
         ) and not writing_confirmed:
             chat_penalty = abs(float(getattr(Config, 'ATTENTION_ALPHA_CHAT', -2.2))) * 0.55
+            chat_penalty_applied = chat_penalty
             attention_score = max(0.0, float(attention_score) - chat_penalty)
         if phone_use_confirmed and not writing_confirmed:
             cap_phone = float(getattr(Config, 'ATTENTION_SCORE_CAP_PHONE', 4.5))
+            if float(attention_score) > cap_phone:
+                _record_score_cap(
+                    score_caps,
+                    key='phone_use', label='玩手机封顶', value=cap_phone,
+                    mode='cap', before=round(float(attention_score), 2),
+                )
             attention_score = min(float(attention_score), cap_phone)
             if behavior_cls in (None, '认真听课', '其他行为'):
                 behavior_cls = '玩手机'
         if timer_info.get('stillness_confirmed') and not writing_confirmed:
-            attention_score = min(
-                float(attention_score),
-                float(getattr(Config, 'MEDIUM_ATTENTION_MIN', 3.5)) + 0.5,
-            )
+            cap_still = float(getattr(Config, 'MEDIUM_ATTENTION_MIN', 3.5)) + 0.5
+            if float(attention_score) > cap_still:
+                _record_score_cap(
+                    score_caps,
+                    key='stillness', label='发呆封顶', value=round(cap_still, 2),
+                    mode='cap', before=round(float(attention_score), 2),
+                )
+            attention_score = min(float(attention_score), cap_still)
         if behavior_ctx.get('handRaised'):
             attention_score = min(
                 10.0,
                 float(attention_score) + float(getattr(Config, 'ATTENTION_BOOST_HAND_RAISE', 0.5)),
             )
         if writing_confirmed:
-            attention_score = max(
-                float(attention_score),
-                float(getattr(Config, 'WRITING_SCORE_FLOOR', 7.0)),
-            )
+            floor_writing = float(getattr(Config, 'WRITING_SCORE_FLOOR', 7.0))
+            if float(attention_score) < floor_writing:
+                _record_score_cap(
+                    score_caps,
+                    key='writing_floor', label='写字保底', value=floor_writing,
+                    mode='floor', before=round(float(attention_score), 2),
+                )
+            attention_score = max(float(attention_score), floor_writing)
 
         pre_level = attention_level_from_score(attention_score)
         coherent = harmonize_monitor_output(
@@ -3110,7 +3110,6 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
             face_rel_y_in_person=face_rel_y,
             writing_confirmed=writing_confirmed,
             long_head_down=bool(timer_info.get('long_head_down')),
-            long_eye_closed=bool(timer_info.get('long_eye_closed')),
             chat_side_confirmed=bool(timer_info.get('chat_side_confirmed')),
             phone_use_confirmed=phone_use_confirmed,
             stillness_confirmed=bool(timer_info.get('stillness_confirmed')),
@@ -3153,7 +3152,6 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
             writing_confirmed=writing_confirmed,
             hand_raised=bool(behavior_ctx.get('handRaised')),
             long_head_down=bool(timer_info.get('long_head_down')),
-            long_eye_closed=bool(timer_info.get('long_eye_closed')),
             chat_side_confirmed=bool(timer_info.get('chat_side_confirmed')),
             phone_use_confirmed=phone_use_confirmed,
             stillness_confirmed=bool(timer_info.get('stillness_confirmed')),
@@ -3168,16 +3166,16 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
             writing_confirmed=writing_confirmed,
             hand_raised=bool(behavior_ctx.get('handRaised')),
             long_head_down=bool(timer_info.get('long_head_down')),
-            long_eye_closed=bool(timer_info.get('long_eye_closed')),
             chat_side_confirmed=bool(timer_info.get('chat_side_confirmed')),
             phone_use_confirmed=phone_use_confirmed,
             stillness_confirmed=bool(timer_info.get('stillness_confirmed')),
-            eye_status=stable_eye,
             head_orientation=head_orientation,
             behavior_cls=behavior_cls,
             attention_source=attention_source,
             timer_info=timer_info,
             writing_info=writing_info,
+            caps=score_caps,
+            chat_penalty=chat_penalty_applied,
         )
 
         if level == 'high':
@@ -3450,7 +3448,7 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
             else:
                 identity_match_source = 'cache'
 
-        expression_type = expression_type_from_eye_status(stable_eye)
+        expression_type = expression_type_from_state(state)
 
         _pitch, _yaw, _roll = estimate_head_pose_degrees(_kp)
 
@@ -3460,10 +3458,6 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
             'attention_score': attention_score,
             'attention_level': level,
             'state_type': state,
-            'eye_status': stable_eye,
-            'eye_count': attention_result.get('eyeCount', 0),
-            'ear_avg': attention_result.get('details', {}).get('earAvg'),
-            'ear_source': attention_result.get('details', {}).get('earSource'),
             'track_id': stable.get('track_id'),
             'expression_type': expression_type,
             'posture_type': posture_type,
@@ -3517,7 +3511,6 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
         'lowAttentionRate': round(low_count / total * 100, 1) if results else 0,
         'headDownRate': frame_rates['head_down_rate'],
         'headUpRate': frame_rates['head_up_rate'],
-        'eyesClosedRate': frame_rates['eyes_closed_rate'],
         'turningHeadRate': frame_rates['turning_head_rate'],
         'processingTimeMs': round(elapsed_ms, 1),
         'fpsOptimization': 'high_load' if high_load else 'normal',

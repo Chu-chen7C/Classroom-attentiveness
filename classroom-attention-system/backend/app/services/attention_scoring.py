@@ -90,33 +90,14 @@ def compute_window_attention_score(
     return stable_label, score, round(avg_conf, 4)
 
 
-# API/库字段兼容：expression_type 仅表示眼部状态（不再使用笑脸/皱眉等模糊表情）
-EYE_STATUS_TO_EXPRESSION = {
-    'open': 'eyes_open',
-    'both_closed': 'eyes_closed',
-    'single_closed': 'eyes_partial',
-}
+# API/库字段兼容：expression_type 仅表示头部姿态语义（不再表示眼部状态）
+def expression_type_from_state(state_type: Optional[str]) -> str:
+    """
+    头部状态 → 库字段 expression_type。
 
-
-def expression_type_from_eye_status(eye_status: Optional[str]) -> str:
-    key = (eye_status or 'open').lower()
-    return EYE_STATUS_TO_EXPRESSION.get(key, 'eyes_open')
-
-
-def apply_eye_status_adjustment(score: float, eye_status: Optional[str]) -> float:
-    """闭眼压低分数；睁眼略放宽（仅眼部，无表情模块）。"""
-    s = float(score)
-    status = (eye_status or 'open').lower()
-    if status == 'both_closed':
-        cap = _float_env('ATTENTION_EYE_CLOSED_CAP', 3.5)
-        s = min(s, cap)
-    elif status == 'single_closed':
-        cap = _float_env('ATTENTION_EYE_PARTIAL_CAP', 4.8)
-        s = min(s, cap)
-    else:
-        boost = _float_env('ATTENTION_EYE_OPEN_BOOST', 0.35)
-        s = min(10.0, s + boost)
-    return round(max(0.0, min(10.0, s)), 2)
+    摄像头无法稳定识别眼部状态，因此该字段只表达「低头 / 非低头」。
+    """
+    return 'head_down' if str(state_type or '').lower() == 'head_down' else 'forward'
 
 
 def attention_thresholds() -> Dict[str, float]:

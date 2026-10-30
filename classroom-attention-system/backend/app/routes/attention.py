@@ -177,16 +177,9 @@ def record_attention():
 
 
 def _expression_display(expr: str) -> str:
-    """库内 expression_type → 前端眼部/展示字段。"""
+    """库内 expression_type → 头部姿态展示值（不再表示眼部状态）。"""
     key = (expr or '').lower()
-    return {
-        'forward': 'eyes_open',
-        'eyes_open': 'eyes_open',
-        'eyes_closed': 'eyes_closed',
-        'eyes_partial': 'eyes_partial',
-        'smile': 'eyes_open',
-        'head_down': 'eyes_open',
-    }.get(key, key or 'eyes_open')
+    return 'head_down' if key in ('head_down', 'eyes_closed', 'eyes_partial') else 'forward'
 
 
 def _fetch_realtime_roster_snapshot(classroom_id: int, window_minutes: int):

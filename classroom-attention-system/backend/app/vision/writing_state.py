@@ -117,7 +117,6 @@ def evaluate_writing_frame(
     aspect_ratio: Optional[float] = None,
     face_rel_y_in_person: Optional[float] = None,
     hand_raised: bool = False,
-    eye_closed: bool = False,
     write_motion_ema: float = 0.0,
     detection_flags: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
@@ -161,7 +160,7 @@ def evaluate_writing_frame(
         score += _cfg_float('BEHAVIOR_DET_PEN_BOOK_WRITING_BOOST', 0.22) * 0.35
     if pen_near and book_near:
         score += 0.10
-    if hand_raised or eye_closed:
+    if hand_raised:
         score *= 0.35
 
     frame_thr = _cfg_float('WRITING_FRAME_SCORE_THRESHOLD', 0.45)

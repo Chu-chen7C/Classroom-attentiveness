@@ -49,7 +49,6 @@ class TrackedPerson:
     stable_state: Optional[str] = None
     history: List[str] = field(default_factory=list)
     attention_ema: Optional[float] = None
-    eye_history: List[str] = field(default_factory=list)
     last_seen: float = 0.0
     identity_cache: Optional[Dict] = None
     reid_embedding: Optional[List[float]] = None
@@ -65,8 +64,6 @@ class DetectionResult:
     attention_score: float
     attention_level: str
     state_type: str
-    eye_status: str
-    eye_count: int
     track_id: Optional[int] = None
     expression_type: str = 'neutral'
     posture_type: str = 'sitting_upright'

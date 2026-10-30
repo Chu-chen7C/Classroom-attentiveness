@@ -19,16 +19,16 @@ def build_score_breakdown(
     writing_confirmed: bool = False,
     hand_raised: bool = False,
     long_head_down: bool = False,
-    long_eye_closed: bool = False,
     chat_side_confirmed: bool = False,
     phone_use_confirmed: bool = False,
     stillness_confirmed: bool = False,
-    eye_status: str = 'open',
     head_orientation: str = '',
     behavior_cls: Optional[str] = None,
     attention_source: str = 'heuristic',
     timer_info: Optional[Dict[str, Any]] = None,
     writing_info: Optional[Dict[str, Any]] = None,
+    caps: Optional[List[Dict[str, Any]]] = None,
+    chat_penalty: Optional[float] = None,
 ) -> Dict[str, Any]:
     items: List[Dict[str, Any]] = []
     timer_info = timer_info or {}
@@ -69,10 +69,12 @@ def build_score_breakdown(
         })
 
     if chat_side_confirmed:
+        # 侧视实际扣分是 alpha 的 55%（见 face_service 的 chat_penalty），此处按实际值展示
+        chat_value = -abs(float(chat_penalty)) if chat_penalty else _cfg_float('ATTENTION_ALPHA_CHAT', -2.2)
         items.append({
             'key': 'chat_side',
             'label': '侧视/聊天',
-            'value': _cfg_float('ATTENTION_ALPHA_CHAT', -2.2),
+            'value': round(chat_value, 2),
             'detail': f"侧视持续 {timer_info.get('chat_side_duration_sec', 0):.1f}s",
         })
 
@@ -82,18 +84,6 @@ def build_score_breakdown(
             'label': '玩手机',
             'value': -1.5,
             'detail': f"检测到手机持续 {timer_info.get('phone_use_duration_sec', 0):.1f}s",
-        })
-
-    if long_eye_closed or eye_status == 'both_closed':
-        cap = _cfg_float('ATTENTION_EYE_CLOSED_CAP', 3.5)
-        items.append({
-            'key': 'eye_closed',
-            'label': '闭眼/瞌睡',
-            'value': cap - final_score if final_score > cap else 0,
-            'detail': (
-                f"EAR/眼部 {eye_status}, "
-                f"持续 {timer_info.get('eye_closed_duration_sec', 0):.1f}s"
-            ),
         })
 
     if stillness_confirmed and not writing_confirmed:
@@ -115,8 +105,10 @@ def build_score_breakdown(
     return {
         'primary_reason': primary_reason,
         'attention_level': attention_level,
+        'base_score': round(float(base_score), 2),
         'final_score': round(float(final_score), 2),
         'items': items,
+        'caps': caps or [],
         'head_orientation': head_orientation,
     }
 
@@ -126,7 +118,6 @@ def resolve_primary_reason(
     writing_confirmed: bool,
     hand_raised: bool,
     long_head_down: bool,
-    long_eye_closed: bool,
     chat_side_confirmed: bool,
     phone_use_confirmed: bool = False,
     stillness_confirmed: bool,
@@ -137,8 +128,6 @@ def resolve_primary_reason(
         return '写字/记笔记'
     if hand_raised:
         return '举手参与'
-    if long_eye_closed:
-        return '闭眼/瞌睡'
     if phone_use_confirmed or behavior_cls == '玩手机':
         return '玩手机'
     if chat_side_confirmed or behavior_cls == '左右聊天':

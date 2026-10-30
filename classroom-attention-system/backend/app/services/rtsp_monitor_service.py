@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import logging
 import os
+import queue
 import re
 import threading
 import time
+from collections import deque
 from typing import Any, Dict, Optional
 from urllib.parse import quote
 
@@ -66,6 +68,32 @@ def _ensure_ffmpeg_rtsp_options(transport: str = 'tcp') -> None:
     )
 
 
+def is_local_source(url: str) -> bool:
+    """判断地址是否为本地摄像头设备源（local:0 / device:1 / 纯数字）。
+
+    浏览器侧 Media Foundation 采集异常时，改由后端 OpenCV DirectShow 采集，
+    前端只消费后端推来的 JPEG 快照。
+    """
+    raw = (url or '').strip().lower()
+    if not raw:
+        return False
+    if raw.startswith('local:'):
+        return raw[6:].isdigit()
+    if raw.startswith('device:'):
+        return raw[7:].isdigit()
+    return raw.isdigit()
+
+
+def parse_local_index(url: str) -> int:
+    """解析本地摄像头设备索引，如 local:0 或 device:1 或 0。"""
+    raw = (url or '').strip().lower()
+    if raw.startswith('local:'):
+        raw = raw[6:]
+    elif raw.startswith('device:'):
+        raw = raw[7:]
+    return int(raw)
+
+
 class RtspMonitorWorker:
     def __init__(self):
         self._lock = threading.RLock()
@@ -88,6 +116,12 @@ class RtspMonitorWorker:
         self._analyze_count = 0
 
         self._snapshot_jpeg: Optional[bytes] = None
+        # 预览帧时间戳（滑动窗口），用于计算真实预览帧率供前端显示
+        self._preview_frame_ts: deque = deque(maxlen=64)
+        # 独立分析线程：人脸检测耗时长（CPU 可达秒级），若在拉流线程内同步执行，
+        # grab() 会停转导致 MJPEG 缓冲积压，预览卡顿且延迟显著增大
+        self._analyze_queue: "queue.Queue" = queue.Queue(maxsize=1)
+        self._analyze_thread: Optional[threading.Thread] = None
         self._latest_result: Dict[str, Any] = {
             'faces': [],
             'totalFaces': 0,
@@ -108,9 +142,10 @@ class RtspMonitorWorker:
     ) -> Dict[str, Any]:
         url = (rtsp_url or '').strip()
         if not url:
-            raise ValueError('RTSP 地址为空')
-        if not url.lower().startswith('rtsp://'):
-            raise ValueError('RTSP 地址必须以 rtsp:// 开头')
+            raise ValueError('摄像头地址为空')
+        # 允许 rtsp:// 网络摄像头与 http(s):// MJPEG 网络流（如手机 IP摄像头 App），OpenCV/FFmpeg 均可拉流
+        if not is_local_source(url) and not url.lower().startswith(('rtsp://', 'http://', 'https://')):
+            raise ValueError('摄像头地址必须以 rtsp://、http:// 或 https:// 开头，或用 local:0 指定本地设备')
 
         self.stop(wait=True)
 
@@ -145,6 +180,13 @@ class RtspMonitorWorker:
                 daemon=True,
             )
             self._thread.start()
+            if self._analyze_thread is None or not self._analyze_thread.is_alive():
+                self._analyze_thread = threading.Thread(
+                    target=self._analyze_worker,
+                    name='RtspMonitorAnalyze',
+                    daemon=True,
+                )
+                self._analyze_thread.start()
 
         timeout = wait_first_frame_sec
         if timeout is None:
@@ -169,22 +211,36 @@ class RtspMonitorWorker:
             or st.get('error')
             or '连接超时：未能读取到画面'
         )
-        tip = (
-            f'{tip}。请确认：1) 萤石 App 已开局域网 RTSP；'
-            f'2) 验证码/IP 正确；3) 电脑与摄像头同一局域网；'
-            f'4) 先用 VLC 打开同一地址验证。当前: {mask_rtsp_url(url)}'
-        )
+        if is_local_source(url):
+            tip = f'{tip}。请确认本地摄像头未被其他程序占用，然后重试。当前: {url}'
+        else:
+            tip = (
+                f'{tip}。请确认：1) 萤石 App 已开局域网 RTSP；'
+                f'2) 验证码/IP 正确；3) 电脑与摄像头同一局域网；'
+                f'4) 先用 VLC 打开同一地址验证。当前: {mask_rtsp_url(url)}'
+            )
         self.stop(wait=True)
         raise RuntimeError(tip)
 
     def stop(self, wait: bool = True) -> Dict[str, Any]:
         thread = None
+        analyze_thread = None
         with self._lock:
             self._stop_event.set()
             thread = self._thread
             self._thread = None
+            analyze_thread = self._analyze_thread
+            self._analyze_thread = None
         if wait and thread and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=8.0)
+        # 丢掉待分析帧并结束分析线程（stop_event 已置位，worker 会自行退出）
+        try:
+            while True:
+                self._analyze_queue.get_nowait()
+        except queue.Empty:
+            pass
+        if wait and analyze_thread and analyze_thread.is_alive() and analyze_thread is not threading.current_thread():
+            analyze_thread.join(timeout=3.0)
         with self._lock:
             self._release_capture()
             if self._state != 'idle':
@@ -239,6 +295,7 @@ class RtspMonitorWorker:
             payload['rtspError'] = self._error
             payload['frameWidth'] = self._frame_w
             payload['frameHeight'] = self._frame_h
+            payload['previewFps'] = self.preview_fps()
             return payload
 
     def snapshot_jpeg(self) -> Optional[bytes]:
@@ -255,6 +312,19 @@ class RtspMonitorWorker:
                 pass
 
     def _open_capture(self, url: str, transport: str = 'tcp') -> cv2.VideoCapture:
+        # 本地设备走 DirectShow：本机 Media Foundation 采集损坏，浏览器无法用，
+        # 但 OpenCV 的 DirectShow 后端可正常出画面
+        if is_local_source(url):
+            index = parse_local_index(url)
+            logger.info('打开本地摄像头设备: %s (DirectShow)', index)
+            cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
+            try:
+                # 不强制分辨率：集成摄像头对非原生分辨率协商会失败导致读不到帧
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            except Exception:
+                pass
+            return cap
+
         open_url = _encode_rtsp_url_for_opencv(url)
         _ensure_ffmpeg_rtsp_options(transport)
         logger.info('打开 RTSP (%s): %s', transport, mask_rtsp_url(url))
@@ -306,6 +376,20 @@ class RtspMonitorWorker:
             self._snapshot_jpeg = jpeg
             self._frame_w = int(w)
             self._frame_h = int(h)
+            self._preview_frame_ts.append(time.time())
+
+    def preview_fps(self) -> float:
+        """最近 3 秒的实际预览快照帧率（基于帧时间戳滑动窗口）。"""
+        with self._lock:
+            ts = list(self._preview_frame_ts)
+        cutoff = time.time() - 3.0
+        recent = [t for t in ts if t >= cutoff]
+        if len(recent) < 2:
+            return 0.0
+        span = recent[-1] - recent[0]
+        if span <= 0:
+            return 0.0
+        return round((len(recent) - 1) / span, 1)
 
     def _analyze_frame(self, frame_bgr: np.ndarray) -> None:
         if not monitor_analyze_lock.acquire(blocking=False):
@@ -367,13 +451,31 @@ class RtspMonitorWorker:
         finally:
             monitor_analyze_lock.release()
 
+    def _analyze_worker(self) -> None:
+        """独立分析线程：从队列取最新帧做人脸检测/评分。
+
+        与拉流线程解耦后，分析耗时（CPU 可达秒级）不再阻塞 grab()/retrieve()，
+        MJPEG 缓冲不会积压，预览保持流畅且延迟低。
+        """
+        while not self._stop_event.is_set():
+            try:
+                frame = self._analyze_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                self._analyze_frame(frame)
+            except Exception as e:
+                logger.warning('RTSP 分析线程异常: %s', str(e)[:200])
+
     def _run_loop(self) -> None:
         reconnect_sec = max(1.0, float(Config.CAMERA_RTSP_RECONNECT_SEC))
         analyze_interval = max(200, int(Config.CAMERA_RTSP_ANALYZE_INTERVAL_MS)) / 1000.0
-        preview_interval = min(0.25, max(0.08, analyze_interval / 2.0))
+        # 预览快照更新间隔 60ms（约 16fps）：JPEG 编码 640p 仅数毫秒，可放心提速；
+        # 分析已在独立线程执行，不会阻塞拉流循环
+        preview_interval = 0.06
         last_preview = 0.0
         last_analyze = 0.0
-        transports = ['tcp', 'udp']
+        transports = ['local'] if is_local_source(self._rtsp_url) else ['tcp', 'udp']
 
         while not self._stop_event.is_set():
             with self._lock:
@@ -429,7 +531,15 @@ class RtspMonitorWorker:
                             self._store_snapshot(frame)
                             last_preview = now
                         if need_analyze:
-                            self._analyze_frame(frame)
+                            # 投递到独立分析线程，拉流循环不被人脸检测阻塞（非阻塞替换旧帧）
+                            try:
+                                self._analyze_queue.put_nowait(frame)
+                            except queue.Full:
+                                try:
+                                    self._analyze_queue.get_nowait()
+                                    self._analyze_queue.put_nowait(frame)
+                                except Exception:
+                                    pass
                             last_analyze = now
                     break
                 except Exception as e:

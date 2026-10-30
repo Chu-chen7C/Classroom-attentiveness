@@ -8,23 +8,16 @@ BACKEND = Path(__file__).resolve().parents[1]
 if str(BACKEND) not in sys.path:
     sys.path.insert(0, str(BACKEND))
 
-from app.vision.eye_analysis import classify_eye_status_from_ear
 from app.vision.behavior_timers import update_behavior_timers, prune_stale_timers
 from app.vision.writing_state import evaluate_writing_frame, confirm_writing
 from app.services.attention_breakdown import resolve_primary_reason, build_score_breakdown
 
 
-def test_classify_eye_status_from_ear():
-    assert classify_eye_status_from_ear(0.15, 0.14, 0.16) == 'both_closed'
-    assert classify_eye_status_from_ear(0.22, 0.19, 0.25) == 'single_closed'
-    assert classify_eye_status_from_ear(0.28, 0.27, 0.29) == 'open'
-
-
 def test_behavior_timers_accumulate():
     t0 = 1000.0
-    r1 = update_behavior_timers(1, t0, head_down=True, eye_closed=False, chat_side=False)
+    r1 = update_behavior_timers(1, t0, head_down=True, chat_side=False)
     assert r1['head_down_duration_sec'] == 0.0
-    r2 = update_behavior_timers(1, t0 + 2.0, head_down=True, eye_closed=False, chat_side=False)
+    r2 = update_behavior_timers(1, t0 + 2.0, head_down=True, chat_side=False)
     assert r2['head_down_duration_sec'] >= 0.5
     prune_stale_timers(t0 + 20.0)
 
@@ -49,7 +42,6 @@ def test_score_breakdown_primary_reason():
         writing_confirmed=True,
         hand_raised=False,
         long_head_down=False,
-        long_eye_closed=False,
         chat_side_confirmed=False,
         stillness_confirmed=False,
         head_orientation='低头(写字)',

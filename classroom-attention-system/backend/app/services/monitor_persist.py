@@ -36,17 +36,19 @@ _POST_SCORES = {
 
 
 def _map_expression_to_db(ui: Optional[str]) -> str:
-    """库字段 expression_type 仅存眼部状态（兼容旧值）。"""
-    key = (ui or 'eyes_open').lower()
+    """库字段 expression_type：仅表达头部姿态（forward / head_down），保留旧值兼容。"""
+    key = (ui or 'forward').lower()
     return {
-        'eyes_open': 'forward',
-        'eyes_closed': 'eyes_closed',
-        'eyes_partial': 'eyes_closed',
         'forward': 'forward',
+        'head_down': 'head_down',
         'neutral': 'forward',
-        'sleepy': 'eyes_closed',
-        'sad': 'head_down',
         'happy': 'forward',
+        # 旧版眼部取值统一归并到非低头
+        'eyes_open': 'forward',
+        'eyes_closed': 'forward',
+        'eyes_partial': 'forward',
+        'sleepy': 'forward',
+        'sad': 'head_down',
     }.get(key, 'forward')
 
 

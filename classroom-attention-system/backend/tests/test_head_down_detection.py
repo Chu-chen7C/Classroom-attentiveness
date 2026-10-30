@@ -1,4 +1,4 @@
-"""低头判定：躯干姿势 + 眼部不可见组合。"""
+"""低头判定：躯干姿势 + 俯仰角/人脸几何（不使用眼部状态）。"""
 import sys
 from pathlib import Path
 
@@ -12,21 +12,16 @@ from app.vision.head_orientation import (
     classify_head_orientation,
     infer_head_down_from_face_geometry,
 )
-from app.vision.eye_analysis import analyze_eyes
 
 
-def test_trunk_and_eyes_not_detectable_is_head_down():
+def test_trunk_pose_is_head_down():
     pose = {
         'headDownPose': True,
         'poseReliable': True,
         'trunkBowPose': False,
     }
     assert is_trunk_head_down_pose(pose)
-    assert is_head_down_evidence(
-        pose_flags=pose,
-        pitch_deg=12.0,
-        eyes_not_detectable=True,
-    )
+    assert is_head_down_evidence(pose_flags=pose, pitch_deg=12.0)
 
 
 def test_trunk_alone_counts_as_head_down():
@@ -56,22 +51,12 @@ def test_harmonize_keeps_head_down_when_high_score():
     assert out['head_orientation'] == '低头'
 
 
-def test_classify_head_down_when_trunk_and_eyes_nd():
+def test_classify_head_down_when_trunk_and_pitch():
     state, score, reason = classify_head_orientation(
         aspect_ratio=1.0,
-        pitch_deg=8.0,
+        pitch_deg=20.0,
         pose_flags={'headDownPose': True, 'poseReliable': True},
-        eyes_open=False,
-        eyes_not_detectable=True,
     )
     assert state == 'head_down'
     assert score < 7.5
     assert '躯干' in reason or '低头' in reason
-
-
-def test_analyze_eyes_marks_not_detectable_on_empty():
-    import numpy as np
-    empty = np.array([], dtype=np.uint8).reshape(0, 0, 3)
-    result = analyze_eyes(empty, cascade_eye=None)
-    assert result.get('eyes_not_detectable') is True
-    assert result.get('eye_status') == 'not_detected'

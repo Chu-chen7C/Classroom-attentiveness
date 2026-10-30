@@ -89,7 +89,6 @@ def assign_tracks_exclusive(
         bx = tuple(map(int, fb))
         tracks[tid] = {
             'bbox': bx,
-            'eye_history': [],
             'last_seen': now_ts,
             'identity_cache': None,
             'track_id': tid,

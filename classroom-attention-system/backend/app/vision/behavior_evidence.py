@@ -62,8 +62,6 @@ def head_down_timer_evidence(
     pose_flags: Optional[Dict[str, Any]] = None,
     aspect_ratio: Optional[float] = None,
     face_rel_y_in_person: Optional[float] = None,
-    eyes_not_detectable: bool = False,
-    eyes_obscured: bool = False,
     face_bbox: Optional[Tuple[int, int, int, int]] = None,
     image_shape: Optional[Tuple[int, int]] = None,
     geo_head_down: bool = False,
@@ -83,8 +81,6 @@ def head_down_timer_evidence(
         pose_flags=pose_flags,
         aspect_ratio=aspect_ratio,
         face_rel_y_in_person=face_rel_y_in_person,
-        eyes_not_detectable=eyes_not_detectable,
-        eyes_obscured=eyes_obscured,
         face_bbox=face_bbox,
         image_shape=image_shape,
     )

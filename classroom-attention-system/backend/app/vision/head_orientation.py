@@ -26,21 +26,6 @@ def adjust_pitch_for_camera(pitch_deg: Optional[float]) -> Optional[float]:
     return round(float(pitch_deg) - bias, 3)
 
 
-def eyes_obscured_for_head_down(eye_info: Dict[str, Any]) -> bool:
-    """低头看桌面时：眼点难检、单眼/闭眼见多，与躯干姿势组合判低头。"""
-    if bool(eye_info.get('eyes_not_detectable')):
-        return True
-    status = str(eye_info.get('eye_status') or '')
-    if status in ('not_detected', 'single_closed', 'both_closed'):
-        return True
-    ear = eye_info.get('ear_avg')
-    if ear is not None and float(ear) < float(getattr(Config, 'EYE_EAR_SINGLE_CLOSED_THRESHOLD', 0.21)):
-        return True
-    if int(eye_info.get('eye_count', -1)) <= 0 and eye_info.get('source') == 'haar':
-        return True
-    return False
-
-
 def infer_head_down_from_face_geometry(
     *,
     aspect_ratio: Optional[float] = None,
@@ -137,14 +122,13 @@ def is_head_down_evidence(
     pose_flags: Optional[Dict[str, Any]] = None,
     aspect_ratio: Optional[float] = None,
     face_rel_y_in_person: Optional[float] = None,
-    eyes_not_detectable: bool = False,
-    eyes_obscured: bool = False,
     face_bbox: Optional[Tuple[int, int, int, int]] = None,
     image_shape: Optional[Tuple[int, int]] = None,
 ) -> bool:
     """
     是否具备「明确低头」证据（用于计时、趴桌等）。
-    优先：躯干低头 + 眼部检测不到（俯视看桌面时常见）。
+
+    仅使用躯干姿势、俯仰角与人脸几何，不使用眼部检测结果。
     """
     if infer_head_down_from_face_geometry(
         aspect_ratio=aspect_ratio,
@@ -162,10 +146,6 @@ def is_head_down_evidence(
         face_rel_y_in_person=face_rel_y_in_person,
     )
 
-    obscured = eyes_obscured or eyes_not_detectable
-
-    if trunk_down and obscured:
-        return True
     if trunk_down:
         return True
 
@@ -181,8 +161,6 @@ def is_head_down_evidence(
     if pitch_adj is not None and pitch_adj >= pitch_down + 1.5:
         return True
     if pitch_adj is not None and pitch_adj >= pitch_down and pose_ok and pose_down:
-        return True
-    if pitch_adj is not None and pitch_adj >= pitch_soft and obscured:
         return True
     if pitch_adj is not None and pitch_adj >= pitch_soft and (
         pose_down or (face_rel_y_in_person is not None and face_rel_y_in_person >= rel_soft)
@@ -216,12 +194,11 @@ def classify_head_orientation(
     yaw_deg: Optional[float] = None,
     pose_flags: Optional[Dict[str, Any]] = None,
     face_rel_y_in_person: Optional[float] = None,
-    eyes_open: bool = True,
-    eyes_not_detectable: bool = False,
-    eyes_obscured: bool = False,
 ) -> Tuple[str, float, str]:
     """
     返回 (state_type, attention_score, reason)。
+
+    仅依据头部姿态与几何证据，不使用眼部开闭。
     """
     flags = pose_flags or {}
     pose_ok = bool(flags.get('poseReliable'))
@@ -234,7 +211,6 @@ def classify_head_orientation(
     pitch_up = _cfg_float('HEAD_PITCH_UP_DEG', -12.0)
     yaw_side = _cfg_float('HEAD_YAW_SIDE_DEG', 18.0)
     rel_soft = _cfg_float('HEAD_DOWN_FACE_REL_Y_SOFT', 0.54)
-    obscured = eyes_obscured or eyes_not_detectable
 
     score_forward = _cfg_float('HEAD_POSE_SCORE_FORWARD', 9.0)
     score_side = _cfg_float('HEAD_POSE_SCORE_LOOKING_SIDE', 6.8)
@@ -246,22 +222,10 @@ def classify_head_orientation(
         pitch_deg=pitch_deg,
         face_rel_y_in_person=face_rel_y_in_person,
     )
-    if trunk_down and (obscured or (pitch_adj is not None and pitch_adj >= pitch_soft)):
+    if trunk_down and pitch_adj is not None and pitch_adj >= pitch_soft:
         return 'head_down', score_head_down, '躯干低头'
     if trunk_down and face_rel_y_in_person is not None and face_rel_y_in_person >= rel_soft:
         return 'head_down', score_head_down, '俯身看桌面'
-
-    if not eyes_open:
-        if is_head_down_evidence(
-            pitch_deg=pitch_deg,
-            pose_flags=flags,
-            aspect_ratio=aspect_ratio,
-            face_rel_y_in_person=face_rel_y_in_person,
-            eyes_not_detectable=eyes_not_detectable,
-            eyes_obscured=obscured,
-        ):
-            return 'head_down', score_head_down, '躯干低头(眼部闭合/不可见)'
-        return 'looking_forward', score_forward, '眼部闭合且躯干未低头'
 
     # 明确非低头：pitch 校正后明显偏低，或骨架抬头
     if pitch_adj is not None and pitch_adj < pitch_down - 4.0:
@@ -278,8 +242,6 @@ def classify_head_orientation(
         pose_flags=flags,
         aspect_ratio=aspect_ratio,
         face_rel_y_in_person=face_rel_y_in_person,
-        eyes_not_detectable=eyes_not_detectable,
-        eyes_obscured=obscured,
     ):
         return 'head_down', score_head_down, '多证据支持低头'
 
@@ -356,8 +318,6 @@ def reconcile_head_state(
         pose_flags=pose_flags,
         aspect_ratio=aspect_ratio,
         face_rel_y_in_person=face_rel_y_in_person,
-        eyes_not_detectable=bool((pose_flags or {}).get('eyesNotDetectable')),
-        eyes_obscured=bool((pose_flags or {}).get('eyesObscured')),
     ):
         return 'looking_forward'
 
@@ -386,7 +346,6 @@ def harmonize_monitor_output(
     writing_confirmed: bool = False,
     phone_use_confirmed: bool = False,
     long_head_down: bool = False,
-    long_eye_closed: bool = False,
     chat_side_confirmed: bool = False,
     stillness_confirmed: bool = False,
 ) -> Dict[str, Any]:
@@ -399,8 +358,6 @@ def harmonize_monitor_output(
     high_min = _cfg_float('HIGH_ATTENTION_MIN', 6.5)
     medium_min = _cfg_float('MEDIUM_ATTENTION_MIN', 3.5)
     cap_head_down = _cfg_float('ATTENTION_SCORE_CAP_HEAD_DOWN', 6.4)
-    cap_eye = _cfg_float('ATTENTION_EYE_CLOSED_CAP', 3.5)
-    cap_sleep = _cfg_float('ATTENTION_CAP_SLEEPING', 2.5)
     cap_chat = _cfg_float('ATTENTION_SCORE_CAP_CHAT', 5.5)
     cap_phone = _cfg_float('ATTENTION_SCORE_CAP_PHONE', 4.5)
     chat_like = is_chat_like(
@@ -414,8 +371,6 @@ def harmonize_monitor_output(
         pose_flags=pose_flags,
         aspect_ratio=aspect_ratio,
         face_rel_y_in_person=face_rel_y_in_person,
-        eyes_not_detectable=bool((pose_flags or {}).get('eyesNotDetectable')),
-        eyes_obscured=bool((pose_flags or {}).get('eyesObscured')),
         face_bbox=(pose_flags or {}).get('faceBbox'),
         image_shape=(pose_flags or {}).get('imageShape'),
     )
@@ -466,8 +421,6 @@ def harmonize_monitor_output(
     if phone_use_confirmed and not writing_confirmed:
         score = min(score, cap_phone)
 
-    if long_eye_closed:
-        score = min(score, cap_eye)
     if stillness_confirmed and not writing_confirmed:
         score = min(score, medium_min + 0.5)
     if head_down and not writing_confirmed:
@@ -497,9 +450,6 @@ def harmonize_monitor_output(
         if score >= medium_min + 1.0:
             behavior = '认真听课'
 
-    if long_eye_closed:
-        score = min(score, cap_sleep if stillness_confirmed else cap_eye)
-
     level = attention_level_from_score(score)
 
     return {
@@ -512,7 +462,6 @@ def harmonize_monitor_output(
         'head_down_active': head_down and not writing_confirmed,
         'writing_confirmed': writing_confirmed,
         'long_head_down': long_head_down,
-        'long_eye_closed': long_eye_closed,
         'chat_side_confirmed': chat_side_confirmed,
         'phone_use_confirmed': phone_use_confirmed,
         'stillness_confirmed': stillness_confirmed,
