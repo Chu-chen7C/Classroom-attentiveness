@@ -31,6 +31,7 @@ import {
   Spin,
   Segmented,
   Input,
+  Popover,
 } from 'antd';
 import {
   CameraOutlined,
@@ -62,7 +63,7 @@ import { api } from '../../services/api';
 import {
   getRtspConfig,
   getRtspLatest,
-  getRtspSnapshotUrl,
+  getRtspStreamUrl,
   startRtsp,
   stopRtsp,
   updateRtsp,
@@ -70,6 +71,24 @@ import {
 
 const { Text } = Typography;
 const ACTIVE_MONITOR_CLASSROOM_KEY = 'activeMonitorClassroomId';
+const PREFERRED_VIDEO_DEVICE_KEY = 'preferredVideoDeviceId';
+
+/** 虚拟/红外摄像头通常无法输出真实课堂画面，优先选择物理摄像头 */
+const isVirtualCameraLabel = (label: string): boolean =>
+  /virtual|虚拟|infrared|ir camera|windows hello/i.test(label);
+
+const breakdownRowStyle: CSSProperties = {
+  display: 'flex',
+  justifyContent: 'space-between',
+  gap: 12,
+  lineHeight: '20px',
+};
+
+/** 得分分解数值展示：数值带正负号，非数值原样输出 */
+const formatBreakdownValue = (value?: number | string): string => {
+  if (typeof value === 'number') return `${value > 0 ? '+' : ''}${value.toFixed(2)}`;
+  return value == null ? '—' : String(value);
+};
 
 interface DetectedFace {
   id: string
@@ -79,10 +98,8 @@ interface DetectedFace {
   attentionLevel: 'high' | 'medium' | 'low'
   confidence: number
   position: { x: number; y: number; width: number; height: number }
-  expressionType: string
   postureType: string
   stateType: string
-  eyeStatus: string
   behaviorTag?: string
   headDownDurationSec?: number
   writingActive?: boolean
@@ -102,6 +119,13 @@ interface DetectedFace {
   headOrientation?: string
   primaryReason?: string
   writingConfirmed?: boolean
+  scoreBreakdown?: {
+    baseScore?: number
+    finalScore?: number
+    primaryReason?: string
+    items: Array<{ key: string; label: string; value?: number | string; detail?: string }>
+    caps: Array<{ key: string; label: string; value?: number; before?: number; mode?: 'cap' | 'floor' }>
+  }
   behaviorDetections?: Array<{ class: string; confidence: number }>
 }
 
@@ -115,8 +139,6 @@ interface MonitoringResult {
     expression_type: string
     posture_type: string
     state_type?: string
-    eye_status?: string
-    eye_count?: number
     behavior?: {
       behavior?: string
       headDownDurationSec?: number
@@ -158,8 +180,10 @@ interface MonitoringResult {
     writing_confirmed?: boolean
     score_breakdown?: {
       primary_reason?: string
+      base_score?: number
       final_score?: number
       items?: Array<{ key: string; label: string; value?: number | string; detail?: string }>
+      caps?: Array<{ key: string; label: string; value?: number; before?: number; mode?: 'cap' | 'floor' }>
     }
     behavior_detections?: Array<{ class: string; confidence: number; bbox?: number[] }>
     behavior_detect?: Record<string, unknown>
@@ -181,7 +205,6 @@ interface MonitoringResult {
   lowAttentionRate: number
   headDownRate?: number
   headUpRate?: number
-  eyesClosedRate?: number
   turningHeadRate?: number
   processingTimeMs?: number
 }
@@ -297,10 +320,12 @@ const CameraMonitor = () => {
   const [detectedFaces, setDetectedFaces] = useState<DetectedFace[]>([]);
   const [attentionData, setAttentionData] = useState<any[]>([]);
   const [showSettings, setShowSettings] = useState(false);
-  const [detectionInterval, setDetectionInterval] = useState(600);
+  const [detectionInterval, setDetectionInterval] = useState(800);
   const [autoRecord, setAutoRecord] = useState(true);
   const [detecting, setDetecting] = useState(false);
   const [fps, setFps] = useState(0);
+  // 帧率显示开关（默认隐藏，点击"帧率"标签切换）
+  const [showFps, setShowFps] = useState(false);
   const [useLocalDetection, setUseLocalDetection] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [lastError, setLastError] = useState<string>('');
@@ -316,10 +341,14 @@ const CameraMonitor = () => {
     errors: string[];
   } | null>(null);
   const [sourceMode, setSourceMode] = useState<'local' | 'rtsp'>('local');
+  const [videoDevices, setVideoDevices] = useState<MediaDeviceInfo[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>(
+    () => localStorage.getItem(PREFERRED_VIDEO_DEVICE_KEY) || ''
+  );
   const [rtspUrlInput, setRtspUrlInput] = useState('');
   const [rtspMaskedDefault, setRtspMaskedDefault] = useState('');
   const [rtspConfigured, setRtspConfigured] = useState(false);
-  const [rtspSnapshotSrc, setRtspSnapshotSrc] = useState('');
+  const [rtspStreamSrc, setRtspStreamSrc] = useState('');
   const [rtspStateLabel, setRtspStateLabel] = useState('');
 
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -330,7 +359,6 @@ const CameraMonitor = () => {
   const monitorContainerRef = useRef<HTMLDivElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const timerRef = useRef<number | null>(null);
-  const rtspSnapshotTimerRef = useRef<number | null>(null);
   const sourceModeRef = useRef<'local' | 'rtsp'>('local');
   const videoFpsRafRef = useRef<number | null>(null);
   const detectedFacesRef = useRef<DetectedFace[]>([]);
@@ -340,16 +368,10 @@ const CameraMonitor = () => {
   const requestInFlightRef = useRef(false);
   const pendingSendRef = useRef(false);
   const requestStartedAtRef = useRef<number | null>(null);
-  const latencyEmaRef = useRef<number>(0);
-  const autoTuneTsRef = useRef<number>(0);
   const statusStreakRef = useRef({ ok: 0, fail: 0 });
   const monitorSessionRef = useRef(0);
-  const monitorBootstrapUntilRef = useRef(0);
-  const FAST_MONITOR_INTERVAL_MS = 900;
-  const MONITOR_BOOTSTRAP_MS = 3500;
-  const MIN_MONITOR_INTERVAL_MS = 900;
-  const MAX_MONITOR_INTERVAL_MS = 2500;
-  const detectionIntervalUserSetRef = useRef(false);
+  // 摄像头自动重连次数上限：超过后停止自动重试，等待用户手动重连或设备重新插回
+  const MAX_AUTO_CAMERA_RESTARTS = 3;
   const attentionSessionIdRef = useRef<string | null>(null);
   const requestAbortRef = useRef<AbortController | null>(null);
   const lastStatusChangeRef = useRef(0);
@@ -364,12 +386,19 @@ const CameraMonitor = () => {
   const cameraRestartTimerRef = useRef<number | null>(null);
   const cameraSoftRetryCountRef = useRef(0);
   const cameraSkipLoggedRef = useRef(false);
+  const cameraLastFailReasonRef = useRef('ok');
+  const selectedDeviceIdRef = useRef(selectedDeviceId);
+  const virtualCamWarnedRef = useRef(false);
+  const deviceManuallySelectedRef = useRef(false);
+  const lastVideoFrameAtRef = useRef(0);
+  const cameraReconnectAttemptsRef = useRef(0);
+  const cameraAutoRestartRef = useRef(false);
   const startCameraRef = useRef<() => Promise<boolean>>(async () => false);
   const stopCameraRef = useRef<() => void>(() => {});
-  const scheduleCameraRestartRef = useRef<(reason: string) => void>(() => {});
+  const scheduleCameraRestartRef = useRef<(reason: string, delayMs?: number) => void>(() => {});
   const drawDetectionOverlayRef = useRef<(faces: DetectedFace[]) => void>(() => {});
 
-  const scheduleCameraRestart = useCallback((reason: string) => {
+  const scheduleCameraRestart = useCallback((reason: string, delayMs = 1200) => {
     // #region agent log
     debugLog('H7', 'CameraMonitor:scheduleRestart', 'schedule restart', {
       reason,
@@ -385,6 +414,8 @@ const CameraMonitor = () => {
     cameraRestartTimerRef.current = window.setTimeout(async () => {
       cameraRestartTimerRef.current = null;
       if (!isMonitoringRef.current || cameraStartInFlightRef.current) return;
+      // 达到自动重连上限后不再自动尝试，等待用户手动重连或设备插回（device-change 会重置计数）
+      if (cameraReconnectAttemptsRef.current >= MAX_AUTO_CAMERA_RESTARTS) return;
       const video = videoRef.current;
       const track = streamRef.current?.getVideoTracks()[0];
       const trackLive = track?.readyState === 'live';
@@ -424,12 +455,32 @@ const CameraMonitor = () => {
 
       console.warn('[CameraMonitor] 自动重连摄像头:', reason);
       setIsStartingCamera(true);
+      cameraAutoRestartRef.current = true;
       const ok = await startCameraRef.current();
+      cameraAutoRestartRef.current = false;
       setIsStartingCamera(false);
       if (ok) {
+        cameraReconnectAttemptsRef.current = 0;
         setLastError('');
+        message.success('摄像头已重新连接');
+      } else if (cameraLastFailReasonRef.current === 'device-unavailable'
+        && cameraReconnectAttemptsRef.current >= 2) {
+        // 设备被其他程序占用时重试无意义，停止重连并保留明确提示，等用户手动处理
+        setLastError('所选摄像头持续无法打开，请关闭占用它的程序后点击「重新连接摄像头」');
+        setIsCameraReady(false);
+      } else if (isMonitoringRef.current) {
+        cameraReconnectAttemptsRef.current += 1;
+        if (cameraReconnectAttemptsRef.current >= MAX_AUTO_CAMERA_RESTARTS) {
+          // 多次自动重连仍失败：停止自动重试，保留明确提示，等用户手动重连或设备重新插回
+          setLastError('摄像头多次自动重连失败，已停止自动重试；请检查设备连接后点击「刷新」，或重新插回摄像头');
+          setIsCameraReady(false);
+          return;
+        }
+        setLastError('摄像头连接已断开，正在重试…');
+        const retryDelay = Math.min(10000, 1500 * cameraReconnectAttemptsRef.current);
+        scheduleCameraRestartRef.current(`retry-${cameraReconnectAttemptsRef.current}`, retryDelay);
       }
-    }, 1200);
+    }, delayMs);
   }, []);
   scheduleCameraRestartRef.current = scheduleCameraRestart;
 
@@ -467,33 +518,75 @@ const CameraMonitor = () => {
     drawDetectionOverlayRef.current(detectedFaces);
   }, [detectedFaces, isMonitoring, isCameraReady]);
 
-  // 预览帧率：基于 requestAnimationFrame 统计真实视频帧
+  // 预览帧率：优先用 requestVideoFrameCallback 统计真实视频帧，并记录最后一帧时间
   useEffect(() => {
     if (!isMonitoring) {
       setFps(0);
+      lastVideoFrameAtRef.current = 0;
       return;
     }
+    const video = videoRef.current;
+    let stopped = false;
     let frames = 0;
     let t0 = performance.now();
-    const loop = () => {
-      if (!isMonitoringRef.current) return;
-      if ((videoRef.current?.videoWidth ?? 0) > 0) {
-        frames += 1;
-      }
+    const onTick = () => {
+      frames += 1;
+      lastVideoFrameAtRef.current = Date.now();
       const t1 = performance.now();
       if (t1 - t0 >= 500) {
-        const nextFps = Math.round(frames / ((t1 - t0) / 1000));
-        setFps(nextFps);
+        setFps(Math.round(frames / ((t1 - t0) / 1000)));
         frames = 0;
         t0 = t1;
       }
+    };
+    const requestFrameCb = (video as (HTMLVideoElement & {
+      requestVideoFrameCallback?: (cb: () => void) => number;
+    }) | null)?.requestVideoFrameCallback;
+    if (video && typeof requestFrameCb === 'function') {
+      const onFrame = () => {
+        if (stopped) return;
+        onTick();
+        (video as unknown as { requestVideoFrameCallback: (cb: () => void) => number })
+          .requestVideoFrameCallback(onFrame);
+      };
+      (video as unknown as { requestVideoFrameCallback: (cb: () => void) => number })
+        .requestVideoFrameCallback(onFrame);
+      return () => {
+        stopped = true;
+      };
+    }
+    // 兼容不支持 rVFC 的浏览器
+    const loop = () => {
+      if (stopped || !isMonitoringRef.current) return;
+      if ((videoRef.current?.videoWidth ?? 0) > 0) onTick();
       videoFpsRafRef.current = requestAnimationFrame(loop);
     };
     videoFpsRafRef.current = requestAnimationFrame(loop);
     return () => {
+      stopped = true;
       if (videoFpsRafRef.current) cancelAnimationFrame(videoFpsRafRef.current);
       videoFpsRafRef.current = null;
     };
+  }, [isMonitoring]);
+
+  // 断流看门狗：部分 USB 摄像头断联只表现为画面冻结（ended/mute 不触发），
+  // 连续 5 秒无新视频帧即判定断联并自动重连
+  useEffect(() => {
+    if (!isMonitoring) return;
+    const timer = window.setInterval(() => {
+      if (!isMonitoringRef.current || !isCameraReadyRef.current) return;
+      const video = videoRef.current;
+      if (!video || typeof (video as { requestVideoFrameCallback?: unknown })
+        .requestVideoFrameCallback !== 'function') return;
+      const last = lastVideoFrameAtRef.current;
+      if (!last || Date.now() - last <= 5000) return;
+      lastVideoFrameAtRef.current = Date.now();
+      isCameraReadyRef.current = false;
+      setIsCameraReady(false);
+      setLastError('摄像头画面已中断，正在重新连接…');
+      scheduleCameraRestartRef.current('frame-stale');
+    }, 2000);
+    return () => window.clearInterval(timer);
   }, [isMonitoring]);
 
   // 容器尺寸变化时重绘跟踪框（含从 display:none 切回可见）
@@ -521,10 +614,6 @@ const CameraMonitor = () => {
       timerRef.current = window.setInterval(() => {
         sendFrameToBackend();
       }, detectionInterval);
-      if (detectionIntervalUserSetRef.current) {
-        detectionIntervalUserSetRef.current = false;
-        message.success(`检测间隔已调整为 ${(detectionInterval / 1000).toFixed(2)} 秒`);
-      }
     }
   }, [detectionInterval]);
 
@@ -571,25 +660,25 @@ const CameraMonitor = () => {
     };
   }, [autoRecord, isMonitoring, selectedClassId]);
 
+  // MJPEG 流直通：监控中把 <img> 指向后端流式端点，一次连接持续收帧（约 8fps），
+  // 取代旧的"快照轮询"——逐帧建连开销大且轮询过快会打断加载，帧率上不去。
   useEffect(() => {
     if (!isMonitoring || sourceMode !== 'rtsp') {
-      if (rtspSnapshotTimerRef.current) {
-        clearInterval(rtspSnapshotTimerRef.current);
-        rtspSnapshotTimerRef.current = null;
-      }
+      setRtspStreamSrc('');
       return;
     }
-    const refresh = () => {
+    setRtspStreamSrc(getRtspStreamUrl(Date.now()));
+    // <img> 对 multipart 流的 onLoad 触发时机不定，3 秒兜底标记画面就绪
+    const readyTimer = window.setTimeout(() => {
       if (!isMonitoringRef.current || sourceModeRef.current !== 'rtsp') return;
-      setRtspSnapshotSrc(getRtspSnapshotUrl(Date.now()));
-    };
-    refresh();
-    rtspSnapshotTimerRef.current = window.setInterval(refresh, 280);
-    return () => {
-      if (rtspSnapshotTimerRef.current) {
-        clearInterval(rtspSnapshotTimerRef.current);
-        rtspSnapshotTimerRef.current = null;
+      if (!isCameraReadyRef.current) {
+        isCameraReadyRef.current = true;
+        setIsCameraReady(true);
       }
+    }, 3000);
+    return () => {
+      window.clearTimeout(readyTimer);
+      setRtspStreamSrc('');
     };
   }, [isMonitoring, sourceMode]);
 
@@ -717,6 +806,109 @@ const CameraMonitor = () => {
     }
   }, [selectedClassId]);
 
+  /** 刷新摄像头设备列表；未手动选择时优先使用物理摄像头（避开虚拟/红外设备） */
+  const refreshVideoDevices = async () => {
+    if (!navigator.mediaDevices?.enumerateDevices) return;
+    try {
+      const devices = (await navigator.mediaDevices.enumerateDevices())
+        .filter((d) => d.kind === 'videoinput');
+      setVideoDevices(devices);
+      setSelectedDeviceId((prev) => {
+        const physical = devices.find((d) => d.label && !isVirtualCameraLabel(d.label));
+        const prevDevice = devices.find((d) => d.deviceId === prev);
+        // 权限授予后设备才有名称：若之前只是默认选中了虚拟设备且用户未手动选择，则自动纠正为物理摄像头
+        if (prevDevice && physical && !deviceManuallySelectedRef.current
+          && isVirtualCameraLabel(prevDevice.label)) {
+          return physical.deviceId;
+        }
+        if (prevDevice) return prev;
+        if (devices.length === 0) return prev;
+        // 权限未授予时所有 deviceId 均为空字符串，无法与存储值比对：保留原选择
+        if (devices.every((d) => !d.deviceId)) return prev;
+        // 已能枚举到真实 ID 但首选设备不在列表中（已拔出/ID 变化）：回退到物理摄像头，避免残留失效 ID
+        return (physical || devices[0]).deviceId;
+      });
+    } catch {
+      /* 设备枚举失败不阻断监控 */
+    }
+  };
+
+  useEffect(() => {
+    void refreshVideoDevices();
+    const md = navigator.mediaDevices;
+    if (!md?.addEventListener) return;
+    let lastCamIds: string[] = [];
+    let lastDeviceChangeRestartAt = 0;
+    const syncCamIds = async (): Promise<boolean> => {
+      try {
+        const cams = (await md.enumerateDevices()).filter((d) => d.kind === 'videoinput');
+        const ids = cams.map((d) => d.deviceId);
+        const deviceAdded = ids.some((id) => id && !lastCamIds.includes(id));
+        lastCamIds = ids;
+        return deviceAdded;
+      } catch {
+        return false;
+      }
+    };
+    void syncCamIds();
+    const handler = () => {
+      void refreshVideoDevices();
+      if (!isMonitoringRef.current || isCameraReadyRef.current) return;
+      void syncCamIds().then((deviceAdded) => {
+        // 仅在视频设备“新增”（重新插回）时才立即重连并重置退避；
+        // 设备移除/驱动抖动触发的 devicechange 不重置退避，避免事件风暴造成高频重连
+        if (!deviceAdded) return;
+        const now = Date.now();
+        if (now - lastDeviceChangeRestartAt < 3000) return;
+        lastDeviceChangeRestartAt = now;
+        cameraReconnectAttemptsRef.current = 0;
+        scheduleCameraRestartRef.current('device-change');
+      });
+    };
+    md.addEventListener('devicechange', handler);
+    return () => md.removeEventListener('devicechange', handler);
+  }, []);
+
+  useEffect(() => {
+    selectedDeviceIdRef.current = selectedDeviceId;
+    if (selectedDeviceId) {
+      localStorage.setItem(PREFERRED_VIDEO_DEVICE_KEY, selectedDeviceId);
+    }
+  }, [selectedDeviceId]);
+
+  const handleSelectDevice = (id?: string) => {
+    deviceManuallySelectedRef.current = true;
+    setSelectedDeviceId(id || '');
+    selectedDeviceIdRef.current = id || '';
+    if (!id) localStorage.removeItem(PREFERRED_VIDEO_DEVICE_KEY);
+    // 监控中切换设备：立刻用新设备重连，否则会沿用旧流继续显示原画面
+    if (isMonitoringRef.current) {
+      void startCameraRef.current();
+    }
+  };
+
+  /**
+   * 解析本次要打开的设备：优先沿用已选设备；若设备已不存在（拔出/ID 变化），
+   * 则重新枚举并回退到物理摄像头，避免重连时一直使用失效 deviceId 失败。
+   */
+  const resolvePreferredDeviceId = async (): Promise<string> => {
+    const current = selectedDeviceIdRef.current;
+    if (!navigator.mediaDevices?.enumerateDevices) return current;
+    try {
+      const cams = (await navigator.mediaDevices.enumerateDevices())
+        .filter((d) => d.kind === 'videoinput');
+      if (current && cams.some((d) => d.deviceId === current)) return current;
+      const physical = cams.find((d) => d.label && !isVirtualCameraLabel(d.label));
+      const next = physical?.deviceId || '';
+      if (next && next !== current) {
+        setSelectedDeviceId(next);
+      }
+      return next;
+    } catch {
+      return current;
+    }
+  };
+
   const checkBackendHealth = async () => {
     setBackendStatus('checking');
     statusStreakRef.current = { ok: 0, fail: 0 };
@@ -819,10 +1011,8 @@ const CameraMonitor = () => {
                   attentionLevel,
                   confidence: 0.7 + Math.random() * 0.25,
                   position: { x: posX, y: posY, width, height },
-                  expressionType: 'neutral',
                   postureType: 'sitting_upright',
                   stateType: 'looking_forward',
-                  eyeStatus: 'open',
                   headOrientation: '抬头/正视',
                 };
                 faces.push(face);
@@ -854,6 +1044,16 @@ const CameraMonitor = () => {
     if (!container) return false;
     const rect = container.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
+  };
+
+  // 路由切换/布局抖动瞬间容器尺寸可能为 0，短暂等待后再判定，避免误报“区域不可见”
+  const waitForContainerVisible = async (timeoutMs = 800): Promise<boolean> => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (isVideoContainerVisible()) return true;
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    }
+    return isVideoContainerVisible();
   };
 
   const waitForVideoElement = async (): Promise<HTMLVideoElement | null> => {
@@ -956,21 +1156,20 @@ const CameraMonitor = () => {
     // #endregion
     const liveTrackNow = streamRef.current?.getVideoTracks()[0]?.readyState === 'live';
     if (cameraStartInFlightRef.current) {
-      if (liveTrackNow) {
-        for (let i = 0; i < 40; i++) {
-          await new Promise<void>((r) => window.setTimeout(r, 100));
-          if (!cameraStartInFlightRef.current) break;
-        }
-        if (tryHealCameraReady()) {
-          return true;
-        }
-        debugLog('H4', 'CameraMonitor:startCamera:blocked', 'inFlight with live track', {
-          videoWidth: videoRef.current?.videoWidth ?? 0,
-          cameraReady: isCameraReadyRef.current,
-        });
-        return false;
+      // 已有一次启动正在进行：等待其结束并复用结果，避免并发调用直接返回失败导致黑屏
+      const waitMs = liveTrackNow ? 4000 : 12000;
+      for (let waited = 0; waited < waitMs; waited += 100) {
+        await new Promise<void>((r) => window.setTimeout(r, 100));
+        if (!cameraStartInFlightRef.current) break;
       }
-      debugLog('H4', 'CameraMonitor:startCamera:blocked', 'blocked by inFlight', {});
+      if (tryHealCameraReady()) {
+        return true;
+      }
+      debugLog('H4', 'CameraMonitor:startCamera:blocked', 'inFlight still pending', {
+        videoWidth: videoRef.current?.videoWidth ?? 0,
+        cameraReady: isCameraReadyRef.current,
+      });
+      cameraLastFailReasonRef.current = 'blocked';
       return false;
     }
     cameraStartInFlightRef.current = true;
@@ -993,6 +1192,7 @@ const CameraMonitor = () => {
       });
       // #endregion
       cameraStartInFlightRef.current = false;
+      cameraLastFailReasonRef.current = ok ? 'ok' : failReason;
       return ok;
     };
 
@@ -1002,20 +1202,33 @@ const CameraMonitor = () => {
     }
 
     try {
-    if (!isVideoContainerVisible()) {
+    if (!(await waitForContainerVisible())) {
       // #region agent log
       debugLog('H2', 'CameraMonitor:startCamera:notVisible', 'container not visible', {
         containerW: containerRect?.width ?? 0,
         containerH: containerRect?.height ?? 0,
       });
       // #endregion
-      message.error('摄像头区域不可见，请确保在「摄像头监控」页面再启动');
+      if (!cameraAutoRestartRef.current) {
+        message.error('摄像头区域不可见，请确保在「摄像头监控」页面再启动');
+      }
       return finishStart(false);
     }
 
     const existingTrack = streamRef.current?.getVideoTracks()[0];
     const existingVideo = videoRef.current;
-    if (existingTrack?.readyState === 'live' && existingVideo) {
+    // 复用的旧流必须与当前所选设备一致，否则会一直沿用之前的虚拟摄像头画面
+    const desiredDeviceId = selectedDeviceIdRef.current;
+    const desiredDeviceLabel = videoDevices.find((d) => d.deviceId === desiredDeviceId)?.label || '';
+    const existingDeviceId = existingTrack?.getSettings?.().deviceId || '';
+    const reuseDeviceMismatch = Boolean(
+      desiredDeviceId && (
+        (existingDeviceId && existingDeviceId !== desiredDeviceId)
+        || (!existingDeviceId && desiredDeviceLabel && existingTrack?.label
+          && existingTrack.label !== desiredDeviceLabel)
+      )
+    );
+    if (existingTrack?.readyState === 'live' && existingVideo && !reuseDeviceMismatch) {
       if (existingVideo.srcObject !== streamRef.current && streamRef.current) {
         existingVideo.srcObject = streamRef.current;
         existingVideo.muted = true;
@@ -1046,7 +1259,16 @@ const CameraMonitor = () => {
 
     releaseStream();
 
-    const constraintCandidates: MediaStreamConstraints[] = [
+    // 优先使用用户选定/自动优选的具体设备，避免 Windows 虚拟摄像头等非真实画面
+    const constraintCandidates: MediaStreamConstraints[] = [];
+    const preferredDeviceId = await resolvePreferredDeviceId();
+    if (preferredDeviceId) {
+      constraintCandidates.push({
+        video: { deviceId: { exact: preferredDeviceId } },
+        audio: false,
+      });
+    }
+    constraintCandidates.push(
       { video: true, audio: false },
       { video: { facingMode: 'user' }, audio: false },
       {
@@ -1057,8 +1279,8 @@ const CameraMonitor = () => {
           frameRate: { ideal: 30 },
         },
         audio: false,
-      },
-    ];
+      }
+    );
 
     let stream: MediaStream | null = null;
     let lastErr: unknown = null;
@@ -1082,6 +1304,13 @@ const CameraMonitor = () => {
           errorName: (err as { name?: string })?.name ?? 'unknown',
         });
         // #endregion
+        // NotFoundError=无任何设备、NotAllowedError=权限被拒：换约束也无法恢复，
+        // 立即终止后续候选，避免一轮启动内连续多次无效连接
+        const failName = (err as { name?: string })?.name;
+        if (failName === 'NotFoundError' || failName === 'DevicesNotFoundError'
+          || failName === 'NotAllowedError' || failName === 'PermissionDeniedError') {
+          break;
+        }
       }
     }
 
@@ -1112,7 +1341,7 @@ const CameraMonitor = () => {
         aborted: abortController.signal.aborted,
       });
       // #endregion
-      console.error('Camera error:', err);
+      console.warn('[CameraMonitor] 摄像头启动失败:', err?.name ?? err);
       let errMsg = '无法访问摄像头';
       if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
         errMsg = '摄像头权限被拒绝，请在浏览器设置中允许摄像头访问';
@@ -1123,29 +1352,59 @@ const CameraMonitor = () => {
       } else if (err?.name === 'OverconstrainedError') {
         errMsg = '摄像头不支持当前分辨率，请刷新后重试';
       }
-      message.error(errMsg);
+      if (!cameraAutoRestartRef.current) {
+        message.error(errMsg);
+      }
+      setLastError(errMsg);
       setIsCameraReady(false);
-      return finishStart(false);
+      return finishStart(false, 'no-stream');
+    }
+
+    // 指定了设备就必须用它：浏览器在指定设备打不开时会静默回退到默认设备（常见是虚拟摄像头），
+    // 那样虽然出帧但只是占位静态图，比直接报错更难排查，因此这里改为明确失败
+    const actualDeviceId = stream.getVideoTracks()[0]?.getSettings?.().deviceId || '';
+    const desiredLabel = videoDevices.find((d) => d.deviceId === preferredDeviceId)?.label || '';
+    if (preferredDeviceId && actualDeviceId && actualDeviceId !== preferredDeviceId) {
+      stream.getTracks().forEach((track) => track.stop());
+      const actualLabel = stream.getVideoTracks()[0]?.label || '默认摄像头';
+      const errMsg = `所选摄像头「${desiredLabel || preferredDeviceId}」无法打开，当前设备被回退为「${actualLabel}」，`
+        + '请关闭占用摄像头的程序后点击「重新连接摄像头」';
+      if (!cameraAutoRestartRef.current) {
+        message.error(errMsg, 8);
+      }
+      setLastError(errMsg);
+      setIsCameraReady(false);
+      return finishStart(false, 'device-unavailable');
     }
 
     streamRef.current = stream;
+    lastVideoFrameAtRef.current = Date.now();
     const videoTrack = stream.getVideoTracks()[0];
     syncVideoTrackLive(videoTrack?.readyState === 'live');
+    // 断联可能只触发 ended（拔出）或 mute（USB 抖动/休眠），两种都要能自动重连
+    const handleTrackLost = (reason: string) => {
+      if (!isMonitoringRef.current) return;
+      debugLog('H5', `CameraMonitor:track:${reason}`, 'video track lost', {
+        trackState: streamRef.current?.getVideoTracks()[0]?.readyState ?? 'none',
+        monitoring: isMonitoringRef.current,
+      });
+      syncVideoTrackLive(false);
+      isCameraReadyRef.current = false;
+      setIsCameraReady(false);
+      setLastError('摄像头连接已断开，正在尝试重新连接…');
+      scheduleCameraRestartRef.current(reason);
+    };
     if (videoTrack) {
       videoTrack.onended = () => {
         window.setTimeout(() => {
-          if (!isMonitoringRef.current) return;
           if (videoTrack.readyState === 'live') return;
-          debugLog('H5', 'CameraMonitor:track:onended', 'video track ended', {
-            trackState: videoTrack.readyState,
-            monitoring: isMonitoringRef.current,
-          });
-          syncVideoTrackLive(false);
-          isCameraReadyRef.current = false;
-          setIsCameraReady(false);
-          setLastError('摄像头连接已断开，正在尝试重新连接…');
-          scheduleCameraRestartRef.current('track-ended');
+          handleTrackLost('track-ended');
         }, 400);
+      };
+      videoTrack.onmute = () => {
+        window.setTimeout(() => {
+          if (videoTrack.muted) handleTrackLost('track-muted');
+        }, 1500);
       };
     }
 
@@ -1201,6 +1460,8 @@ const CameraMonitor = () => {
     }
 
     cameraSoftRetryCountRef.current = 0;
+    // 连接成功后重置自动重连计数，恢复后续断联时的自动重连资格（手动刷新/启动同样受益）
+    cameraReconnectAttemptsRef.current = 0;
     syncVideoTrackLive(true);
     isCameraReadyRef.current = true;
     setIsCameraReady(true);
@@ -1208,6 +1469,19 @@ const CameraMonitor = () => {
       cameraStartAbortRef.current = null;
     }
     message.success('摄像头已启动');
+    setLastError('');
+    void refreshVideoDevices();
+    const activeDeviceLabel = videoTrack?.label || '';
+    if (activeDeviceLabel && isVirtualCameraLabel(activeDeviceLabel) && !virtualCamWarnedRef.current) {
+      virtualCamWarnedRef.current = true;
+      const physical = videoDevices.find((d) => d.label && !isVirtualCameraLabel(d.label));
+      message.warning(
+        physical
+          ? `当前使用的是虚拟摄像头「${activeDeviceLabel}」，画面可能不是真实镜头，请在摄像头下拉框中切换为「${physical.label}」`
+          : `当前使用的是虚拟摄像头「${activeDeviceLabel}」，画面可能不是真实镜头`,
+        8
+      );
+    }
     // #region agent log
     debugLog('H3', 'CameraMonitor:startCamera:success', 'camera ready', {
       videoWidth: videoEl.videoWidth,
@@ -1470,6 +1744,9 @@ const CameraMonitor = () => {
         const rtspError = String((result as any).rtspError || '');
         setRtspStateLabel(rtspState);
         if (rtspError) setLastError(rtspError);
+        // 后端基于帧时间戳统计的真实预览帧率
+        const previewFps = Number((result as any).previewFps || 0);
+        if (previewFps > 0) setFps(Math.round(previewFps));
         const fw = Number((result as any).frameWidth || 0);
         const fh = Number((result as any).frameHeight || 0);
         if (fw > 0 && fh > 0) {
@@ -1534,7 +1811,8 @@ const CameraMonitor = () => {
         });
       }
       // #endregion
-      if (streamRef.current?.getVideoTracks().some((t) => t.readyState === 'live')) {
+      // 检测间隔最短 0.9s，若每次都重排重连定时器会导致重连永远不执行，这里只在无计划时触发
+      if (!cameraRestartTimerRef.current) {
         scheduleCameraRestartRef.current('sendFrame-not-ready');
       }
       return;
@@ -1698,10 +1976,8 @@ const CameraMonitor = () => {
         width: face.bbox[2],
         height: face.bbox[3],
       },
-      expressionType: face.expression_type || 'eyes_open',
       postureType: face.posture_type || 'sitting_upright',
       stateType: face.state_type || 'looking_forward',
-      eyeStatus: face.eye_status || 'open',
       behaviorTag: face.behavior?.concentrationTag || 'medium',
       headDownDurationSec: face.behavior?.headDownDurationSec || 0,
       writingActive: !!face.behavior?.writingActive,
@@ -1720,6 +1996,13 @@ const CameraMonitor = () => {
       attentionSource: face.attention_source ?? 'heuristic',
       headOrientation: face.head_orientation || '抬头/正视',
       primaryReason: face.primary_reason || face.score_breakdown?.primary_reason,
+      scoreBreakdown: face.score_breakdown ? {
+        baseScore: face.score_breakdown.base_score,
+        finalScore: face.score_breakdown.final_score,
+        primaryReason: face.score_breakdown.primary_reason,
+        items: face.score_breakdown.items || [],
+        caps: face.score_breakdown.caps || [],
+      } : undefined,
       writingConfirmed: !!face.writing_confirmed,
       behaviorDetections: (face.behavior_detections || []).map((d) => ({
         class: d.class,
@@ -1743,32 +2026,6 @@ const CameraMonitor = () => {
     }
 
     setDetectedFaces(mappedFaces);
-    // Auto-tune detection interval from backend processing latency.
-    // Keep it bounded to avoid oscillation and preserve smooth interaction.
-    const latency = Number(result.processingTimeMs ?? 0);
-    if (Number.isFinite(latency) && latency > 0) {
-      const prev = latencyEmaRef.current || latency;
-      const ema = prev * 0.78 + latency * 0.22;
-      latencyEmaRef.current = ema;
-      const now = Date.now();
-      if (now - autoTuneTsRef.current > 1200) {
-        const inBootstrap = now < monitorBootstrapUntilRef.current;
-        const target = inBootstrap
-          ? Math.max(
-              FAST_MONITOR_INTERVAL_MS,
-              Math.min(800, Math.round((ema * 0.75 + 120) / 50) * 50)
-            )
-          : Math.max(
-              MIN_MONITOR_INTERVAL_MS,
-              Math.min(MAX_MONITOR_INTERVAL_MS, Math.round((ema * 1.25 + 150) / 50) * 50)
-            );
-        if (Math.abs(target - detectionIntervalRef.current) >= 60) {
-          autoTuneTsRef.current = now;
-          detectionIntervalRef.current = target;
-          setDetectionInterval(target);
-        }
-      }
-    }
     drawDetectionOverlay(mappedFaces);
     updateAttentionChart(mappedFaces);
   };
@@ -1811,10 +2068,10 @@ const CameraMonitor = () => {
             monitorSessionId: monitorSessionRef.current + 1,
             rtspUrl: typedUrl || undefined,
           });
-          setRtspSnapshotSrc(getRtspSnapshotUrl(Date.now()));
+          setRtspStreamSrc(getRtspStreamUrl(Date.now()));
           setRtspStateLabel('running');
           setBackendStatus('online');
-          // Ready when first snapshot/latest arrives
+          // Ready when first stream frame arrives (with 3s fallback in stream effect)
           isCameraReadyRef.current = false;
           setIsCameraReady(false);
         } catch (err: any) {
@@ -1838,6 +2095,13 @@ const CameraMonitor = () => {
           const trackLive = streamRef.current?.getVideoTracks().some((t) => t.readyState === 'live') ?? false;
           tryHealCameraReady();
           if (!trackLive && !(videoRef.current?.videoWidth)) {
+            // startCamera 在并发/无首帧/中断时会静默返回 false，这里补一次可见提示，避免黑屏无反馈
+            const reason = cameraLastFailReasonRef.current;
+            const failMsg = '摄像头未能启动，请检查设备是否被其他程序占用后重试';
+            setLastError(failMsg);
+            if (reason === 'blocked' || reason === 'live-track-no-frame') {
+              message.error(failMsg);
+            }
             return;
           }
           debugLog('H4', 'CameraMonitor:startMonitoring:partial', 'startCamera failed but stream may exist', {
@@ -1862,9 +2126,7 @@ const CameraMonitor = () => {
       stopAttentionSession(prevSid).catch(() => {});
     }
     monitorSessionRef.current += 1;
-    monitorBootstrapUntilRef.current = Date.now() + MONITOR_BOOTSTRAP_MS;
-    detectionIntervalRef.current = FAST_MONITOR_INTERVAL_MS;
-    setDetectionInterval(FAST_MONITOR_INTERVAL_MS);
+    // 检测间隔完全由用户在「监控设置」中手动设定，启动时不做任何自动重置
     message.success(sourceMode === 'rtsp' ? 'RTSP 网络摄像头监控已启动' : '实时监控已启动');
 
     const logMonitorHealth = (label: string) => {
@@ -1903,7 +2165,7 @@ const CameraMonitor = () => {
           monitorSessionId: monitorSessionRef.current,
           rtspUrl: rtspUrlInput.trim() || undefined,
         });
-        setRtspSnapshotSrc(getRtspSnapshotUrl(Date.now()));
+        setRtspStreamSrc(getRtspStreamUrl(Date.now()));
         message.success({ content: 'RTSP 已重连', key: 'refresh' });
         setLastError('');
       } catch (err: any) {
@@ -1993,7 +2255,7 @@ const CameraMonitor = () => {
       pendingSendRef.current = false;
       setLastError('');
       setRtspStateLabel('');
-      setRtspSnapshotSrc('');
+      setRtspStreamSrc('');
       if (requestAbortRef.current) {
         try {
           requestAbortRef.current.abort();
@@ -2011,14 +2273,12 @@ const CameraMonitor = () => {
         videoFpsRafRef.current = null;
       }
       setFps(0);
+      cameraReconnectAttemptsRef.current = 0;
+      lastVideoFrameAtRef.current = 0;
 
       if (timerRef.current) {
         clearInterval(timerRef.current);
         timerRef.current = null;
-      }
-      if (rtspSnapshotTimerRef.current) {
-        clearInterval(rtspSnapshotTimerRef.current);
-        rtspSnapshotTimerRef.current = null;
       }
 
       if (sourceModeRef.current === 'rtsp') {
@@ -2073,23 +2333,6 @@ const CameraMonitor = () => {
     case 'low': return '低专注';
     default: return '未知';
     }
-  };
-
-  const getEyeStatusText = (type: string) => {
-    const map: Record<string, string> = {
-      eyes_open: '睁眼',
-      eyes_closed: '闭眼',
-      eyes_partial: '部分闭眼',
-      open: '睁眼',
-      both_closed: '闭眼',
-      single_closed: '部分闭眼',
-      eyes_closed_both: '闭眼',
-      eyes_closed_single: '部分闭眼',
-      looking: '睁眼',
-      sleepy: '闭眼',
-      neutral: '睁眼',
-    };
-    return map[type] || type;
   };
 
   const getPostureText = (type: string) => {
@@ -2185,6 +2428,19 @@ const CameraMonitor = () => {
                   { label: '网络摄像头', value: 'rtsp', icon: <CloudServerOutlined /> },
                 ]}
               />
+              {sourceMode === 'local' && (
+                <Select
+                  placeholder="默认摄像头"
+                  style={{ width: 240 }}
+                  value={selectedDeviceId || undefined}
+                  onChange={handleSelectDevice}
+                  allowClear
+                  options={videoDevices.map((d, i) => ({
+                    value: d.deviceId,
+                    label: `${d.label || `摄像头 ${i + 1}`}${isVirtualCameraLabel(d.label) ? '（虚拟）' : ''}`,
+                  }))}
+                />
+              )}
               <Select
                 placeholder="选择班级（可选）"
                 style={{ width: 200 }}
@@ -2194,7 +2450,14 @@ const CameraMonitor = () => {
                 options={classes.map((c) => ({ value: c.id, label: c.name }))}
               />
               {!isMonitoring ? (
-                <Button type="primary" icon={<PlayCircleOutlined />} onClick={startMonitoring} style={primaryButtonStyle}>
+                <Button
+                  type="primary"
+                  icon={<PlayCircleOutlined />}
+                  onClick={startMonitoring}
+                  loading={isStartingCamera}
+                  disabled={isStartingCamera}
+                  style={primaryButtonStyle}
+                >
                   开始监控
                 </Button>
               ) : (
@@ -2237,11 +2500,23 @@ const CameraMonitor = () => {
                   {useLocalDetection && (
                     <Tag color="orange" icon={<WarningOutlined />}>离线检测(仅框选)</Tag>
                   )}
-                  <Tag color="blue">{fps} FPS</Tag>
-                  {fps > 0 && (
-                    <Tag color={fps >= 15 ? 'green' : fps >= 10 ? 'orange' : 'red'}>
-                      {fps >= 15 ? '流畅' : fps >= 10 ? '正常' : '卡顿'}
-                    </Tag>
+                  <Tag
+                    style={{ cursor: 'pointer', userSelect: 'none' }}
+                    color={showFps ? 'blue' : 'default'}
+                    onClick={() => setShowFps((v) => !v)}
+                    title="点击开启/关闭帧率显示"
+                  >
+                    帧率
+                  </Tag>
+                  {showFps && (
+                    <>
+                      <Tag color="blue">{fps} FPS</Tag>
+                      {fps > 0 && (
+                        <Tag color={fps >= 15 ? 'green' : fps >= 10 ? 'orange' : 'red'}>
+                          {fps >= 15 ? '流畅' : fps >= 10 ? '正常' : '卡顿'}
+                        </Tag>
+                      )}
+                    </>
                   )}
                   {detecting && <Tag icon={<ScanOutlined />} color="cyan">检测中...</Tag>}
                 </>
@@ -2283,7 +2558,7 @@ const CameraMonitor = () => {
               {sourceMode === 'rtsp' ? (
                 <img
                   ref={rtspImgRef}
-                  src={rtspSnapshotSrc || undefined}
+                  src={rtspStreamSrc || undefined}
                   alt="RTSP preview"
                   onLoad={() => {
                     const img = rtspImgRef.current;
@@ -2296,11 +2571,10 @@ const CameraMonitor = () => {
                         isCameraReadyRef.current = true;
                         setIsCameraReady(true);
                       }
-                      setFps((prev) => Math.max(prev, 3));
                     }
                   }}
                   onError={() => {
-                    /* snapshot may 404 before first frame */
+                    /* stream may 404/abort on stop; ready fallback timer handles stale state */
                   }}
                   style={{
                     position: 'relative',
@@ -2308,7 +2582,7 @@ const CameraMonitor = () => {
                     width: '100%',
                     height: '100%',
                     objectFit: 'cover',
-                    display: rtspSnapshotSrc ? 'block' : 'none',
+                    display: rtspStreamSrc ? 'block' : 'none',
                   }}
                 />
               ) : (
@@ -2342,19 +2616,37 @@ const CameraMonitor = () => {
                     backgroundColor: '#1a1a2e',
                     flexDirection: 'column',
                     gap: 12,
+                    zIndex: 2,
                   }}
                 >
-                  <CameraOutlined style={{ fontSize: 64, color: '#4a4a6a' }} />
-                  <Text style={{ color: '#888', fontSize: 15 }}>
-                    {sourceMode === 'rtsp'
-                      ? '点击「开始监控」拉取网络摄像头画面'
-                      : '点击「开始监控」启动摄像头'}
+                  <CameraOutlined style={{ fontSize: 64, color: lastError ? '#ff7875' : '#4a4a6a' }} />
+                  <Text style={{ color: lastError ? '#ffccc7' : '#888', fontSize: 15 }}>
+                    {lastError
+                      ? '摄像头未就绪'
+                      : sourceMode === 'rtsp'
+                        ? '点击「开始监控」拉取网络摄像头画面'
+                        : '点击「开始监控」启动摄像头'}
                   </Text>
-                  <Text type="secondary" style={{ fontSize: 13 }}>
-                    {sourceMode === 'rtsp'
-                      ? '后端拉流分析，预览为 JPEG 快照'
-                      : '支持实时人脸检测与专注度分析'}
+                  <Text type="secondary" style={{ fontSize: 13, maxWidth: 520, textAlign: 'center' }}>
+                    {lastError
+                      ? lastError
+                      : sourceMode === 'rtsp'
+                        ? '后端拉流分析，预览为 JPEG 快照'
+                        : '支持实时人脸检测与专注度分析'}
                   </Text>
+                  {lastError && (
+                    <Button
+                      type="primary"
+                      icon={<ReloadOutlined />}
+                      loading={isStartingCamera}
+                      onClick={() => {
+                        setLastError('');
+                        void startMonitoring();
+                      }}
+                    >
+                      重试启动摄像头
+                    </Button>
+                  )}
                 </div>
               )}
 
@@ -2455,7 +2747,7 @@ const CameraMonitor = () => {
                 }}
               />
 
-              {isMonitoring && isCameraReady && (
+              {showFps && isMonitoring && isCameraReady && (
                 <div
                   style={{
                     position: 'absolute',
@@ -2507,6 +2799,7 @@ const CameraMonitor = () => {
                   fontWeight: 500,
                   maxWidth: '80%',
                   textAlign: 'center',
+                  zIndex: 6,
                 }}>
                   ⚠️ {lastError}
                 </div>
@@ -2624,7 +2917,7 @@ const CameraMonitor = () => {
         <Col span={8}>
           <Card title="专注度趋势" size="small" style={{ marginBottom: 16, ...glassCardStyle }} styles={{ body: glassBodyStyle }}>
             <div style={{ height: 180 }}>
-              <ResponsiveContainer width="100%" height="100%">
+              <ResponsiveContainer width="100%" height="100%" minWidth={200} minHeight={180}>
                 <AreaChart data={attentionData}>
                   <defs>
                     <linearGradient id="colorAttn" x1="0" y1="0" x2="0" y2="1">
@@ -2677,13 +2970,80 @@ const CameraMonitor = () => {
                             行为: {face.behaviorCls || '—'}
                             {face.behaviorClsConf != null ? ` (${(face.behaviorClsConf * 100).toFixed(0)}%)` : ''}
                             {' '}| 头部: {face.headOrientation || getStateText(face.stateType)}
-                            {' '}| 眼部: {getEyeStatusText(face.eyeStatus || face.expressionType)}
                             {' '}| 姿态: {getPostureText(face.postureType)}
                           </Text>
                           <Text type="secondary">
                             置信度: {(face.confidence * 100).toFixed(0)}% | 分数: {face.attentionScore.toFixed(2)}
                             {face.primaryReason ? ` | 主因: ${face.primaryReason}` : ''}
                           </Text>
+                          {face.scoreBreakdown && (
+                            <Popover
+                              trigger="click"
+                              placement="leftTop"
+                              title={`得分分解 · ${face.name}`}
+                              content={
+                                <div style={{ minWidth: 270, fontSize: 12 }}>
+                                  <div style={breakdownRowStyle}>
+                                    <span>基准分</span>
+                                    <b>{(face.scoreBreakdown.baseScore ?? 0).toFixed(2)}</b>
+                                  </div>
+                                  {face.scoreBreakdown.items
+                                    .filter((item) => item.key !== 'base')
+                                    .map((item) => (
+                                      <div key={item.key} style={breakdownRowStyle}>
+                                        <span>
+                                          {item.label}
+                                          {item.detail && (
+                                            <Text type="secondary" style={{ fontSize: 10, marginLeft: 4 }}>
+                                              {item.detail}
+                                            </Text>
+                                          )}
+                                        </span>
+                                        <span
+                                          style={{
+                                            color: typeof item.value === 'number'
+                                              ? (item.value < 0 ? '#ff4d4f' : item.value > 0 ? '#52c41a' : '#666')
+                                              : '#666',
+                                          }}
+                                        >
+                                          {formatBreakdownValue(item.value)}
+                                        </span>
+                                      </div>
+                                    ))}
+                                  {face.scoreBreakdown.caps.map((cap) => (
+                                    <div key={cap.key} style={breakdownRowStyle}>
+                                      <span>{cap.label}</span>
+                                      <span style={{ color: cap.mode === 'floor' ? '#52c41a' : '#fa541c' }}>
+                                        {cap.mode === 'floor' ? '≥ ' : cap.mode === 'cap' ? '≤ ' : ''}
+                                        {cap.value != null ? cap.value.toFixed(2) : '—'}
+                                        {cap.mode ? '' : cap.before != null ? ` (原 ${cap.before.toFixed(2)})` : ''}
+                                      </span>
+                                    </div>
+                                  ))}
+                                  <div style={{ borderTop: '1px solid #f0f0f0', margin: '6px 0' }} />
+                                  <div style={breakdownRowStyle}>
+                                    <b>最终得分</b>
+                                    <b style={{ color: getAttentionColor(face.attentionLevel) }}>
+                                      {(face.scoreBreakdown.finalScore ?? face.attentionScore).toFixed(2)}
+                                    </b>
+                                  </div>
+                                  {face.scoreBreakdown.primaryReason && (
+                                    <div style={{ color: '#8c8c8c', marginTop: 4 }}>
+                                      主因：{face.scoreBreakdown.primaryReason}
+                                    </div>
+                                  )}
+                                </div>
+                              }
+                            >
+                              <Button
+                                type="link"
+                                size="small"
+                                style={{ padding: 0, height: 'auto', fontSize: 11 }}
+                              >
+                                查看得分分解
+                              </Button>
+                            </Popover>
+                          )}
                           <Text type="secondary">
                             低头时长: {(face.headDownDurationSec || 0).toFixed(1)}s
                             | {face.writingConfirmed ? '写字确认' : face.writingActive ? '书写中' : '非书写'}
@@ -2744,7 +3104,6 @@ const CameraMonitor = () => {
               step={50}
               value={detectionInterval}
               onChange={(v) => {
-                detectionIntervalUserSetRef.current = true;
                 setDetectionInterval(v);
               }}
               marks={{ 500: '快(0.5s)', 800: '正常(0.8s)', 1200: '稳(1.2s)', 2000: '省资源(2s)' }}

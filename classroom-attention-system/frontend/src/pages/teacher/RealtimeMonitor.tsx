@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import {
   Row,
   Col,
@@ -89,9 +89,15 @@ const RealtimeMonitor = () => {
     }
   }, [selectedClassroomId]);
 
+  const requestSeqRef = useRef(0);
+  const lastErrorToastRef = useRef(0);
+
   const updateRealtimeData = async (classroomId: string) => {
+    const requestId = ++requestSeqRef.current;
     try {
       const data = await getRealtimeAttention(Number(classroomId));
+      // 丢弃过期响应：切换班级后旧请求的返回不得覆盖新班级数据
+      if (requestId !== requestSeqRef.current) return;
       setSummary(data.summary ?? null);
       const mapped = data.records.map((record) => {
         const offline = record.level === 'offline' || record.online === false;
@@ -117,6 +123,7 @@ const RealtimeMonitor = () => {
 
       try {
         const trend = await getRealtimeAttentionTrend(Number(classroomId), 60);
+        if (requestId !== requestSeqRef.current) return;
         const points = trend.points ?? [];
         setChartData(
           points.map((p) => ({
@@ -130,7 +137,13 @@ const RealtimeMonitor = () => {
         /* 趋势图失败时不阻断列表刷新 */
       }
     } catch {
-      message.error('获取实时监控数据失败');
+      if (requestId !== requestSeqRef.current) return;
+      // 轮询场景失败提示节流，避免每 5 秒弹一次错误
+      const now = Date.now();
+      if (now - lastErrorToastRef.current > 15000) {
+        lastErrorToastRef.current = now;
+        message.error('获取实时监控数据失败');
+      }
     }
   };
 
@@ -178,19 +191,17 @@ const RealtimeMonitor = () => {
       width: 100,
     },
     {
-      title: '眼部状态',
+      title: '头部状态',
       dataIndex: 'expressionType',
       key: 'expressionType',
       width: 100,
       render: (type: string) => {
+        // 摄像头无法稳定识别眼部状态，此处只展示头部朝向（低头 / 正对）
         const map: Record<string, string> = {
-          eyes_open: '睁眼',
-          eyes_closed: '闭眼',
-          eyes_partial: '部分闭眼',
-          looking: '睁眼',
-          eyes_closed_both: '闭眼',
-          sleepy: '闭眼',
-          neutral: '睁眼',
+          head_down: '低头',
+          forward: '正对',
+          looking: '正对',
+          '—': '—',
         };
         return map[type] || type;
       },
@@ -368,7 +379,7 @@ const RealtimeMonitor = () => {
         <Col span={24}>
           <Card title="课堂专注度趋势（近1小时）" extra={<Tag color="red">实时</Tag>}>
             <div style={{ height: 300 }}>
-              <ResponsiveContainer width="100%" height="100%">
+              <ResponsiveContainer width="100%" height="100%" minWidth={300} minHeight={300}>
                 <AreaChart data={chartData}>
                   <defs>
                     <linearGradient id="colorValue" x1="0" y1="0" x2="0" y2="1">

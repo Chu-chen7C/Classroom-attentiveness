@@ -5,6 +5,7 @@ import {
   UserOutlined,
   LogoutOutlined,
   BellOutlined,
+  RobotOutlined,
   SettingOutlined,
 } from '@ant-design/icons';
 import HistoryIcon from '../assets/历史数据.svg';
@@ -37,6 +38,11 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
       key: '/dashboard',
       icon: <DashboardOutlined style={{ fontSize: 32 }} />,
       label: '首页概览',
+    },
+    {
+      key: '/assistant',
+      icon: <RobotOutlined style={{ fontSize: 32 }} />,
+      label: 'AI 助教',
     },
     {
       key: '/classes',

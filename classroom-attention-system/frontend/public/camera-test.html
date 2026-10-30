@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>摄像头诊断测试</title>
+  <style>
+    body { font-family: "Microsoft YaHei", sans-serif; max-width: 860px; margin: 24px auto; padding: 0 16px; background: #f5f5f5; }
+    h1 { font-size: 20px; }
+    .card { background: #fff; border-radius: 8px; padding: 16px 20px; margin-bottom: 16px; box-shadow: 0 1px 4px rgba(0,0,0,.08); }
+    .card h2 { font-size: 16px; margin-top: 0; }
+    button { background: #1677ff; color: #fff; border: none; border-radius: 6px; padding: 8px 20px; font-size: 14px; cursor: pointer; margin-right: 8px; }
+    button:hover { background: #4096ff; }
+    pre { background: #f0f0f0; padding: 10px; border-radius: 6px; font-size: 12px; white-space: pre-wrap; word-break: break-all; max-height: 300px; overflow: auto; }
+    video { width: 100%; max-width: 480px; background: #000; border-radius: 6px; }
+    .ok { color: #52c41a; font-weight: bold; }
+    .fail { color: #ff4d4f; font-weight: bold; }
+    .warn { color: #faad14; font-weight: bold; }
+    #status { font-size: 15px; }
+  </style>
+</head>
+<body>
+  <h1>摄像头诊断测试（独立于主系统）</h1>
+
+  <div class="card">
+    <h2>1. 环境检查</h2>
+    <div id="env">检测中...</div>
+  </div>
+
+  <div class="card">
+    <h2>2. 设备列表</h2>
+    <button onclick="listDevices()">枚举摄像头设备</button>
+    <pre id="devices">点击按钮枚举设备</pre>
+  </div>
+
+  <div class="card">
+    <h2>3. 摄像头开启测试</h2>
+    <button onclick="testCamera()">尝试开启摄像头</button>
+    <button onclick="stopCamera()">关闭</button>
+    <div id="status" style="margin:10px 0;">未开始</div>
+    <video id="video" autoplay muted playsinline></video>
+    <pre id="log"></pre>
+  </div>
+
+  <script>
+    var logEl = document.getElementById('log');
+    var currentStream = null;
+
+    function log(msg) {
+      logEl.textContent += msg + '\n';
+    }
+
+    // 环境检查
+    (function () {
+      var env = document.getElementById('env');
+      var lines = [];
+      lines.push('页面协议: ' + location.protocol + (location.protocol === 'http:' && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1' ? '  [警告] 非 localhost 的 http 页面无法使用摄像头' : ''));
+      lines.push('hostname: ' + location.hostname);
+      lines.push('navigator.mediaDevices: ' + (navigator.mediaDevices ? '存在' : '不存在 [致命]'));
+      lines.push('getUserMedia: ' + (navigator.mediaDevices && navigator.mediaDevices.getUserMedia ? '存在' : '不存在 [致命]'));
+      lines.push('浏览器: ' + navigator.userAgent);
+      env.innerHTML = lines.join('<br>');
+    })();
+
+    function listDevices() {
+      var out = document.getElementById('devices');
+      if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
+        out.textContent = '浏览器不支持 enumerateDevices';
+        return;
+      }
+      navigator.mediaDevices.enumerateDevices().then(function (devices) {
+        var videos = devices.filter(function (d) { return d.kind === 'videoinput'; });
+        if (videos.length === 0) {
+          out.textContent = '[失败] 未枚举到任何摄像头设备';
+          return;
+        }
+        var lines = videos.map(function (d, i) {
+          return '[' + i + '] label=' + (d.label || '(无标签，需先授权)') + '\n    deviceId=' + d.deviceId;
+        });
+        out.textContent = '共 ' + videos.length + ' 个视频设备：\n' + lines.join('\n');
+      }).catch(function (e) {
+        out.textContent = '枚举失败: ' + e.name + ' ' + e.message;
+      });
+    }
+
+    function tryConstraints(constraints, desc) {
+      log('--- 尝试: ' + desc + ' ---');
+      return navigator.mediaDevices.getUserMedia(constraints).then(function (stream) {
+        var track = stream.getVideoTracks()[0];
+        log('[成功] ' + desc + ' | 设备: ' + (track ? track.label : '?'));
+        return stream;
+      }).catch(function (e) {
+        log('[失败] ' + desc + ' | 错误: ' + e.name + ' - ' + e.message);
+        return null;
+      });
+    }
+
+    async function testCamera() {
+      stopCamera();
+      logEl.textContent = '';
+      var status = document.getElementById('status');
+      status.innerHTML = '<span class="warn">正在请求摄像头权限...</span>';
+
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        status.innerHTML = '<span class="fail">浏览器不支持 getUserMedia（请用 Chrome/Edge 并确认地址为 http://localhost:5188）</span>';
+        return;
+      }
+
+      // 依次尝试多组约束，与主系统逻辑一致
+      var attempts = [
+        [{ video: true, audio: false }, 'video: true（默认设备）'],
+        [{ video: { facingMode: 'user' }, audio: false }, 'facingMode: user'],
+        [{ video: { width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false }, '1280x720 ideal']
+      ];
+      var stream = null;
+      for (var i = 0; i < attempts.length; i++) {
+        stream = await tryConstraints(attempts[i][0], attempts[i][1]);
+        if (stream) break;
+      }
+
+      if (!stream) {
+        status.innerHTML = '<span class="fail">所有方式均失败 —— 请把下方红色错误信息发给开发者</span>';
+        return;
+      }
+
+      currentStream = stream;
+      var video = document.getElementById('video');
+      video.srcObject = stream;
+      try {
+        await video.play();
+      } catch (e) {
+        log('[失败] video.play(): ' + e.name + ' - ' + e.message);
+        status.innerHTML = '<span class="fail">流获取成功但播放失败: ' + e.name + '</span>';
+        return;
+      }
+      // 等待首帧
+      var waited = 0;
+      while (video.videoWidth === 0 && waited < 5000) {
+        await new Promise(function (r) { setTimeout(r, 100); });
+        waited += 100;
+      }
+      if (video.videoWidth > 0) {
+        status.innerHTML = '<span class="ok">摄像头开启成功！分辨率: ' + video.videoWidth + 'x' + video.videoHeight + '</span>';
+        log('[成功] 首帧就绪 ' + video.videoWidth + 'x' + video.videoHeight);
+      } else {
+        status.innerHTML = '<span class="fail">流已获取但 5 秒内无画面帧（可能是虚拟摄像头/黑屏设备）</span>';
+        log('[失败] 等待首帧超时');
+      }
+      // 顺便列出设备（授权后能拿到 label）
+      listDevices();
+    }
+
+    function stopCamera() {
+      if (currentStream) {
+        currentStream.getTracks().forEach(function (t) { t.stop(); });
+        currentStream = null;
+      }
+      document.getElementById('video').srcObject = null;
+    }
+  </script>
+</body>
+</html>

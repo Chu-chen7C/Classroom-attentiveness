@@ -10,7 +10,7 @@ function getFullUrl(path: string): string {
   if (import.meta.env.DEV) {
     return `${BASE_URL}${path}`;
   }
-  return `${import.meta.env.VITE_API_URL || 'http://localhost:5000'}${path}`;
+  return `${import.meta.env.VITE_API_URL || 'http://localhost:5000'}${BASE_URL}${path}`;
 }
 const REQUEST_TIMEOUT = 30000;
 let csrfToken: string | null = null;
@@ -18,6 +18,21 @@ let csrfToken: string | null = null;
 export function clearAuth() {
   localStorage.removeItem('user');
   csrfToken = null;
+}
+
+/** 供 SSE 等自定义 fetch 场景复用后端地址与 CSRF 逻辑。 */
+export function getApiUrl(path: string): string {
+  return getFullUrl(path);
+}
+
+export async function ensureCsrfToken(): Promise<string | null> {
+  const cookieName = (import.meta as any)?.env?.VITE_CSRF_COOKIE_NAME || 'csrf_token';
+  const cookieToken = getCookieValue(cookieName);
+  if (cookieToken) {
+    csrfToken = cookieToken;
+    return cookieToken;
+  }
+  return csrfToken || await fetchCsrfToken();
 }
 
 function getCookieValue(name: string): string | null {
@@ -59,7 +74,8 @@ async function handleResponse<T>(response: Response): Promise<T> {
   }
   
   const text = await response.text();
-  if (text.includes('<!doctype') || text.includes('<html')) {
+  const lowerText = text.toLowerCase();
+  if (lowerText.includes('<!doctype') || lowerText.includes('<html')) {
     return {
       code: response.status,
       error: '服务器返回了HTML页面',
@@ -73,7 +89,8 @@ async function handleResponse<T>(response: Response): Promise<T> {
   } catch {
     return {
       code: response.status,
-      error: '响应解析失败',
+      // 5xx 且响应体非 JSON 通常为代理/后端重启的瞬时错误，给出更明确的提示
+      error: response.status >= 500 ? '后端服务暂不可用，请稍后重试' : '响应解析失败',
       message: text.substring(0, 200),
       success: false
     } as T;
@@ -124,7 +141,12 @@ async function request<T>(url: string, options: ApiRequestInit = {}): Promise<T>
 
     if (!response.ok) {
       console.error(`[API] 请求失败 ${response.status}:`, data);
-      throw data;
+      // 部分 4xx/5xx 响应体无 code 字段（如 token 过期返回 {error:'Token已过期'}），
+      // 补齐 HTTP 状态码，供调用方按 err.code === 401 等判断错误类型（App 启动重试依赖此判断）
+      const err = (data && typeof data === 'object' && !('code' in data))
+        ? { ...data, code: response.status }
+        : data;
+      throw err;
     }
 
     console.log('[API] 请求成功:', url);

@@ -49,6 +49,20 @@ export function getRtspSnapshotUrl(cacheBust?: number): string {
   return `${snapshotBaseUrl()}?t=${t}`;
 }
 
+function streamBaseUrl(): string {
+  if (import.meta.env.DEV) {
+    return '/api/face/monitoring/rtsp/stream';
+  }
+  const base = import.meta.env.VITE_API_URL || 'http://localhost:5000';
+  return `${base}/api/face/monitoring/rtsp/stream`;
+}
+
+/** MJPEG 流直通地址：<img> 一次连接持续收帧，替代快照轮询 */
+export function getRtspStreamUrl(cacheBust?: number): string {
+  const t = cacheBust ?? Date.now();
+  return `${streamBaseUrl()}?t=${t}`;
+}
+
 export async function getRtspConfig(): Promise<RtspConfig> {
   return api.get<RtspConfig>('/face/monitoring/rtsp/config');
 }

@@ -484,7 +484,7 @@ const HistoryReview = () => {
                     <Card title="专注度趋势">
                       <div style={{ height: 300 }}>
                         {selectedSession && getSessionChartData(selectedSession).length > 0 ? (
-                          <ResponsiveContainer width="100%" height="100%">
+                          <ResponsiveContainer width="100%" height="100%" minWidth={300} minHeight={300}>
                             <LineChart data={getSessionChartData(selectedSession)}>
                               <CartesianGrid strokeDasharray="3 3" />
                               <XAxis dataKey="time" tick={{ fontSize: 10 }} interval={3} />
@@ -510,7 +510,7 @@ const HistoryReview = () => {
                       <div style={{ height: 300 }}>
                         {selectedSession && getStateDistribution(selectedSession).length > 0 ? (
                           <React.Fragment>
-                            <ResponsiveContainer width="100%" height="220">
+                            <ResponsiveContainer width="100%" height="220" minWidth={200} minHeight={220}>
                               <PieChart>
                                 <Pie
                                   data={getStateDistribution(selectedSession)}
@@ -570,7 +570,7 @@ const HistoryReview = () => {
                     <Card title="各次监控对比">
                       <div style={{ height: 400 }}>
                         {sessions.length > 0 ? (
-                          <ResponsiveContainer width="100%" height="100%">
+                          <ResponsiveContainer width="100%" height="100%" minWidth={300} minHeight={400}>
                             <BarChart
                               data={sessions.map(s => ({
                                 name: s.startTime?.substring(5, 16) || '未知',

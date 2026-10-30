@@ -15,6 +15,7 @@ import FaceRegister from './pages/teacher/FaceRegister';
 import RealtimeMonitor from './pages/teacher/RealtimeMonitor';
 import HistoryReview from './pages/teacher/HistoryReview';
 import ReportExport from './pages/teacher/ReportExport';
+import AgentAssistant from './pages/teacher/AgentAssistant';
 import StudentHome from './pages/student/StudentHome';
 
 function App() {
@@ -44,10 +45,13 @@ function App() {
     let cancelled = false;
 
     const bootstrap = async () => {
+      // 评分配置加载失败会自动降级为默认值，不阻塞页面启动
+      void loadAttentionScoringConfig();
+      const MAX_SESSION_RETRIES = 4;
+      const RETRY_DELAY_MS = 3000;
       try {
-        await Promise.race([
-          (async () => {
-            await loadAttentionScoringConfig();
+        for (let attempt = 1; attempt <= MAX_SESSION_RETRIES; attempt++) {
+          try {
             const me = await getCurrentUser();
             if (cancelled) return;
             setUser({
@@ -56,14 +60,20 @@ function App() {
               name: me.realName,
               role: me.role as User['role'],
             });
-          })(),
-          new Promise<never>((_, reject) => {
-            window.setTimeout(() => reject(new Error('bootstrap timeout')), 15000);
-          }),
-        ]);
-      } catch {
-        if (cancelled) return;
-        setUser(null);
+            return;
+          } catch (err: any) {
+            if (cancelled) return;
+            // 401=明确未登录，直接进登录页；其余失败（后端重启/网络抖动）自动重试，避免有会话却被踢回登录页
+            if (err?.code === 401) break;
+            if (attempt < MAX_SESSION_RETRIES) {
+              console.warn(`[App] 会话恢复失败（第 ${attempt}/${MAX_SESSION_RETRIES} 次），`
+                + `后端可能正在启动，${RETRY_DELAY_MS / 1000} 秒后自动重试`);
+              await new Promise((r) => window.setTimeout(r, RETRY_DELAY_MS));
+              if (cancelled) return;
+            }
+          }
+        }
+        if (!cancelled) setUser(null);
       } finally {
         if (!cancelled) setBootstrapping(false);
       }
@@ -86,7 +96,9 @@ function App() {
           background: 'linear-gradient(180deg, #f0f9ff 0%, #e0f2fe 100%)',
         }}
       >
-        <Spin size="large" tip="正在加载..." />
+        <Spin size="large" tip="正在加载...">
+          <div style={{ padding: 8 }} />
+        </Spin>
       </div>
     );
   }
@@ -114,6 +126,7 @@ function App() {
             <Route path="realtime" element={<RealtimeMonitor />} />
             <Route path="history" element={<HistoryReview />} />
             <Route path="report" element={<ReportExport />} />
+            <Route path="assistant" element={<AgentAssistant />} />
           </Route>
         )}
 
