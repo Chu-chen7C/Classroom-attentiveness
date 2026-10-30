@@ -82,10 +82,12 @@ class Config:
         'http://localhost:3000',
         'http://localhost:3001',
         'http://localhost:5173',
+        'http://localhost:5188',
         'http://localhost:8080',
         'http://127.0.0.1:3000',
         'http://127.0.0.1:3001',
         'http://127.0.0.1:5173',
+        'http://127.0.0.1:5188',
         'http://127.0.0.1:8080'
     ]
     CORS_ORIGINS = os.getenv('CORS_ORIGINS')
@@ -133,10 +135,6 @@ class Config:
     ATTENTION_BOOST_HAND_RAISE = float(os.getenv('ATTENTION_BOOST_HAND_RAISE', '0.5'))
     ATTENTION_CAP_SLEEPING = float(os.getenv('ATTENTION_CAP_SLEEPING', '2.5'))
 
-    # 眼部状态对专注度的修正（替代模糊表情模块）
-    ATTENTION_EYE_OPEN_BOOST = float(os.getenv('ATTENTION_EYE_OPEN_BOOST', '0.35'))
-    ATTENTION_EYE_CLOSED_CAP = float(os.getenv('ATTENTION_EYE_CLOSED_CAP', '3.5'))
-    ATTENTION_EYE_PARTIAL_CAP = float(os.getenv('ATTENTION_EYE_PARTIAL_CAP', '4.8'))
     # 明确低头时专注度分数上限（与展示一致）
     ATTENTION_SCORE_CAP_HEAD_DOWN = float(os.getenv('ATTENTION_SCORE_CAP_HEAD_DOWN', '6.4'))
 
@@ -151,6 +149,22 @@ class Config:
     GLM_MODEL = os.getenv('GLM_MODEL', 'glm-4.5-air')
     GLM_TEMPERATURE = float(os.getenv('GLM_TEMPERATURE', '0.6'))
     GLM_REQUEST_TIMEOUT_SEC = int(os.getenv('GLM_REQUEST_TIMEOUT_SEC', '90'))
+
+    # AI 助教 Agent（Function Calling + 多步工具编排）
+    AGENT_ENABLED = os.getenv('AGENT_ENABLED', 'true').lower() in ('1', 'true', 'yes')
+    # 默认使用免费可用的 glm-4.5-flash，避免 AIR 模型余额不足时 Agent 不可用
+    AGENT_MODEL = os.getenv('AGENT_MODEL', 'glm-4.5-flash')
+    AGENT_MAX_STEPS = int(os.getenv('AGENT_MAX_STEPS', '4'))
+    AGENT_TIMEOUT_SEC = int(os.getenv('AGENT_TIMEOUT_SEC', '90'))
+    AGENT_MAX_HISTORY = int(os.getenv('AGENT_MAX_HISTORY', '6'))
+    AGENT_AUDIT_LOG = os.getenv('AGENT_AUDIT_LOG', 'logs/agent_audit.jsonl')
+    AGENT_MAX_ANSWER_CHARS = int(os.getenv('AGENT_MAX_ANSWER_CHARS', '1800'))
+
+    # RAG 知识库（Markdown 文档 + 向量/字符 n-gram 检索）
+    RAG_ENABLED = os.getenv('RAG_ENABLED', 'true').lower() in ('1', 'true', 'yes')
+    RAG_TOP_K = int(os.getenv('RAG_TOP_K', '3'))
+    RAG_KNOWLEDGE_DIR = os.getenv('RAG_KNOWLEDGE_DIR', 'knowledge')
+    EMBEDDING_MODEL = os.getenv('EMBEDDING_MODEL', 'embedding-3')
 
     # Camera and calibration settings
     CAMERA_DISTANCE_M = float(os.getenv('CAMERA_DISTANCE_M', '10.0'))
@@ -201,7 +215,6 @@ class Config:
     VISION_FACE_DETECT_MED_PX = int(os.getenv('VISION_FACE_DETECT_MED_PX', '560'))
     VISION_DNN_FACE_CONF = float(os.getenv('VISION_DNN_FACE_CONF', '0.38'))
     VISION_TRACK_STATE_HISTORY = int(os.getenv('VISION_TRACK_STATE_HISTORY', '7'))
-    VISION_TRACK_EYE_HISTORY = int(os.getenv('VISION_TRACK_EYE_HISTORY', '5'))
     # 监控 API 每人脸轨迹上聚合的帧数（分数取算术平均，离散状态取众数）
     VISION_MONITOR_AGG_FRAMES = int(os.getenv('VISION_MONITOR_AGG_FRAMES', '6'))
     VISION_BEHAVIOR_STABILIZE_FRAMES = int(os.getenv('VISION_BEHAVIOR_STABILIZE_FRAMES', '7'))
@@ -229,12 +242,11 @@ class Config:
     )
     ATTENTION_CLS_CHAT_CONF_THRESHOLD = float(os.getenv('ATTENTION_CLS_CHAT_CONF_THRESHOLD', '0.42'))
 
-    # head_pose：眼部开闭 + 头部朝向（pitch/骨架优先，避免误判抬头为低头）
-    HEAD_POSE_EYE_CLOSED_BLUR_MAX = float(os.getenv('HEAD_POSE_EYE_CLOSED_BLUR_MAX', '85'))
+    # head_pose：仅依据头部朝向（pitch/骨架/几何），不使用眼部状态
     # 俯视摄像头安装俯角补偿（度）；正视屏幕/抬头看镜头时 pitch 常虚高
     HEAD_PITCH_CAMERA_BIAS = float(os.getenv('HEAD_PITCH_CAMERA_BIAS', '8.0'))
     HEAD_PITCH_DOWN_DEG = float(os.getenv('HEAD_PITCH_DOWN_DEG', '10.0'))
-    # 躯干低头软阈值（配合「眼不可见」或骨架）
+    # 躯干低头软阈值（配合骨架/俯仰角）
     HEAD_PITCH_DOWN_SOFT_DEG = float(os.getenv('HEAD_PITCH_DOWN_SOFT_DEG', '7.0'))
     HEAD_PITCH_UP_DEG = float(os.getenv('HEAD_PITCH_UP_DEG', '-12.0'))
     HEAD_YAW_SIDE_DEG = float(os.getenv('HEAD_YAW_SIDE_DEG', '18.0'))
@@ -251,21 +263,13 @@ class Config:
     # 无骨架时：脸框宽高比 / 框位推断低头
     HEAD_DOWN_FACE_ASPECT_MIN = float(os.getenv('HEAD_DOWN_FACE_ASPECT_MIN', '0.94'))
     HEAD_DOWN_FACE_BOX_ASPECT_MIN = float(os.getenv('HEAD_DOWN_FACE_BOX_ASPECT_MIN', '1.02'))
-    HEAD_POSE_SCORE_EYE_CLOSED = float(os.getenv('HEAD_POSE_SCORE_EYE_CLOSED', '3.5'))
-    HEAD_POSE_SCORE_EYE_PARTIAL = float(os.getenv('HEAD_POSE_SCORE_EYE_PARTIAL', '4.8'))
     HEAD_POSE_SCORE_HEAD_DOWN = float(os.getenv('HEAD_POSE_SCORE_HEAD_DOWN', '6.2'))
     HEAD_POSE_SCORE_HEAD_UP = float(os.getenv('HEAD_POSE_SCORE_HEAD_UP', '6.5'))
     HEAD_POSE_SCORE_LOOKING_SIDE = float(os.getenv('HEAD_POSE_SCORE_LOOKING_SIDE', '6.8'))
     HEAD_POSE_SCORE_FORWARD = float(os.getenv('HEAD_POSE_SCORE_FORWARD', '9.0'))
 
-    # EAR 眼部检测（MediaPipe，不可用时回退 Haar）
-    EYE_EAR_ENABLED = os.getenv('EYE_EAR_ENABLED', 'true').lower() in ('1', 'true', 'yes')
-    EYE_EAR_BOTH_CLOSED_THRESHOLD = float(os.getenv('EYE_EAR_BOTH_CLOSED_THRESHOLD', '0.18'))
-    EYE_EAR_SINGLE_CLOSED_THRESHOLD = float(os.getenv('EYE_EAR_SINGLE_CLOSED_THRESHOLD', '0.21'))
-
     # 行为时序计时（秒）
     BEHAVIOR_HEAD_DOWN_DURATION_SEC = float(os.getenv('BEHAVIOR_HEAD_DOWN_DURATION_SEC', '3.0'))
-    BEHAVIOR_EYE_CLOSED_DURATION_SEC = float(os.getenv('BEHAVIOR_EYE_CLOSED_DURATION_SEC', '2.0'))
     BEHAVIOR_CHAT_SIDE_DURATION_SEC = float(os.getenv('BEHAVIOR_CHAT_SIDE_DURATION_SEC', '1.0'))
     ATTENTION_SCORE_CAP_CHAT = float(os.getenv('ATTENTION_SCORE_CAP_CHAT', '5.5'))
     BEHAVIOR_STILLNESS_DURATION_SEC = float(os.getenv('BEHAVIOR_STILLNESS_DURATION_SEC', '4.0'))

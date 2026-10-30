@@ -1,0 +1,751 @@
+"""AI 助教可调用的数据工具。
+
+设计约束：
+- 所有工具只读取教师本人有权限的班级数据；
+- 每个工具返回 ``summary`` + ``data`` + ``evidence``，便于回答引用证据链；
+- 只有 ``create_intervention`` 会写入数据，且仅创建待处理建议。
+"""
+import json
+import logging
+from datetime import datetime
+from typing import Any, Dict, List, Optional
+
+from app.config import Config
+from app.database import execute_insert, execute_one, execute_query
+
+logger = logging.getLogger(__name__)
+
+VALID_SUGGESTION_TYPES = frozenset({
+    'group_discussion', 'targeted_question', 'thinking_question', 'break',
+})
+VALID_PRIORITIES = frozenset({'P0', 'P1', 'P2', 'P3'})
+
+
+def _now() -> str:
+    return datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+
+def _ok(summary: str, data: Dict[str, Any], evidence: List[str]) -> Dict[str, Any]:
+    """构造成功结果，统一证据链结构。"""
+    return {
+        'ok': True,
+        'summary': summary,
+        'data': data,
+        'evidence': evidence,
+        'generatedAt': _now(),
+    }
+
+
+def _fail(error: str, hint: str = '') -> Dict[str, Any]:
+    return {'ok': False, 'error': error, 'hint': hint, 'generatedAt': _now()}
+
+
+def _as_int(value: Any, default: Optional[int] = None) -> Optional[int]:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _clamp(value: int, low: int, high: int) -> int:
+    return max(low, min(int(value), high))
+
+
+def _owned_classroom(classroom_id: int, teacher_id: int) -> Optional[Dict[str, Any]]:
+    """校验班级归属，防止跨教师访问。"""
+    return execute_one(
+        """SELECT id, name, student_count, course_type, status
+           FROM Classrooms WHERE id = ? AND teacher_id = ?""",
+        (classroom_id, teacher_id),
+    )
+
+
+def _resolve_classroom(ctx: Dict[str, Any], args: Dict[str, Any]) -> Any:
+    """返回 (classroom_row, error_result)。"""
+    classroom_id = _as_int(args.get('classroom_id'))
+    if classroom_id is None:
+        return None, _fail('缺少 classroom_id', '请先选择班级，或提供有效的班级 ID')
+    row = _owned_classroom(classroom_id, int(ctx['teacher_id']))
+    if not row:
+        return None, _fail('班级不存在或无权访问', '只能查询本人创建的班级')
+    return row, None
+
+
+def _tool_list_classrooms(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[str, Any]:
+    """列出教师本人创建的班级。"""
+    rows = execute_query(
+        """SELECT id, name, course_type, student_count, status
+           FROM Classrooms WHERE teacher_id = ? ORDER BY created_at DESC""",
+        (int(ctx['teacher_id']),),
+    )
+    items = [
+        {
+            'classroomId': int(r['id']),
+            'name': r['name'],
+            'courseType': r['course_type'],
+            'studentCount': int(r['student_count'] or 0),
+            'status': r['status'],
+        }
+        for r in rows or []
+    ]
+    summary = f'共 {len(items)} 个班级' if items else '当前账号还没有创建班级'
+    return _ok(summary, {'classrooms': items}, [f'数据源 Classrooms，按 teacher_id 过滤，共 {len(items)} 条'])
+
+
+def _tool_classroom_overview(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[str, Any]:
+    """班级近 N 分钟专注概览，含低专注学生清单。"""
+    classroom, error = _resolve_classroom(ctx, args)
+    if error:
+        return error
+
+    minutes = _clamp(_as_int(args.get('minutes'), 10) or 10, 1, 60)
+    from app.routes.attention import (
+        _build_realtime_summary,
+        _expression_display,
+        _fetch_realtime_roster_snapshot,
+    )
+    from app.services.attention_scoring import finalize_attention
+
+    rows = _fetch_realtime_roster_snapshot(int(classroom['id']), minutes) or []
+    records: List[Dict[str, Any]] = []
+    for row in rows:
+        online = row.get('recorded_at') is not None
+        if online:
+            score, level = finalize_attention(float(row.get('attention_score') or 0))
+        else:
+            score, level = 0.0, 'offline'
+        records.append({
+            'studentNumber': row.get('student_number'),
+            'name': row.get('real_name'),
+            'score': round(float(score), 2),
+            'level': level,
+            'online': online,
+            'expression': _expression_display(row.get('expression_type')),
+            'posture': row.get('posture_type') or '',
+            'stateType': row.get('state_type') or '',
+            'timestamp': row.get('recorded_at').strftime('%Y-%m-%d %H:%M:%S')
+            if row.get('recorded_at') is not None else None,
+        })
+
+    summary_stats = _build_realtime_summary(records, len(rows))
+    low_students = sorted(
+        [r for r in records if r['online'] and r['level'] == 'low'],
+        key=lambda x: x['score'],
+    )[:5]
+
+    data = {
+        'classroom': {
+            'classroomId': int(classroom['id']),
+            'name': classroom['name'],
+        },
+        'windowMinutes': minutes,
+        'summary': summary_stats,
+        'lowAttentionStudents': low_students,
+        'offlineCount': len(rows) - sum(1 for r in records if r['online']),
+    }
+    online_count = summary_stats.get('onlineCount', 0)
+    if online_count == 0:
+        summary = f"最近 {minutes} 分钟没有在线采样，无法判断当前课堂专注状态"
+    else:
+        summary = (
+            f"最近 {minutes} 分钟在线 {online_count} 人，平均专注度 "
+            f"{summary_stats.get('avgScore', 0)} 分，低专注占比 "
+            f"{summary_stats.get('lowRate', 0)}%"
+        )
+    evidence = [
+        f'时间窗口：最近 {minutes} 分钟',
+        f'数据源：BehaviorDetail（UTC）与 AttentionData（本地时间）合并最新记录',
+        f'样本量：在线 {online_count} / 录入 {len(rows)} 人',
+        f"分档阈值：高 ≥ {Config.HIGH_ATTENTION_MIN}，中 ≥ {Config.MEDIUM_ATTENTION_MIN}",
+    ]
+    return _ok(summary, data, evidence)
+
+
+def _tool_student_detail(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[str, Any]:
+    """单个学生近期专注表现与行为分布。"""
+    classroom, error = _resolve_classroom(ctx, args)
+    if error:
+        return error
+
+    student_key = str(args.get('student') or '').strip()
+    if not student_key:
+        return _fail('缺少 student 参数', '可传学号或姓名')
+
+    student = execute_one(
+        """SELECT id, student_number, real_name, seat_row, seat_col
+           FROM Students
+           WHERE classroom_id = ? AND (student_number = ? OR real_name = ?)""",
+        (int(classroom['id']), student_key, student_key),
+    )
+    if not student:
+        return _fail(f'班级中未找到学生：{student_key}', '请确认学号或姓名是否正确')
+
+    days = _clamp(_as_int(args.get('days'), 7) or 7, 1, 30)
+    student_id = int(student['id'])
+    stats = execute_one(
+        """SELECT COUNT(*) AS record_count,
+                  AVG(attention_score) AS avg_score,
+                  SUM(CASE WHEN attention_level = 'high' THEN 1 ELSE 0 END) AS high_count,
+                  SUM(CASE WHEN attention_level = 'medium' THEN 1 ELSE 0 END) AS medium_count,
+                  SUM(CASE WHEN attention_level = 'low' THEN 1 ELSE 0 END) AS low_count
+           FROM AttentionData
+           WHERE classroom_id = ? AND student_id = ?
+             AND timestamp >= DATEADD(day, -?, GETDATE())""",
+        (int(classroom['id']), student_id, days),
+    ) or {}
+    record_count = int(stats.get('record_count') or 0)
+    if record_count == 0:
+        data = {
+            'student': {'studentNumber': student['student_number'], 'name': student['real_name']},
+            'days': days,
+            'hasData': False,
+        }
+        return _ok(
+            f"最近 {days} 天没有 {student['real_name']} 的专注度采样记录",
+            data,
+            [f'查询窗口：最近 {days} 天', '数据源 AttentionData，结果为空'],
+        )
+
+    total = record_count
+    high_count = int(stats.get('high_count') or 0)
+    medium_count = int(stats.get('medium_count') or 0)
+    low_count = int(stats.get('low_count') or 0)
+    avg_score = round(float(stats.get('avg_score') or 0), 2)
+
+    distribution = execute_query(
+        """SELECT expression_type, posture_type, COUNT(*) AS cnt
+           FROM AttentionData
+           WHERE classroom_id = ? AND student_id = ?
+             AND timestamp >= DATEADD(day, -?, GETDATE())
+           GROUP BY expression_type, posture_type
+           ORDER BY cnt DESC""",
+        (int(classroom['id']), student_id, days),
+    ) or []
+    recent = execute_query(
+        """SELECT TOP 8 attention_score, attention_level, expression_type, posture_type, timestamp
+           FROM AttentionData
+           WHERE classroom_id = ? AND student_id = ?
+           ORDER BY timestamp DESC""",
+        (int(classroom['id']), student_id),
+    ) or []
+
+    data = {
+        'student': {'studentNumber': student['student_number'], 'name': student['real_name']},
+        'days': days,
+        'hasData': True,
+        'avgScore': avg_score,
+        'recordCount': total,
+        'highRate': round(high_count / total * 100, 2),
+        'mediumRate': round(medium_count / total * 100, 2),
+        'lowRate': round(low_count / total * 100, 2),
+        'behaviorDistribution': [
+            {
+                'expression': _expression_display(r.get('expression_type')),
+                'posture': r.get('posture_type'),
+                'count': int(r.get('cnt') or 0),
+            }
+            for r in distribution[:6]
+        ],
+        'recentRecords': [
+            {
+                'score': round(float(r.get('attention_score') or 0), 2),
+                'level': r.get('attention_level'),
+                'posture': r.get('posture_type'),
+                'time': r['timestamp'].strftime('%Y-%m-%d %H:%M:%S')
+                if r.get('timestamp') is not None else None,
+            }
+            for r in recent
+        ],
+    }
+    summary = (
+        f"最近 {days} 天 {student['real_name']}（{student['student_number']}）"
+        f"平均 {avg_score} 分，高专注 {data['highRate']}%，低专注 {data['lowRate']}%，"
+        f"共 {total} 条采样"
+    )
+    evidence = [
+        f'查询窗口：最近 {days} 天',
+        f'数据源 AttentionData，样本 {total} 条',
+        '行为分布按表情类型与姿态类型统计，不构成学生人格评价',
+    ]
+    return _ok(summary, data, evidence)
+
+
+def _tool_session_summary(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[str, Any]:
+    """最近课堂会话摘要。"""
+    classroom, error = _resolve_classroom(ctx, args)
+    if error:
+        return error
+
+    days = _clamp(_as_int(args.get('days'), 7) or 7, 1, 60)
+    rows = execute_query(
+        """SELECT TOP 5 session_id, start_time, end_time, status,
+                  total_records, avg_attention_score,
+                  high_attention_rate, medium_attention_rate, low_attention_rate
+           FROM ClassSessions
+           WHERE classroom_id = ? AND start_time >= DATEADD(day, -?, GETDATE())
+           ORDER BY start_time DESC""",
+        (int(classroom['id']), days),
+    ) or []
+    sessions = [
+        {
+            'sessionId': r['session_id'],
+            'startTime': r['start_time'].strftime('%Y-%m-%d %H:%M:%S') if r.get('start_time') else None,
+            'endTime': r['end_time'].strftime('%Y-%m-%d %H:%M:%S') if r.get('end_time') else None,
+            'status': r['status'],
+            'totalRecords': int(r.get('total_records') or 0),
+            'avgScore': round(float(r.get('avg_attention_score') or 0), 2),
+            'highRate': round(float(r.get('high_attention_rate') or 0), 2),
+            'mediumRate': round(float(r.get('medium_attention_rate') or 0), 2),
+            'lowRate': round(float(r.get('low_attention_rate') or 0), 2),
+        }
+        for r in rows
+    ]
+    if not sessions:
+        return _ok(
+            f'最近 {days} 天没有课堂会话记录',
+            {'sessions': [], 'days': days},
+            [f'查询窗口：最近 {days} 天', '数据源 ClassSessions，结果为空'],
+        )
+
+    latest = sessions[0]
+    summary = (
+        f"最近 {days} 天共 {len(sessions)} 场会话，最近一场平均 "
+        f"{latest['avgScore']} 分，低专注占比 {latest['lowRate']}%"
+    )
+    evidence = [
+        f'查询窗口：最近 {days} 天',
+        f'数据源 ClassSessions，取最近 {len(sessions)} 场',
+        '会话汇总在结束时写入；进行中的会话统计可能尚未完成',
+    ]
+    return _ok(summary, {'sessions': sessions, 'days': days}, evidence)
+
+
+def _tool_class_rankings(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[str, Any]:
+    """班级学生平均专注度排行（不做负面标签，仅排序）。"""
+    classroom, error = _resolve_classroom(ctx, args)
+    if error:
+        return error
+
+    days = _clamp(_as_int(args.get('days'), 7) or 7, 1, 60)
+    rows = execute_query(
+        """SELECT TOP 10 s.student_number, s.real_name,
+                  AVG(ad.attention_score) AS avg_score,
+                  COUNT(*) AS sample_count,
+                  SUM(CASE WHEN ad.attention_level = 'low' THEN 1 ELSE 0 END) AS low_count
+           FROM AttentionData ad
+           JOIN Students s ON s.id = ad.student_id
+           WHERE ad.classroom_id = ?
+             AND ad.timestamp >= DATEADD(day, -?, GETDATE())
+           GROUP BY s.student_number, s.real_name
+           ORDER BY avg_score DESC""",
+        (int(classroom['id']), days),
+    ) or []
+    students = [
+        {
+            'rank': i + 1,
+            'studentNumber': r['student_number'],
+            'name': r['real_name'],
+            'avgScore': round(float(r.get('avg_score') or 0), 2),
+            'sampleCount': int(r.get('sample_count') or 0),
+            'lowCount': int(r.get('low_count') or 0),
+        }
+        for i, r in enumerate(rows)
+    ]
+    summary = f'最近 {days} 天有 {len(students)} 名学生产生采样，已按平均专注度排序'
+    evidence = [
+        f'查询窗口：最近 {days} 天',
+        f'数据源 AttentionData，取前 {len(students)} 名学生',
+        '排名仅反映采样期内的平均分，不代表学生能力或态度',
+    ]
+    return _ok(summary, {'students': students, 'days': days}, evidence)
+
+
+def _tool_attention_trends(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[str, Any]:
+    """班级或单个学生近 N 天的专注度趋势（按天聚合）与低专注时段分布，用于学情分析。"""
+    classroom, error = _resolve_classroom(ctx, args)
+    if error:
+        return error
+
+    days = _clamp(_as_int(args.get('days'), 7) or 7, 1, 30)
+    student_key = str(args.get('student') or '').strip()
+
+    student_filter = ''
+    student_info: Optional[Dict[str, Any]] = None
+    base_params: List[Any] = [int(classroom['id'])]
+    if student_key:
+        student = execute_one(
+            """SELECT id, student_number, real_name
+               FROM Students
+               WHERE classroom_id = ? AND (student_number = ? OR real_name = ?)""",
+            (int(classroom['id']), student_key, student_key),
+        )
+        if not student:
+            return _fail(f'班级中未找到学生：{student_key}', '请确认学号或姓名是否正确')
+        student_filter = ' AND student_id = ?'
+        base_params.append(int(student['id']))
+        student_info = student
+
+    trend_params = base_params + [days]
+    trend_rows = execute_query(
+        f"""SELECT CONVERT(date, timestamp) AS day,
+                   COUNT(*) AS samples,
+                   AVG(attention_score) AS avg_score,
+                   SUM(CASE WHEN attention_level = 'high' THEN 1 ELSE 0 END) AS high_count,
+                   SUM(CASE WHEN attention_level = 'medium' THEN 1 ELSE 0 END) AS medium_count,
+                   SUM(CASE WHEN attention_level = 'low' THEN 1 ELSE 0 END) AS low_count
+            FROM AttentionData
+            WHERE classroom_id = ?{student_filter}
+              AND timestamp >= DATEADD(day, -?, GETDATE())
+            GROUP BY CONVERT(date, timestamp)
+            ORDER BY day""",
+        tuple(trend_params),
+    ) or []
+
+    daily: List[Dict[str, Any]] = []
+    for row in trend_rows:
+        daily.append({
+            'day': row['day'].strftime('%Y-%m-%d') if row.get('day') is not None else None,
+            'samples': int(row.get('samples') or 0),
+            'avgScore': round(float(row.get('avg_score') or 0), 2),
+            'highCount': int(row.get('high_count') or 0),
+            'mediumCount': int(row.get('medium_count') or 0),
+            'lowCount': int(row.get('low_count') or 0),
+        })
+
+    hour_rows = execute_query(
+        f"""SELECT DATEPART(hour, timestamp) AS hour,
+                   COUNT(*) AS samples,
+                   AVG(attention_score) AS avg_score
+            FROM AttentionData
+            WHERE classroom_id = ?{student_filter}
+              AND timestamp >= DATEADD(day, -?, GETDATE())
+            GROUP BY DATEPART(hour, timestamp)
+            ORDER BY hour""",
+        tuple(trend_params),
+    ) or []
+    by_hour = [
+        {
+            'hour': int(row.get('hour') or 0),
+            'samples': int(row.get('samples') or 0),
+            'avgScore': round(float(row.get('avg_score') or 0), 2),
+        }
+        for row in hour_rows
+    ]
+    low_hours = sorted([h for h in by_hour if h['samples'] >= 3], key=lambda x: x['avgScore'])[:3]
+
+    total_samples = sum(d['samples'] for d in daily)
+    if total_samples == 0:
+        scope = f"{student_info['real_name']} " if student_info else ''
+        return _ok(
+            f"最近 {days} 天 {scope}没有专注度采样记录",
+            {'days': days, 'hasData': False},
+            [f'查询范围：最近 {days} 天'],
+        )
+
+    # 环比：最近一个有效日 vs 前一个有效日
+    trend_direction = '数据不足，无法判断趋势'
+    if len(daily) >= 2:
+        prev, last = daily[-2], daily[-1]
+        delta = last['avgScore'] - prev['avgScore']
+        if delta >= 2.0:
+            trend_direction = f"上升趋势（{prev['day']} {prev['avgScore']} → {last['day']} {last['avgScore']}）"
+        elif delta <= -2.0:
+            trend_direction = f"下降趋势（{prev['day']} {prev['avgScore']} → {last['day']} {last['avgScore']}）"
+        else:
+            trend_direction = f"基本持平（{prev['day']} {prev['avgScore']} → {last['day']} {last['avgScore']}）"
+
+    scope_label = (
+        f"{student_info['real_name']}（{student_info['student_number']}）" if student_info else f"班级「{classroom['name']}」"
+    )
+    summary = (
+        f"最近 {days} 天 {scope_label}共 {total_samples} 条采样，"
+        f"整体均值 {round(sum(d['avgScore'] * d['samples'] for d in daily) / total_samples, 2)} 分；{trend_direction}"
+    )
+    if low_hours:
+        hours_text = '、'.join(f"{h['hour']}点({h['avgScore']}分)" for h in low_hours)
+        summary += f"；低专注时段集中在：{hours_text}"
+
+    data = {
+        'days': days,
+        'hasData': True,
+        'student': (
+            {'studentNumber': student_info['student_number'], 'name': student_info['real_name']}
+            if student_info else None
+        ),
+        'dailyTrend': daily,
+        'avgScoreByHour': by_hour,
+        'lowestAttentionHours': low_hours,
+        'trendDirection': trend_direction,
+    }
+    evidence = [
+        f'时间范围：最近 {days} 天（按天聚合）',
+        '数据源：AttentionData 表 attention_score / attention_level',
+        '时段分布：仅统计样本数 ≥ 3 的小时，取均值最低的前 3 个时段',
+    ]
+    return _ok(summary, data, evidence)
+
+
+def _tool_search_strategies(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[str, Any]:
+    """检索课堂干预策略知识库（RAG）。"""
+    query = str(args.get('query') or '').strip()
+    if not query:
+        return _fail('缺少 query 参数', '请描述需要哪类课堂问题，例如“低专注占比升高怎么调整”')
+
+    from app.services.rag_service import search
+
+    result = search(query, top_k=_as_int(args.get('top_k')))
+    items = [
+        {
+            'title': r['section'],
+            'doc': r['doc'],
+            'content': r['content'][:600],
+            'score': r.get('score', 0),
+        }
+        for r in result.get('results') or []
+    ]
+    summary = result.get('message') or ''
+    evidence = [
+        f'检索方式：{result.get("retrieval")}',
+        f'知识库文档数：{len({i["doc"] for i in items})}',
+    ]
+    return _ok(summary, {'query': query, 'results': items}, evidence)
+
+
+def _tool_create_intervention(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[str, Any]:
+    """创建一条待处理的课堂干预建议（唯一写入工具）。"""
+    classroom, error = _resolve_classroom(ctx, args)
+    if error:
+        return error
+
+    title = str(args.get('title') or '').strip()
+    description = str(args.get('description') or '').strip()
+    if not title or not description:
+        return _fail('缺少 title 或 description', '建议需包含标题与可执行说明')
+
+    suggestion_type = str(args.get('suggestion_type') or 'targeted_question').strip()
+    if suggestion_type not in VALID_SUGGESTION_TYPES:
+        return _fail(f'不支持的 suggestion_type：{suggestion_type}',
+                     '可选 group_discussion / targeted_question / thinking_question / break')
+    priority = str(args.get('priority') or 'P1').strip().upper()
+    if priority not in VALID_PRIORITIES:
+        return _fail(f'不支持的 priority：{priority}', '可选 P0 / P1 / P2 / P3')
+
+    duration = _clamp(_as_int(args.get('duration_minutes'), 5) or 5, 1, 30)
+    from app.routes.attention import _get_classroom_summary
+
+    stats = _get_classroom_summary(int(classroom['id']))
+    trigger = f"[AI-AGENT] 教师通过 AI 助教创建；触发时平均专注度 {stats.get('avgScore', 0)}"
+    suggestion_id = execute_insert(
+        """INSERT INTO InteractionSuggestions
+           (session_id, classroom_id, suggestion_type, title, description,
+            duration_minutes, materials, trigger_condition, priority, status,
+            before_attention_rate)
+           VALUES (NULL, ?, ?, ?, ?, ?, '', ?, ?, 'pending', ?)""",
+        (
+            int(classroom['id']),
+            suggestion_type,
+            title[:200],
+            description[:1000],
+            duration,
+            trigger[:500],
+            priority,
+            stats.get('avgScore', 0),
+        ),
+    )
+    data = {
+        'suggestionId': str(suggestion_id),
+        'classroomId': int(classroom['id']),
+        'type': suggestion_type,
+        'priority': priority,
+        'durationMinutes': duration,
+        'status': 'pending',
+    }
+    summary = f'已创建待处理建议「{title[:40]}」，优先级 {priority}'
+    evidence = [
+        f'触发时平均专注度：{stats.get("avgScore", 0)} 分',
+        '写入表 InteractionSuggestions，状态 pending，可在建议面板执行或关闭',
+    ]
+    return _ok(summary, data, evidence)
+
+
+TOOL_SCHEMAS: List[Dict[str, Any]] = [
+    {
+        'type': 'function',
+        'function': {
+            'name': 'list_classrooms',
+            'description': '列出当前教师创建的班级，获取 classroom_id。',
+            'parameters': {'type': 'object', 'properties': {}, 'required': []},
+        },
+    },
+    {
+        'type': 'function',
+        'function': {
+            'name': 'classroom_overview',
+            'description': '获取班级最近若干分钟的专注度概览、在线人数、低专注学生清单。',
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'classroom_id': {'type': 'integer', 'description': '班级 ID'},
+                    'minutes': {'type': 'integer', 'description': '时间窗口（分钟），1-60，默认 10'},
+                },
+                'required': ['classroom_id'],
+            },
+        },
+    },
+    {
+        'type': 'function',
+        'function': {
+            'name': 'student_detail',
+            'description': '查询单个学生近期专注度、分档占比与行为分布；需提供学号或姓名。',
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'classroom_id': {'type': 'integer', 'description': '班级 ID'},
+                    'student': {'type': 'string', 'description': '学号或姓名'},
+                    'days': {'type': 'integer', 'description': '统计天数，1-30，默认 7'},
+                },
+                'required': ['classroom_id', 'student'],
+            },
+        },
+    },
+    {
+        'type': 'function',
+        'function': {
+            'name': 'session_summary',
+            'description': '获取班级最近若干天的课堂会话摘要（平均分、高中低专注占比）。',
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'classroom_id': {'type': 'integer', 'description': '班级 ID'},
+                    'days': {'type': 'integer', 'description': '统计天数，1-60，默认 7'},
+                },
+                'required': ['classroom_id'],
+            },
+        },
+    },
+    {
+        'type': 'function',
+        'function': {
+            'name': 'class_rankings',
+            'description': '获取班级学生平均专注度排行，仅用于发现需要关注的样本。',
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'classroom_id': {'type': 'integer', 'description': '班级 ID'},
+                    'days': {'type': 'integer', 'description': '统计天数，1-60，默认 7'},
+                },
+                'required': ['classroom_id'],
+            },
+        },
+    },
+    {
+        'type': 'function',
+        'function': {
+            'name': 'attention_trends',
+            'description': '查询班级或单个学生近 N 天的专注度趋势（按天聚合、环比方向）与低专注时段分布；做学情分析、趋势对比、找出易走神时段时调用。传 student 参数查单人，不传查全班。',
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'classroom_id': {'type': 'integer', 'description': '班级 ID'},
+                    'student': {'type': 'string', 'description': '学号或姓名；不传则为全班趋势'},
+                    'days': {'type': 'integer', 'description': '统计天数，1-30，默认 7'},
+                },
+                'required': ['classroom_id'],
+            },
+        },
+    },
+    {
+        'type': 'function',
+        'function': {
+            'name': 'search_strategies',
+            'description': '检索课堂干预策略知识库，回答“怎么做”“有什么策略”类问题前调用。',
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'query': {'type': 'string', 'description': '检索问题或关键词'},
+                    'top_k': {'type': 'integer', 'description': '返回条数，1-6'},
+                },
+                'required': ['query'],
+            },
+        },
+    },
+    {
+        'type': 'function',
+        'function': {
+            'name': 'create_intervention',
+            'description': '在教师明确要求生成或保存干预建议时，创建一条待处理建议。',
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'classroom_id': {'type': 'integer', 'description': '班级 ID'},
+                    'title': {'type': 'string', 'description': '建议标题，不超过 200 字'},
+                    'description': {'type': 'string', 'description': '可执行说明，不超过 1000 字'},
+                    'suggestion_type': {
+                        'type': 'string',
+                        'enum': ['group_discussion', 'targeted_question', 'thinking_question', 'break'],
+                    },
+                    'priority': {'type': 'string', 'enum': ['P0', 'P1', 'P2', 'P3']},
+                    'duration_minutes': {'type': 'integer', 'description': '建议时长，1-30 分钟'},
+                },
+                'required': ['classroom_id', 'title', 'description'],
+            },
+        },
+    },
+]
+
+TOOL_HANDLERS = {
+    'list_classrooms': _tool_list_classrooms,
+    'classroom_overview': _tool_classroom_overview,
+    'student_detail': _tool_student_detail,
+    'session_summary': _tool_session_summary,
+    'class_rankings': _tool_class_rankings,
+    'attention_trends': _tool_attention_trends,
+    'search_strategies': _tool_search_strategies,
+    'create_intervention': _tool_create_intervention,
+}
+
+
+def get_tool_schemas() -> List[Dict[str, Any]]:
+    """返回可暴露给 LLM 的工具定义。"""
+    return TOOL_SCHEMAS
+
+
+def get_tool_names() -> List[str]:
+    return list(TOOL_HANDLERS.keys())
+
+
+def execute_tool(name: str, arguments: Any, context: Dict[str, Any]) -> Dict[str, Any]:
+    """执行工具并返回统一结构；异常不会向上抛出。"""
+    handler = TOOL_HANDLERS.get(name)
+    if not handler:
+        return _fail(f'未知工具：{name}', '请只调用已注册工具')
+
+    if isinstance(arguments, str):
+        try:
+            args = json.loads(arguments) if arguments.strip() else {}
+        except json.JSONDecodeError:
+            return _fail('工具参数不是合法 JSON', '请检查 arguments 字段')
+    elif isinstance(arguments, dict):
+        args = arguments
+    else:
+        args = {}
+
+    try:
+        return handler(context, args)
+    except Exception as exc:
+        logger.exception('Agent 工具执行失败 name=%s', name)
+        return _fail(f'工具执行失败：{exc}', '可改用其他工具或稍后重试')
+
+
+def serialize_tool_result(result: Dict[str, Any], max_chars: int = 4000) -> str:
+    """将工具结果压缩为可放入上下文的 JSON 字符串。"""
+    text = json.dumps(result, ensure_ascii=False, default=str)
+    if len(text) <= max_chars:
+        return text
+    return text[:max_chars] + '...(已截断)'
+
+
+def _expression_display(expr: Any) -> str:
+    """与实时监控页一致的表情展示口径。"""
+    from app.routes.attention import _expression_display as display
+    return display(str(expr or ''))

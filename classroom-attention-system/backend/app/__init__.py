@@ -82,6 +82,7 @@ def create_app(config_name: str = 'development') -> Flask:
     from app.routes.attention import attention_bp
     from app.routes.face import face_bp
     from app.routes.suggestion import suggestion_bp
+    from app.routes.agent import agent_bp
 
     app.register_blueprint(auth_bp, url_prefix='/api/auth')
     app.register_blueprint(classroom_bp, url_prefix='/api/classrooms')
@@ -89,6 +90,7 @@ def create_app(config_name: str = 'development') -> Flask:
     app.register_blueprint(attention_bp, url_prefix='/api/attention')
     app.register_blueprint(face_bp, url_prefix='/api/face')
     app.register_blueprint(suggestion_bp, url_prefix='/api/suggestions')
+    app.register_blueprint(agent_bp, url_prefix='/api/agent')
 
     @app.route('/api/health')
     def health_check():
