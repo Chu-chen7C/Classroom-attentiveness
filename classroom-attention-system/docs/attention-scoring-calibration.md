@@ -42,9 +42,6 @@ ATTENTION_ALPHA_HEAD_DOWN=-0.3
 ATTENTION_ALPHA_HEAD_DOWN_WRITING=1.8
 ATTENTION_ALPHA_CHAT=-2.2
 ATTENTION_ALPHA_OTHER=0.0
-ATTENTION_EYE_OPEN_BOOST=0.35
-ATTENTION_EYE_CLOSED_CAP=3.5
-ATTENTION_EYE_PARTIAL_CAP=4.8
 ATTENTION_CLS_BLEND_WEIGHT=0.55
 ATTENTION_CLS_FUSION_WINDOW_SEC=3.0
 ```
@@ -69,9 +66,14 @@ HEAD_POSE_NOSE_BELOW_SHOULDER_PX=22.0
 
 俯视摄像头（笔记本/教室高机位）务必保留 `HEAD_PITCH_CAMERA_BIAS`，否则抬头看屏幕易被算成低头。
 
-## 眼部状态（已替代表情模块）
+## 头部状态字段（不使用眼部状态）
 
-监控输出 `expression_type` 仅为：`eyes_open` / `eyes_closed` / `eyes_partial`，由 Haar 眼部检测 + `eye_status` 映射，不再使用皱眉、微笑等模糊表情。
+教室摄像头距离远、分辨率有限，无法稳定识别眼睛是否闭合，因此监控输出 `expression_type` 仅表达头部朝向：
+
+- `forward`：抬头 / 正视（非低头）
+- `head_down`：低头
+
+评分只看头部朝向（pitch / 骨架 / 脸框几何）、姿态与行为，不再引入睁眼、闭眼、EAR 等眼部判定。历史库中的 `eyes_open` / `eyes_closed` / `eyes_partial` 旧值在读取时统一归并为 `forward`，避免旧数据影响展示。
 
 ## 标定流程
 

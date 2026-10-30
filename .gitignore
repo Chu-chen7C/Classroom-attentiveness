@@ -227,3 +227,6 @@ Project Description
 
 # Push helpers (optional local only)
 /push-github.ps1
+
+# 第三方标注工具本地拷贝（labelImg 等，不入库）
+/tools/
