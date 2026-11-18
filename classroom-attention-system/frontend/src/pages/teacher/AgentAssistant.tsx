@@ -20,8 +20,6 @@ import {
 } from 'antd';
 import {
   BulbOutlined,
-  CheckCircleFilled,
-  CloseCircleFilled,
   DatabaseOutlined,
   RobotOutlined,
   SafetyCertificateOutlined,
@@ -36,7 +34,6 @@ import {
   getAgentTools,
   streamAgent,
   type AgentToolsResponse,
-  type AgentToolStep,
 } from '../../services/agent';
 
 const { Text, Paragraph } = Typography;
@@ -63,12 +60,10 @@ interface ChatMessage {
   id: string
   role: 'user' | 'assistant'
   content: string
-  steps: AgentToolStep[]
   streaming?: boolean
   warning?: string
   error?: string
   source?: string
-  activeStep?: number
 }
 
 let messageSeq = 0;
@@ -153,16 +148,14 @@ const AgentAssistant = () => {
     const assistantId = nextId();
     setMessages((prev) => [
       ...prev,
-      { id: userId, role: 'user', content: question, steps: [] },
-      { id: assistantId, role: 'assistant', content: '', steps: [], streaming: true },
+      { id: userId, role: 'user', content: question },
+      { id: assistantId, role: 'assistant', content: '', streaming: true },
     ]);
     setInput('');
     setStreaming(true);
 
     const controller = new AbortController();
     abortRef.current = controller;
-    let toolCallSeq = 0;
-    let pendingIndex = -1;
     let settled = false;
 
     try {
@@ -172,43 +165,13 @@ const AgentAssistant = () => {
           if (event.type === 'delta') {
             updateAssistant(assistantId, (m) => ({ ...m, content: m.content + event.content }));
           } else if (event.type === 'step') {
-            updateAssistant(assistantId, (m) => ({ ...m, activeStep: event.step }));
-          } else if (event.type === 'tool_call') {
-            pendingIndex = toolCallSeq;
-            toolCallSeq += 1;
-            const index = pendingIndex;
-            updateAssistant(assistantId, (m) => {
-              const steps = [...m.steps];
-              steps[index] = {
-                step: m.activeStep || 1,
-                tool: event.name,
-                arguments: event.arguments,
-                ok: true,
-                summary: '正在调用工具...',
-              };
-              return { ...m, steps };
-            });
-          } else if (event.type === 'tool_result') {
-            const index = pendingIndex >= 0 ? pendingIndex : toolCallSeq - 1;
-            updateAssistant(assistantId, (m) => {
-              const steps = [...m.steps];
-              steps[index] = {
-                step: event.step,
-                tool: event.tool,
-                arguments: event.arguments,
-                ok: event.ok,
-                summary: event.summary,
-                evidence: event.evidence,
-                durationMs: event.durationMs,
-              };
-              return { ...m, steps };
-            });
+            // 新一轮工具调用开始：清空上一轮的中间输出，气泡中只保留最终回答
+            updateAssistant(assistantId, (m) => ({ ...m, content: '' }));
           } else if (event.type === 'done') {
             settled = true;
             updateAssistant(assistantId, (m) => ({
               ...m,
               streaming: false,
-              steps: event.steps && event.steps.length > 0 ? event.steps : m.steps,
               warning: event.warning,
               source: event.source,
               content: event.answer || m.content || '（模型未返回文本内容，请重试）',
@@ -261,46 +224,6 @@ const AgentAssistant = () => {
     abortRef.current?.abort();
   }, []);
 
-  const renderSteps = (steps: AgentToolStep[]) => {
-    if (steps.length === 0) return null;
-    return (
-      <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px dashed #e2e8f0' }}>
-        <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 6 }}>
-          工具调用链路（{steps.length} 步）
-        </div>
-        <Space direction="vertical" size={6} style={{ width: '100%' }}>
-          {steps.map((s, index) => (
-            <div key={`${s.tool}_${index}`} style={{ display: 'flex', gap: 8 }}>
-              <span style={{ marginTop: 2 }}>
-                {s.ok ? (
-                  <CheckCircleFilled style={{ color: '#22c55e', fontSize: 13 }} />
-                ) : (
-                  <CloseCircleFilled style={{ color: '#f5222d', fontSize: 13 }} />
-                )}
-              </span>
-              <div style={{ minWidth: 0, flex: 1 }}>
-                <div style={{ fontSize: 13, color: '#334155' }}>
-                  <span style={{ fontWeight: 600 }}>{toolLabel(s.tool)}</span>
-                  <span style={{ color: '#94a3b8', marginLeft: 8 }}>
-                    {s.durationMs ? `${s.durationMs} ms` : ''}
-                  </span>
-                </div>
-                {s.summary ? (
-                  <div style={{ fontSize: 12, color: '#64748b', lineHeight: 1.6 }}>{s.summary}</div>
-                ) : null}
-                {s.evidence && s.evidence.length > 0 ? (
-                  <div style={{ fontSize: 11, color: '#94a3b8', lineHeight: 1.6 }}>
-                    依据：{s.evidence.join('；')}
-                  </div>
-                ) : null}
-              </div>
-            </div>
-          ))}
-        </Space>
-      </div>
-    );
-  };
-
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       <Card
@@ -332,7 +255,7 @@ const AgentAssistant = () => {
               <div>
                 <div style={{ fontSize: 18, fontWeight: 600, color: '#1e293b' }}>AI 教学助教</div>
                 <Text type="secondary" style={{ fontSize: 13 }}>
-                  基于课堂真实数据做多步工具分析，回答附带证据链，不替代教师判断
+                  基于课堂真实数据直接作答，只呈现结论与建议，不替代教师判断
                 </Text>
               </div>
             </Space>
@@ -460,7 +383,6 @@ const AgentAssistant = () => {
                               message={msg.warning}
                             />
                           ) : null}
-                          {!isUser ? renderSteps(msg.steps) : null}
                         </div>
                         {!isUser && msg.source ? (
                           <div style={{ marginTop: 6, fontSize: 11, color: '#94a3b8' }}>
