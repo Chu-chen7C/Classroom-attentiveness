@@ -7,6 +7,7 @@
 """
 import json
 import logging
+import time
 import urllib.error
 import urllib.request
 from typing import Any, Dict, Iterator, List, Optional
@@ -14,6 +15,18 @@ from typing import Any, Dict, Iterator, List, Optional
 from app.config import Config
 
 logger = logging.getLogger(__name__)
+
+RETRYABLE_STATUS = (429, 500, 502, 503, 504)
+
+
+def _retry_times() -> int:
+    """限流/临时故障的最大重试次数。"""
+    return max(0, int(getattr(Config, 'GLM_RETRY_TIMES', 2)))
+
+
+def _retry_delay(attempt: int) -> float:
+    """指数退避：第 1 次 1.5s、第 2 次 3s（可通过 GLM_RETRY_BACKOFF_SEC 调整）。"""
+    return float(getattr(Config, 'GLM_RETRY_BACKOFF_SEC', 1.5)) * (attempt + 1)
 
 
 class LlmClientError(Exception):
@@ -62,16 +75,30 @@ def _raise_http_error(exc: urllib.error.HTTPError) -> None:
 
 
 def _request_json(path: str, payload: Dict[str, Any], timeout: int) -> Dict[str, Any]:
-    """执行一次非流式请求并返回 JSON。"""
-    req = _build_request(path, payload, timeout)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode('utf-8')
-    except urllib.error.HTTPError as exc:
-        _raise_http_error(exc)
-    except urllib.error.URLError as exc:
-        logger.warning('GLM network error: %s', exc)
-        raise LlmClientError('GLM API 网络不可达') from exc
+    """执行一次非流式请求并返回 JSON；遇到限流/临时故障自动退避重试。"""
+    attempts = _retry_times() + 1
+    raw = ''
+    for attempt in range(attempts):
+        req = _build_request(path, payload, timeout)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode('utf-8')
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code in RETRYABLE_STATUS and attempt + 1 < attempts:
+                delay = _retry_delay(attempt)
+                logger.warning('GLM HTTP %s，%.1fs 后重试（%d/%d）', exc.code, delay, attempt + 1, attempts - 1)
+                time.sleep(delay)
+                continue
+            _raise_http_error(exc)
+        except urllib.error.URLError as exc:
+            if attempt + 1 < attempts:
+                delay = _retry_delay(attempt)
+                logger.warning('GLM 网络异常，%.1fs 后重试: %s', delay, exc)
+                time.sleep(delay)
+                continue
+            logger.warning('GLM network error: %s', exc)
+            raise LlmClientError('GLM API 网络不可达') from exc
 
     try:
         return json.loads(raw)
@@ -190,13 +217,32 @@ def stream_chat_completion(
         payload['tool_choice'] = tool_choice or 'auto'
 
     req = _build_request('/chat/completions', payload, timeout_sec or _default_timeout())
-    try:
-        resp = urllib.request.urlopen(req, timeout=timeout_sec or _default_timeout())
-    except urllib.error.HTTPError as exc:
-        _raise_http_error(exc)
-    except urllib.error.URLError as exc:
-        logger.warning('GLM stream network error: %s', exc)
-        raise LlmClientError('GLM API 网络不可达') from exc
+    resp = None
+    attempts = _retry_times() + 1
+    for attempt in range(attempts):
+        try:
+            resp = urllib.request.urlopen(req, timeout=timeout_sec or _default_timeout())
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code in RETRYABLE_STATUS and attempt + 1 < attempts:
+                delay = _retry_delay(attempt)
+                logger.warning('GLM 流式 HTTP %s，%.1fs 后重试（%d/%d）', exc.code, delay, attempt + 1, attempts - 1)
+                time.sleep(delay)
+                req = _build_request('/chat/completions', payload, timeout_sec or _default_timeout())
+                continue
+            _raise_http_error(exc)
+        except urllib.error.URLError as exc:
+            if attempt + 1 < attempts:
+                delay = _retry_delay(attempt)
+                logger.warning('GLM 流式网络异常，%.1fs 后重试: %s', delay, exc)
+                time.sleep(delay)
+                req = _build_request('/chat/completions', payload, timeout_sec or _default_timeout())
+                continue
+            logger.warning('GLM stream network error: %s', exc)
+            raise LlmClientError('GLM API 网络不可达') from exc
+
+    if resp is None:
+        raise LlmClientError('GLM API 请求失败')
 
     with resp:
         for raw_line in resp:

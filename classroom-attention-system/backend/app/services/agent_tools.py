@@ -21,8 +21,41 @@ VALID_SUGGESTION_TYPES = frozenset({
 VALID_PRIORITIES = frozenset({'P0', 'P1', 'P2', 'P3'})
 
 
+def reference_now() -> datetime:
+    """AI 助教的参照时间；配置 AGENT_REFERENCE_NOW 时以其为准（用于回看历史数据）。"""
+    raw = str(getattr(Config, 'AGENT_REFERENCE_NOW', '') or '').strip()
+    if raw:
+        for fmt in ('%Y-%m-%d %H:%M:%S', '%Y-%m-%d'):
+            try:
+                return datetime.strptime(raw, fmt)
+            except ValueError:
+                continue
+    return datetime.now()
+
+
+def _agent_now_sql() -> str:
+    """SQL 中表示“当前时间”的表达式，回看模式下固定到参照时间。"""
+    raw = str(getattr(Config, 'AGENT_REFERENCE_NOW', '') or '').strip()
+    if not raw:
+        return 'GETDATE()'
+    return "CAST('%s' AS datetime2)" % reference_now().strftime('%Y-%m-%d %H:%M:%S')
+
+
 def _now() -> str:
-    return datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    return reference_now().strftime('%Y-%m-%d %H:%M:%S')
+
+
+def _realtime_anchor(classroom_id: int) -> Optional[datetime]:
+    """回看模式下的实时取数基准：用该班级最后一条采样时间，避免窗口内没有数据。"""
+    raw = str(getattr(Config, 'AGENT_REFERENCE_NOW', '') or '').strip()
+    if not raw:
+        return None
+    row = execute_one(
+        'SELECT MAX(timestamp) AS last_ts FROM AttentionData WHERE classroom_id = ?',
+        (classroom_id,),
+    ) or {}
+    last_ts = row.get('last_ts')
+    return last_ts if isinstance(last_ts, datetime) else reference_now()
 
 
 def _ok(summary: str, data: Dict[str, Any], evidence: List[str]) -> Dict[str, Any]:
@@ -106,7 +139,9 @@ def _tool_classroom_overview(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[
     )
     from app.services.attention_scoring import finalize_attention
 
-    rows = _fetch_realtime_roster_snapshot(int(classroom['id']), minutes) or []
+    rows = _fetch_realtime_roster_snapshot(
+        int(classroom['id']), minutes, _realtime_anchor(int(classroom['id']))
+    ) or []
     records: List[Dict[str, Any]] = []
     for row in rows:
         online = row.get('recorded_at') is not None
@@ -183,14 +218,14 @@ def _tool_student_detail(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[str,
     days = _clamp(_as_int(args.get('days'), 7) or 7, 1, 30)
     student_id = int(student['id'])
     stats = execute_one(
-        """SELECT COUNT(*) AS record_count,
+        f"""SELECT COUNT(*) AS record_count,
                   AVG(attention_score) AS avg_score,
                   SUM(CASE WHEN attention_level = 'high' THEN 1 ELSE 0 END) AS high_count,
                   SUM(CASE WHEN attention_level = 'medium' THEN 1 ELSE 0 END) AS medium_count,
                   SUM(CASE WHEN attention_level = 'low' THEN 1 ELSE 0 END) AS low_count
            FROM AttentionData
            WHERE classroom_id = ? AND student_id = ?
-             AND timestamp >= DATEADD(day, -?, GETDATE())""",
+             AND timestamp >= DATEADD(day, -?, {_agent_now_sql()})""",
         (int(classroom['id']), student_id, days),
     ) or {}
     record_count = int(stats.get('record_count') or 0)
@@ -213,10 +248,10 @@ def _tool_student_detail(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[str,
     avg_score = round(float(stats.get('avg_score') or 0), 2)
 
     distribution = execute_query(
-        """SELECT expression_type, posture_type, COUNT(*) AS cnt
+        f"""SELECT expression_type, posture_type, COUNT(*) AS cnt
            FROM AttentionData
            WHERE classroom_id = ? AND student_id = ?
-             AND timestamp >= DATEADD(day, -?, GETDATE())
+             AND timestamp >= DATEADD(day, -?, {_agent_now_sql()})
            GROUP BY expression_type, posture_type
            ORDER BY cnt DESC""",
         (int(classroom['id']), student_id, days),
@@ -278,11 +313,11 @@ def _tool_session_summary(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[str
 
     days = _clamp(_as_int(args.get('days'), 7) or 7, 1, 60)
     rows = execute_query(
-        """SELECT TOP 5 session_id, start_time, end_time, status,
+        f"""SELECT TOP 5 session_id, start_time, end_time, status,
                   total_records, avg_attention_score,
                   high_attention_rate, medium_attention_rate, low_attention_rate
            FROM ClassSessions
-           WHERE classroom_id = ? AND start_time >= DATEADD(day, -?, GETDATE())
+           WHERE classroom_id = ? AND start_time >= DATEADD(day, -?, {_agent_now_sql()})
            ORDER BY start_time DESC""",
         (int(classroom['id']), days),
     ) or []
@@ -328,14 +363,14 @@ def _tool_class_rankings(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[str,
 
     days = _clamp(_as_int(args.get('days'), 7) or 7, 1, 60)
     rows = execute_query(
-        """SELECT TOP 10 s.student_number, s.real_name,
+        f"""SELECT TOP 10 s.student_number, s.real_name,
                   AVG(ad.attention_score) AS avg_score,
                   COUNT(*) AS sample_count,
                   SUM(CASE WHEN ad.attention_level = 'low' THEN 1 ELSE 0 END) AS low_count
            FROM AttentionData ad
            JOIN Students s ON s.id = ad.student_id
            WHERE ad.classroom_id = ?
-             AND ad.timestamp >= DATEADD(day, -?, GETDATE())
+             AND ad.timestamp >= DATEADD(day, -?, {_agent_now_sql()})
            GROUP BY s.student_number, s.real_name
            ORDER BY avg_score DESC""",
         (int(classroom['id']), days),
@@ -395,7 +430,7 @@ def _tool_attention_trends(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[st
                    SUM(CASE WHEN attention_level = 'low' THEN 1 ELSE 0 END) AS low_count
             FROM AttentionData
             WHERE classroom_id = ?{student_filter}
-              AND timestamp >= DATEADD(day, -?, GETDATE())
+              AND timestamp >= DATEADD(day, -?, {_agent_now_sql()})
             GROUP BY CONVERT(date, timestamp)
             ORDER BY day""",
         tuple(trend_params),
@@ -418,7 +453,7 @@ def _tool_attention_trends(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[st
                    AVG(attention_score) AS avg_score
             FROM AttentionData
             WHERE classroom_id = ?{student_filter}
-              AND timestamp >= DATEADD(day, -?, GETDATE())
+              AND timestamp >= DATEADD(day, -?, {_agent_now_sql()})
             GROUP BY DATEPART(hour, timestamp)
             ORDER BY hour""",
         tuple(trend_params),

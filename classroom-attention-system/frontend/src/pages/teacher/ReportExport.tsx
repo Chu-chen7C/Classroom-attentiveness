@@ -55,7 +55,7 @@ const ReportExport = () => {
   const [isComplete, setIsComplete] = useState(false);
   const [classrooms, setClassrooms] = useState<Classroom[]>([]);
   const [reportBlob, setReportBlob] = useState<Blob | null>(null);
-  const [reportFilename, setReportFilename] = useState('课堂优化报告.csv');
+  const [reportFilename, setReportFilename] = useState('课堂优化报告.xlsx');
 
   useEffect(() => {
     const loadClassrooms = async () => {
@@ -133,7 +133,7 @@ const ReportExport = () => {
         throw new Error('报告内容为空');
       }
 
-      let filename = `课堂优化报告_${selectedClass}.csv`;
+      let filename = `课堂优化报告_${selectedClass}.xlsx`;
       const disposition = resp.headers.get('Content-Disposition');
       if (disposition) {
         const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
@@ -272,7 +272,7 @@ const ReportExport = () => {
             <Result
               status="success"
               title="报告生成成功！"
-              subTitle="CSV 报告已就绪，可直接下载"
+              subTitle="Excel 报告已就绪，含可视化图表，可直接下载"
               extra={[
                 <Button
                   key="download"

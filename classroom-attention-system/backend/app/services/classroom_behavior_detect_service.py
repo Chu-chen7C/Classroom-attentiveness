@@ -227,10 +227,15 @@ def match_detections_to_person(
 
     min_iou = float(getattr(Config, 'BEHAVIOR_DET_PERSON_MATCH_MIN_IOU', 0.08))
     conf_thr = float(getattr(Config, 'BEHAVIOR_DET_CONF', 0.35))
+    bow_head_conf_thr = float(getattr(Config, 'BEHAVIOR_DET_BOW_HEAD_CONF', 0.5))
 
     matched: List[Dict[str, Any]] = []
     for det in detections:
-        if float(det.get('confidence', 0)) < conf_thr:
+        slug = str(det.get('class', '')).lower()
+        det_conf = float(det.get('confidence', 0))
+        # 低头类误报率高，需更高置信度才采信；其余类别沿用通用阈值
+        min_conf = bow_head_conf_thr if slug == 'bow_head' else conf_thr
+        if det_conf < min_conf:
             continue
         db = det.get('bbox')
         if not db or len(db) < 4:
@@ -240,7 +245,6 @@ def match_detections_to_person(
         center_ok = _center_in_box(db, person_bbox)
         if overlap < min_iou and not center_ok:
             continue
-        slug = str(det.get('class', '')).lower()
         matched.append(det)
         for flag_key in CLASS_TO_FLAGS.get(slug, []):
             flags[flag_key] = True

@@ -20,6 +20,7 @@ from app.paths import resolve_under_backend
 from app.services.agent_tools import (
     execute_tool,
     get_tool_schemas,
+    reference_now,
     serialize_tool_result,
 )
 from app.services.llm_client import (
@@ -58,7 +59,7 @@ def _max_steps() -> int:
 
 def _system_prompt(classroom_id: Optional[int]) -> str:
     """构建系统提示，明确工具使用、证据与安全边界。"""
-    today = datetime.now().strftime('%Y-%m-%d')
+    today = reference_now().strftime('%Y-%m-%d')
     context_hint = (
         f'\n当前页面选中的班级 ID 为 {classroom_id}，若问题未明确班级，优先使用该班级。'
         if classroom_id else ''

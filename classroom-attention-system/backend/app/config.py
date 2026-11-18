@@ -155,6 +155,8 @@ class Config:
     # 默认使用免费可用的 glm-4.5-flash，避免 AIR 模型余额不足时 Agent 不可用
     AGENT_MODEL = os.getenv('AGENT_MODEL', 'glm-4.5-flash')
     AGENT_MAX_STEPS = int(os.getenv('AGENT_MAX_STEPS', '4'))
+    # AI 助教参照时间：非空时（如 2026-10-30 23:59:59）助教的“今天”与“最近 N 天”都以此为基准
+    AGENT_REFERENCE_NOW = os.getenv('AGENT_REFERENCE_NOW', '').strip()
     AGENT_TIMEOUT_SEC = int(os.getenv('AGENT_TIMEOUT_SEC', '90'))
     AGENT_MAX_HISTORY = int(os.getenv('AGENT_MAX_HISTORY', '6'))
     AGENT_AUDIT_LOG = os.getenv('AGENT_AUDIT_LOG', 'logs/agent_audit.jsonl')
@@ -294,6 +296,8 @@ class Config:
     BEHAVIOR_DET_IMGSZ = int(os.getenv('BEHAVIOR_DET_IMGSZ', '960'))
     BEHAVIOR_DET_IMGSZ_HIGH_LOAD = int(os.getenv('BEHAVIOR_DET_IMGSZ_HIGH_LOAD', '640'))
     BEHAVIOR_DET_CONF = float(os.getenv('BEHAVIOR_DET_CONF', '0.35'))
+    # 低头类专项阈值：v4 模型 bow_head 精确率仅约 0.29，单独抬阈值抑制误报（抬头类仍用 BEHAVIOR_DET_CONF）
+    BEHAVIOR_DET_BOW_HEAD_CONF = float(os.getenv('BEHAVIOR_DET_BOW_HEAD_CONF', '0.5'))
     BEHAVIOR_DET_IOU = float(os.getenv('BEHAVIOR_DET_IOU', '0.45'))
     BEHAVIOR_DET_PERSON_MATCH_MIN_IOU = float(os.getenv('BEHAVIOR_DET_PERSON_MATCH_MIN_IOU', '0.14'))
     BEHAVIOR_DET_PEN_BOOK_WRITING_BOOST = float(os.getenv('BEHAVIOR_DET_PEN_BOOK_WRITING_BOOST', '0.22'))

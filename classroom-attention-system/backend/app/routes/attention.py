@@ -182,11 +182,22 @@ def _expression_display(expr: str) -> str:
     return 'head_down' if key in ('head_down', 'eyes_closed', 'eyes_partial') else 'forward'
 
 
-def _fetch_realtime_roster_snapshot(classroom_id: int, window_minutes: int):
+def _fetch_realtime_roster_snapshot(classroom_id: int, window_minutes: int, anchor_time=None):
     """
     以「已录入人脸」学生为基准，合并 BehaviorDetail（UTC）与 AttentionData（本地时间）最新记录。
     BehaviorDetail.recorded_at 使用 SYSUTCDATETIME，必须用 SYSUTCDATETIME 做时间窗比较。
+    anchor_time 非空时以该时间（本地时间）作为「现在」，用于历史回看场景。
     """
+    if anchor_time is None:
+        bd_now, ad_now = 'SYSUTCDATETIME()', 'GETDATE()'
+        params = (classroom_id, classroom_id, window_minutes, classroom_id, window_minutes)
+    else:
+        utc_offset = datetime.now() - datetime.utcnow()
+        bd_now, ad_now = '?', '?'
+        params = (
+            classroom_id, classroom_id, window_minutes, anchor_time - utc_offset,
+            classroom_id, window_minutes, anchor_time,
+        )
     return execute_query(
         """WITH enrolled AS (
                SELECT s.id, s.student_number, s.real_name
@@ -208,7 +219,7 @@ def _fetch_realtime_roster_snapshot(classroom_id: int, window_minutes: int):
                FROM BehaviorDetail bd
                WHERE bd.classroom_id = ?
                  AND bd.student_id IS NOT NULL
-                 AND bd.recorded_at > DATEADD(minute, -?, SYSUTCDATETIME())
+                 AND bd.recorded_at > DATEADD(minute, -?, %s)
            ),
            latest_ad AS (
                SELECT ad.student_id,
@@ -224,7 +235,7 @@ def _fetch_realtime_roster_snapshot(classroom_id: int, window_minutes: int):
                FROM AttentionData ad
                WHERE ad.classroom_id = ?
                  AND ad.student_id IS NOT NULL
-                 AND ad.timestamp > DATEADD(minute, -?, GETDATE())
+                 AND ad.timestamp > DATEADD(minute, -?, %s)
            )
            SELECT e.id AS student_pk,
                   e.student_number,
@@ -239,8 +250,8 @@ def _fetch_realtime_roster_snapshot(classroom_id: int, window_minutes: int):
            FROM enrolled e
            LEFT JOIN latest_bd b ON b.student_id = e.id AND b.rn = 1
            LEFT JOIN latest_ad a ON a.student_id = e.id AND a.rn = 1
-           ORDER BY e.student_number""",
-        (classroom_id, classroom_id, window_minutes, classroom_id, window_minutes),
+           ORDER BY e.student_number""" % (bd_now, ad_now),
+        params,
     )
 
 
@@ -680,17 +691,19 @@ def review_history(classroom_id):
         students_data = execute_query(
             f"""SELECT s.student_number, s.real_name,
                       AVG(ad.attention_score) AS avg_score,
-                      COUNT(*) AS record_count,
+                      COUNT(ad.id) AS record_count,
                       {sql_count_high('ad.attention_score')} AS high_count,
                       {sql_count_medium('ad.attention_score')} AS medium_count,
                       {sql_count_low('ad.attention_score')} AS low_count
-               FROM AttentionData ad
-               JOIN Students s ON s.id = ad.student_id
-               WHERE ad.classroom_id = ?
-                 AND {scope_ad}
+               FROM Students s
+               LEFT JOIN AttentionData ad
+                      ON ad.student_id = s.id
+                     AND ad.classroom_id = ?
+                     AND {scope_ad}
+               WHERE s.classroom_id = ?
                GROUP BY s.student_number, s.real_name
                ORDER BY avg_score DESC""",
-            (classroom_id, *sess_params),
+            (classroom_id, *sess_params, classroom_id),
         )
 
         timeline_raw = execute_query(

@@ -1,9 +1,8 @@
 from flask import Blueprint, request, jsonify, g, send_file
-from datetime import datetime
-from io import StringIO, BytesIO
-import csv
+from io import BytesIO
 from app.database import execute_query, execute_one, execute_insert, execute_update
 from app.utils.auth import token_required, teacher_required
+from app.utils.report_export import build_classroom_report_xlsx
 
 classroom_bp = Blueprint('classroom', __name__)
 
@@ -243,7 +242,10 @@ def export_classroom_report(classroom_id):
     students = execute_query(
         f"""SELECT s.student_number, s.real_name,
                   AVG(ad.attention_score) AS avg_score,
-                  COUNT(ad.id) AS record_count
+                  COUNT(ad.id) AS record_count,
+                  {sql_count_high('ad.attention_score')} AS high_count,
+                  {sql_count_medium('ad.attention_score')} AS medium_count,
+                  {sql_count_low('ad.attention_score')} AS low_count
            FROM Students s
            LEFT JOIN AttentionData ad ON ad.student_id = s.id
                  AND ad.classroom_id = ? {date_filter_sql}
@@ -253,39 +255,19 @@ def export_classroom_report(classroom_id):
         tuple([classroom_id, *date_filter_params, classroom_id])
     )
 
-    csv_buffer = StringIO()
-    writer = csv.writer(csv_buffer)
-    writer.writerow(['课堂优化报告'])
-    writer.writerow(['班级名称', classroom['name']])
-    writer.writerow(['导出时间', datetime.now().strftime('%Y-%m-%d %H:%M:%S')])
-    writer.writerow(['时间范围', f"{start_date or '全部'} ~ {end_date or '全部'}"])
-    writer.writerow([])
-    writer.writerow(['核心统计'])
-    total_records = summary['total_records'] or 0
-    writer.writerow(['总记录数', total_records])
-    writer.writerow(['平均专注度', round(float(summary['avg_score']), 2) if summary and summary['avg_score'] else 0])
-    writer.writerow(['高专注人数', summary['high_count'] or 0])
-    writer.writerow(['中专注人数', summary['medium_count'] or 0])
-    writer.writerow(['低专注人数', summary['low_count'] or 0])
-    writer.writerow([])
-    writer.writerow(['学生明细'])
-    writer.writerow(['学号', '姓名', '平均专注度', '记录数'])
-    for stu in students:
-        writer.writerow([
-            stu['student_number'],
-            stu['real_name'],
-            round(float(stu['avg_score']), 2) if stu['avg_score'] else 0,
-            stu['record_count'],
-        ])
-
-    content = csv_buffer.getvalue().encode('utf-8-sig')
+    content, filename = build_classroom_report_xlsx(
+        classroom_name=classroom['name'],
+        summary=summary,
+        students=students,
+        start_date=start_date,
+        end_date=end_date,
+    )
     file_buffer = BytesIO(content)
     file_buffer.seek(0)
-    filename = f"课堂优化报告_{classroom_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
 
     return send_file(
         file_buffer,
-        mimetype='text/csv',
+        mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         as_attachment=True,
         download_name=filename
     )

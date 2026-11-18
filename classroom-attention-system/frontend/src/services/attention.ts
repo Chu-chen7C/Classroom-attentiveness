@@ -40,6 +40,7 @@ export interface SessionData {
     highRate: number
     mediumRate: number
     lowRate: number
+    windowSeconds?: number
     students: Array<{
         student_number: string
         real_name: string

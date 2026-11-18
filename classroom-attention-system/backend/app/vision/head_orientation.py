@@ -53,7 +53,13 @@ def infer_head_down_from_face_geometry(
     if pitch_adj is not None and pitch_adj >= pitch_down - 4.0 and aspect_ratio is not None and aspect_ratio >= aspect_min:
         return True
 
-    if face_rel_y_in_person is not None and face_rel_y_in_person >= rel_soft - 0.08:
+    # 人脸偏下需与「脸框变宽」共同成立：仅凭位置比例在近景/半身框下会大量误判低头
+    if (
+        face_rel_y_in_person is not None
+        and face_rel_y_in_person >= rel_soft - 0.08
+        and aspect_ratio is not None
+        and aspect_ratio >= aspect_min
+    ):
         return True
 
     if aspect_ratio is not None and aspect_ratio >= box_aspect_min:

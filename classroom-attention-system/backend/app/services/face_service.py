@@ -3079,7 +3079,18 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
                 if side:
                     state = side
                     tr_behavior['state_locked'] = side
-            elif behavior_cls == '低头不看黑板' or geo_head_down or state == 'head_down':
+            elif (
+                geo_head_down
+                or state == 'head_down'
+                or (
+                    behavior_cls == '低头不看黑板'
+                    and (
+                        bool(det_flags.get('headDownDetect'))
+                        or bool(head_down_evidence)
+                        or bool(pose_flags.get('poseReliable'))
+                    )
+                )
+            ):
                 state = 'head_down'
                 tr_behavior['state_locked'] = 'head_down'
                 head_orientation = '低头'

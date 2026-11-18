@@ -45,6 +45,7 @@ const TOOL_LABELS: Record<string, string> = {
   student_detail: '学生详情',
   session_summary: '课堂会话',
   class_rankings: '专注排行',
+  attention_trends: '专注趋势',
   search_strategies: '策略检索',
   create_intervention: '创建干预建议',
 };
@@ -61,6 +62,7 @@ interface ChatMessage {
   role: 'user' | 'assistant'
   content: string
   streaming?: boolean
+  stage?: string
   warning?: string
   error?: string
   source?: string
@@ -163,21 +165,40 @@ const AgentAssistant = () => {
         { message: question, classroomId, history },
         (event) => {
           if (event.type === 'delta') {
-            updateAssistant(assistantId, (m) => ({ ...m, content: m.content + event.content }));
+            updateAssistant(assistantId, (m) => ({
+              ...m,
+              content: m.content + event.content,
+              stage: '正在生成回答...',
+            }));
           } else if (event.type === 'step') {
             // 新一轮工具调用开始：清空上一轮的中间输出，气泡中只保留最终回答
-            updateAssistant(assistantId, (m) => ({ ...m, content: '' }));
+            updateAssistant(assistantId, (m) => ({
+              ...m,
+              content: '',
+              stage: `正在分析（第 ${event.step} 步）...`,
+            }));
+          } else if (event.type === 'tool_call') {
+            updateAssistant(assistantId, (m) => ({
+              ...m,
+              stage: `正在查询：${toolLabel(event.name)}`,
+            }));
+          } else if (event.type === 'tool_result') {
+            updateAssistant(assistantId, (m) => ({
+              ...m,
+              stage: `已获取：${toolLabel(event.tool)}`,
+            }));
           } else if (event.type === 'done') {
             settled = true;
             updateAssistant(assistantId, (m) => ({
               ...m,
               streaming: false,
+              stage: undefined,
               warning: event.warning,
               source: event.source,
               content: event.answer || m.content || '（模型未返回文本内容，请重试）',
             }));
           } else if (event.type === 'error') {
-            updateAssistant(assistantId, (m) => ({ ...m, error: event.message }));
+            updateAssistant(assistantId, (m) => ({ ...m, error: event.message, stage: undefined }));
           }
         },
         controller.signal,
@@ -364,7 +385,7 @@ const AgentAssistant = () => {
                           {msg.streaming ? (
                             <Space size={6} style={{ marginTop: 8, color: '#64748b', fontSize: 12 }}>
                               <Spin size="small" />
-                              <span>正在分析课堂数据...</span>
+                              <span>{msg.stage || '正在分析课堂数据...'}</span>
                             </Space>
                           ) : null}
                           {msg.error ? (
