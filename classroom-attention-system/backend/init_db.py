@@ -86,8 +86,8 @@ TABLE_DEFS = {
                 seat_row INT,
                 seat_col INT,
                 face_registered BIT DEFAULT 0,
+                -- 学生面部数据仅保存特征值，不保存原始图像
                 face_features VARBINARY(MAX),
-                face_image_path NVARCHAR(500),
                 join_time DATETIME2 DEFAULT GETDATE(),
                 created_at DATETIME2 DEFAULT GETDATE(),
                 updated_at DATETIME2 DEFAULT GETDATE(),
@@ -214,7 +214,7 @@ try:
     c.execute("""
         IF NOT EXISTS (SELECT * FROM Users WHERE username = 'admin')
         INSERT INTO Users (username, password_hash, real_name, role, email)
-        VALUES ('admin', 'e10adc3949ba59abbe56e057f20f883e', '管理员', 'teacher', 'admin@classroom.edu')
+        VALUES ('admin', '$2b$12$WoNYCqro7xjzIpke0InGzek4M4TFJR8p4l3SsYqcTijw.FaRWXOMy', '管理员', 'teacher', 'admin@classroom.edu')
     """)
     db_conn.commit()
     print("  [OK] 管理员账号 admin/123456 已就绪")

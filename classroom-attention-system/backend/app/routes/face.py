@@ -218,30 +218,6 @@ def monitoring_analyze():
         return jsonify(result)
 
     except Exception as e:
-        # #region agent log
-        try:
-            import json as _json
-            import time as _t
-            import app.services.face_service as _fs
-            with open(r'd:\专注度\debug-1f9d0d.log', 'a', encoding='utf-8') as _df:
-                _df.write(_json.dumps({
-                    'sessionId': '1f9d0d',
-                    'location': 'face.py:monitoring_analyze',
-                    'message': 'monitor_analyze_exception',
-                    'data': {
-                        'exc': str(e),
-                        'exc_type': type(e).__name__,
-                        'face_service_file': getattr(_fs, '__file__', None),
-                        'has_correct_fn': 'recognition_threshold_for_dim' in getattr(_fs, '__dict__', {}),
-                        'has_wrong_fn': '_recognition_threshold_for_dim' in getattr(_fs, '__dict__', {}),
-                    },
-                    'timestamp': int(_t.time() * 1000),
-                    'hypothesisId': 'A,D,E',
-                    'runId': 'pre-fix',
-                }, ensure_ascii=False) + '\n')
-        except Exception:
-            pass
-        # #endregion
         logger.error(f"监控分析处理异常: {e}")
         return jsonify({'error': f'监控分析处理失败: {str(e)}', 'code': 500}), 500
     finally:

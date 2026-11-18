@@ -1,4 +1,4 @@
-from flask import Flask, request, jsonify, send_from_directory, g
+from flask import Flask, request, jsonify, g
 from flask_cors import CORS
 from flask_socketio import SocketIO
 import os
@@ -6,7 +6,6 @@ import traceback
 import logging
 
 from app.config import Config
-from app.paths import resolve_under_backend
 from app.database import execute_one
 from app.utils.logging_config import setup_logging, set_request_id, clear_request_id
 
@@ -69,12 +68,6 @@ def create_app(config_name: str = 'development') -> Flask:
         return response
 
     socketio = SocketIO(app, cors_allowed_origins=cors_origins, async_mode='threading')
-
-    # Serve persisted uploads (e.g. enrolled face images) for debugging/admin UI.
-    @app.route('/uploads/<path:filename>')
-    def uploads(filename: str):
-        uploads_dir = resolve_under_backend('uploads')
-        return send_from_directory(uploads_dir, filename)
 
     from app.routes.auth import auth_bp
     from app.routes.classroom import classroom_bp

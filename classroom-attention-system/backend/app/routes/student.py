@@ -5,31 +5,10 @@ import os
 import json
 import cv2
 import numpy as np
-import datetime
 from app.database import execute_query, execute_one, execute_insert, execute_update, transaction
 from app.utils.auth import token_required, teacher_required
-from app.paths import resolve_under_backend
 
 student_bp = Blueprint('student', __name__)
-
-# #region agent log
-def _agent_debug_log(location: str, message: str, data: dict, hypothesis_id: str):
-    import json as _json
-    import time as _time
-    try:
-        payload = {
-            'sessionId': '322159',
-            'location': location,
-            'message': message,
-            'data': data,
-            'hypothesisId': hypothesis_id,
-            'timestamp': int(_time.time() * 1000),
-        }
-        with open(r'd:\专注度\.cursor\debug-322159.log', 'a', encoding='utf-8') as f:
-            f.write(_json.dumps(payload, ensure_ascii=False) + '\n')
-    except Exception:
-        pass
-# #endregion
 
 MAX_ENROLL_INPUT_IMAGES = 12
 MAX_BATCH_IMAGE_FILES = 80
@@ -58,31 +37,6 @@ def _encode_base64_image(image_bgr):
         return None
     b64 = base64.b64encode(buf.tobytes()).decode('utf-8')
     return f"data:image/jpeg;base64,{b64}"
-
-
-def _persist_enroll_face_image(student_id: int, image_b64: str) -> str:
-    """
-    Save one enrollment image to disk and return public path ("/uploads/faces/...jpg").
-    """
-    img = _decode_base64_image(image_b64)
-    if img is None or getattr(img, "size", 0) == 0:
-        raise ValueError("invalid_image_payload")
-
-    # Public URL path stored in DB
-    ts = datetime.datetime.now().strftime('%Y%m%d%H%M%S')
-    rel_url = f"/uploads/faces/{student_id}_{ts}.jpg"
-
-    # Disk path under backend/uploads/faces/
-    disk_dir = resolve_under_backend('uploads', 'faces')
-    os.makedirs(disk_dir, exist_ok=True)
-    disk_path = resolve_under_backend('uploads', 'faces', f"{student_id}_{ts}.jpg")
-
-    ok, buf = cv2.imencode('.jpg', img, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
-    if not ok:
-        raise RuntimeError("encode_failed")
-    with open(disk_path, 'wb') as f:
-        f.write(buf.tobytes())
-    return rel_url
 
 
 def _generate_augmented_images(image_b64: str, max_variants: int = 5):
@@ -360,18 +314,13 @@ def _prepare_face_enrollment(images: list, strict_batch: bool = False):
 
 
 def _persist_face_enrollment(student_id: int, classroom_id: int, prep: dict):
-    """将已通过校验的人脸特征写入数据库。"""
-    try:
-        image_path = _persist_enroll_face_image(int(student_id), prep['source_image_b64'])
-    except Exception:
-        image_path = None
-
+    """将已通过校验的人脸特征写入数据库（仅保存特征值，不保存原始图像）。"""
     with transaction() as cursor:
         cursor.execute(
             """UPDATE Students
-               SET face_registered = 1, face_features = ?, face_image_path = ?, updated_at = GETDATE()
+               SET face_registered = 1, face_features = ?, updated_at = GETDATE()
                WHERE id = ?""",
-            (prep['features_bytes'], image_path, int(student_id)),
+            (prep['features_bytes'], int(student_id)),
         )
     from app.services.monitor.students_cache import invalidate_students_cache
     invalidate_students_cache(classroom_id)
@@ -686,16 +635,11 @@ def import_students_from_images():
                     by_number[sid] = {'id': db_id, 'student_number': sid, 'real_name': name}
                     created_new = True
 
-                try:
-                    image_path = _persist_enroll_face_image(db_id, prep['source_image_b64'])
-                except Exception:
-                    image_path = None
-
                 cursor.execute(
                     """UPDATE Students
-                       SET face_registered = 1, face_features = ?, face_image_path = ?, updated_at = GETDATE()
+                       SET face_registered = 1, face_features = ?, updated_at = GETDATE()
                        WHERE id = ?""",
-                    (prep['features_bytes'], image_path, db_id),
+                    (prep['features_bytes'], db_id),
                 )
 
             if created_new:
@@ -832,15 +776,6 @@ def delete_student(student_id):
     if not student:
         return jsonify({'error': '学生不存在', 'code': 404}), 404
 
-    # #region agent log
-    _agent_debug_log(
-        'student.py:delete_student:entry',
-        'delete student requested',
-        {'studentId': student_id, 'classroomId': student.get('classroom_id')},
-        'H1',
-    )
-    # #endregion
-
     try:
         with transaction() as cursor:
             deleted_counts = _delete_student_related_rows(cursor, student_id)
@@ -850,26 +785,10 @@ def delete_student(student_id):
                 "UPDATE Classrooms SET student_count = GREATEST(student_count - 1, 0) WHERE id = ?",
                 (student['classroom_id'],)
             )
-        # #region agent log
-        _agent_debug_log(
-            'student.py:delete_student:success',
-            'delete student completed',
-            {'studentId': student_id, 'deletedCounts': deleted_counts},
-            'H1',
-        )
-        # #endregion
         from app.services.monitor.students_cache import invalidate_students_cache
         invalidate_students_cache(int(student['classroom_id']))
         return jsonify({'message': '学生已删除'})
     except Exception as e:
-        # #region agent log
-        _agent_debug_log(
-            'student.py:delete_student:error',
-            'delete student failed',
-            {'studentId': student_id, 'error': str(e)},
-            'H1',
-        )
-        # #endregion
         print(f"[DeleteStudent] 事务失败: {e}")
         return jsonify({'error': f'删除学生失败: {str(e)}', 'code': 500}), 500
 
@@ -933,8 +852,7 @@ def delete_face():
 
     execute_update(
         """UPDATE Students
-           SET face_registered = 0, face_features = NULL,
-               face_image_path = NULL, updated_at = GETDATE()
+           SET face_registered = 0, face_features = NULL, updated_at = GETDATE()
            WHERE id = ?""",
         (parsed_student_id,)
     )

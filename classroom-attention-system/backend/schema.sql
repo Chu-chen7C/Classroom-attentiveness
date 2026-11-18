@@ -82,8 +82,8 @@ BEGIN
         seat_row INT,
         seat_col INT,
         face_registered BIT DEFAULT 0,
+        -- 学生面部数据仅保存特征值，不保存原始图像
         face_features VARBINARY(MAX),
-        face_image_path NVARCHAR(500),
         join_time DATETIME2 DEFAULT GETDATE(),
         created_at DATETIME2 DEFAULT GETDATE(),
         updated_at DATETIME2 DEFAULT GETDATE(),

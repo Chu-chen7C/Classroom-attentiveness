@@ -2471,27 +2471,6 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
     """
     _ensure_monitor_session(monitor_session_id)
 
-    # #region agent log
-    try:
-        import json as _json
-        with open(r'd:\专注度\debug-1f9d0d.log', 'a', encoding='utf-8') as _df:
-            _df.write(_json.dumps({
-                'sessionId': '1f9d0d',
-                'location': 'face_service.py:process_frame_for_monitoring:entry',
-                'message': 'monitor_frame_start',
-                'data': {
-                    'module_file': __file__,
-                    'has_recognition_threshold_for_dim': 'recognition_threshold_for_dim' in globals(),
-                    'has_wrong_name': '_recognition_threshold_for_dim' in globals(),
-                },
-                'timestamp': int(time.time() * 1000),
-                'hypothesisId': 'A,C,E',
-                'runId': 'pre-fix',
-            }, ensure_ascii=False) + '\n')
-    except Exception:
-        pass
-    # #endregion
-
     frame_start = time.perf_counter()
 
     process_frame_for_monitoring.last_frame_time = time.perf_counter()
@@ -2691,45 +2670,10 @@ def process_frame_for_monitoring(image_base64, students_data: list = None, monit
     frame_assigned_student_ids = set()
     monitor_match_threshold = None
     if len(known_features_list) > 1:
-        # #region agent log
-        try:
-            import json as _json
-            with open(r'd:\专注度\debug-1f9d0d.log', 'a', encoding='utf-8') as _df:
-                _df.write(_json.dumps({
-                    'sessionId': '1f9d0d',
-                    'location': 'face_service.py:monitor_match_threshold',
-                    'message': 'before_threshold_calc',
-                    'data': {
-                        'known_count': len(known_features_list),
-                        'embedding_dim': Config.FACE_EMBEDDING_DIMENSION,
-                    },
-                    'timestamp': int(time.time() * 1000),
-                    'hypothesisId': 'B,C',
-                    'runId': 'pre-fix',
-                }, ensure_ascii=False) + '\n')
-        except Exception:
-            pass
-        # #endregion
         monitor_match_threshold = min(
             0.58,
             recognition_threshold_for_dim(Config.FACE_EMBEDDING_DIMENSION) + 0.14,
         )
-        # #region agent log
-        try:
-            import json as _json
-            with open(r'd:\专注度\debug-1f9d0d.log', 'a', encoding='utf-8') as _df:
-                _df.write(_json.dumps({
-                    'sessionId': '1f9d0d',
-                    'location': 'face_service.py:monitor_match_threshold',
-                    'message': 'threshold_calc_ok',
-                    'data': {'monitor_match_threshold': monitor_match_threshold},
-                    'timestamp': int(time.time() * 1000),
-                    'hypothesisId': 'B,C',
-                    'runId': 'pre-fix',
-                }, ensure_ascii=False) + '\n')
-        except Exception:
-            pass
-        # #endregion
     
     now_ts = time.perf_counter()
     frame_no = int(getattr(process_frame_for_monitoring, 'frame_no', 0)) + 1

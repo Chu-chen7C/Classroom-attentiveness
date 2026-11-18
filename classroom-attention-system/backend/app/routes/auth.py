@@ -2,51 +2,26 @@ from flask import Blueprint, request, jsonify, make_response, g
 from app.database import execute_query, execute_one, execute_insert, execute_update
 from app.utils.auth import hash_password, verify_password, generate_token, token_required, issue_csrf_token
 import hashlib
-import json
-import time
-import uuid
 from app.config import Config
 
 auth_bp = Blueprint('auth', __name__)
-DEBUG_LOG_PATH = 'D:/专注度/debug-729d2b.log'
 
 
-def _agent_log(hypothesis_id: str, location: str, message: str, data: dict):
-    try:
-        payload = {
-            'sessionId': '729d2b',
-            'runId': 'login-debug-1',
-            'hypothesisId': hypothesis_id,
-            'id': f"log_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}",
-            'location': location,
-            'message': message,
-            'data': data,
-            'timestamp': int(time.time() * 1000),
-        }
-        with open(DEBUG_LOG_PATH, 'a', encoding='utf-8') as f:
-            f.write(json.dumps(payload, ensure_ascii=False) + '\n')
-    except Exception:
-        pass
+def _check_password(password: str, stored_hash: str):
+    """校验密码，返回 (是否匹配, 是否为旧式弱哈希)。
 
-
-def _check_password(password: str, stored_hash: str) -> bool:
+    新密码使用 bcrypt 存储；检测到非 bcrypt 的旧式哈希（如 SHA-256）时，
+    即使匹配成功也需强制用户修改密码。
+    """
     if stored_hash.startswith('$2b$') or stored_hash.startswith('$2a$'):
-        return verify_password(password, stored_hash)
+        return verify_password(password, stored_hash), False
     sha256_hash = hashlib.sha256(password.encode('utf-8')).hexdigest()
-    return sha256_hash == stored_hash
+    return sha256_hash == stored_hash, True
 
 
 @auth_bp.route('/login', methods=['POST'])
 def login():
     data = request.get_json(force=True)
-    # #region agent log
-    _agent_log('H3', 'auth.py:login:start', 'login endpoint called', {
-        'contentType': request.content_type,
-        'hasDataDict': isinstance(data, dict),
-        'hasUsername': bool((data or {}).get('username')) if isinstance(data, dict) else False,
-        'passwordLength': len((data or {}).get('password', '')) if isinstance(data, dict) and isinstance((data or {}).get('password', ''), str) else 0,
-    })
-    # #endregion
 
     if not isinstance(data, dict):
         return jsonify({'error': '无效的请求数据', 'code': 400}), 400
@@ -61,28 +36,28 @@ def login():
         "SELECT id, username, real_name, role, password_hash FROM Users WHERE username = ?",
         (username,)
     )
-    # #region agent log
-    _agent_log('H4', 'auth.py:login:userQuery', 'user query completed', {
-        'usernameLength': len(username),
-        'userFound': bool(user),
-    })
-    # #endregion
 
     if not user:
         return jsonify({'error': '用户名或密码错误', 'code': 401}), 401
 
-    # 测试密码验证
-    password_check_result = _check_password(password, user['password_hash'])
-    # #region agent log
-    _agent_log('H4', 'auth.py:login:passwordCheck', 'password check completed', {
-        'userFound': True,
-        'passwordMatch': bool(password_check_result),
-        'userRole': user.get('role'),
-    })
-    # #endregion
+    password_matched, is_legacy_hash = _check_password(password, user['password_hash'])
 
-    if not password_check_result:
+    if not password_matched:
         return jsonify({'error': '用户名或密码错误', 'code': 401}), 401
+
+    if is_legacy_hash:
+        # 旧式弱哈希：强制修改密码，不发放访问令牌
+        return jsonify({
+            'message': '检测到旧版密码存储格式，为保障账户安全请修改密码',
+            'code': 403,
+            'forcePasswordChange': True,
+            'user': {
+                'id': str(user['id']),
+                'username': user['username'],
+                'realName': user['real_name'],
+                'role': user['role']
+            }
+        }), 403
 
     token = generate_token(user['id'], user['username'], user['role'])
     csrf_token = issue_csrf_token()
@@ -128,15 +103,45 @@ def login():
         path=cookie_path,
         max_age=max_age,
     )
-    # #region agent log
-    _agent_log('H5', 'auth.py:login:success', 'login response ready', {
-        'userId': str(user['id']),
-        'role': user['role'],
-        'cookieSecure': secure,
-        'cookieSameSite': same_site,
-    })
-    # #endregion
     return resp
+
+
+@auth_bp.route('/change-password', methods=['POST'])
+def change_password():
+    """修改密码（用于强制改密与主动修改）。
+
+    不依赖登录态：旧密码本身即是凭证，校验通过后以 bcrypt 更新密码哈希。
+    """
+    data = request.get_json(force=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': '无效的请求数据', 'code': 400}), 400
+
+    username = (data.get('username') or '').strip()
+    old_password = data.get('old_password') or ''
+    new_password = data.get('new_password') or ''
+
+    if not username or not old_password or not new_password:
+        return jsonify({'error': '用户名、旧密码和新密码不能为空', 'code': 400}), 400
+
+    if len(new_password) < 6:
+        return jsonify({'error': '新密码长度不能少于 6 位', 'code': 400}), 400
+
+    user = execute_one(
+        "SELECT id, password_hash FROM Users WHERE username = ?",
+        (username,)
+    )
+    if not user:
+        return jsonify({'error': '用户名或密码错误', 'code': 401}), 401
+
+    old_matched, _ = _check_password(old_password, user['password_hash'])
+    if not old_matched:
+        return jsonify({'error': '旧密码不正确', 'code': 401}), 401
+
+    execute_update(
+        "UPDATE Users SET password_hash = ? WHERE id = ?",
+        (hash_password(new_password), user['id'])
+    )
+    return jsonify({'message': '密码修改成功，请重新登录'})
 
 
 @auth_bp.route('/register', methods=['POST'])
