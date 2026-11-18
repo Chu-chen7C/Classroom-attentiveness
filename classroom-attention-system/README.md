@@ -2,6 +2,11 @@
 
 基于人脸识别和姿态检测的课堂学生专注度实时分析系统。
 
+## 项目仓库
+
+- Gitee（传智杯版）：https://gitee.com/tianyou_y/Classroom-attentiveness-zhuanzhibei
+- Gitee（原仓库）：https://gitee.com/tianyou_y/Classroom-attentiveness
+
 ## 项目简介
 
 本系统通过摄像头实时捕捉课堂画面，利用 AI 人脸识别和姿态检测技术，分析每位学生的专注度状态（高/中/低），并提供详细的数据统计和报表功能。
