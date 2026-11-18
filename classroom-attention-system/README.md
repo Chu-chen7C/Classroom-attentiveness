@@ -4,8 +4,7 @@
 
 ## 项目仓库
 
-- Gitee（传智杯版）：https://gitee.com/tianyou_y/Classroom-attentiveness-zhuanzhibei
-- Gitee（原仓库）：https://gitee.com/tianyou_y/Classroom-attentiveness
+- Gitee：https://gitee.com/tianyou_y/Classroom-attentiveness-zhuanzhibei
 
 ## 项目简介
 
@@ -80,8 +79,8 @@ classroom-attention-system/
 ### 1. 克隆项目
 
 ```bash
-git clone https://gitee.com/tianyou_y/Classroom-attentiveness.git
-cd Classroom-attentiveness/classroom-attention-system
+git clone https://gitee.com/tianyou_y/Classroom-attentiveness-zhuanzhibei.git
+cd Classroom-attentiveness-zhuanzhibei/classroom-attention-system
 ```
 
 ### 2. 后端设置
