@@ -46,18 +46,11 @@ def login():
         return jsonify({'error': '用户名或密码错误', 'code': 401}), 401
 
     if is_legacy_hash:
-        # 旧式弱哈希：强制修改密码，不发放访问令牌
-        return jsonify({
-            'message': '检测到旧版密码存储格式，为保障账户安全请修改密码',
-            'code': 403,
-            'forcePasswordChange': True,
-            'user': {
-                'id': str(user['id']),
-                'username': user['username'],
-                'realName': user['real_name'],
-                'role': user['role']
-            }
-        }), 403
+        # 旧式弱哈希：登录成功后透明升级为 bcrypt，消除弱哈希存储
+        execute_update(
+            "UPDATE Users SET password_hash = ? WHERE id = ?",
+            (hash_password(password), user['id'])
+        )
 
     token = generate_token(user['id'], user['username'], user['role'])
     csrf_token = issue_csrf_token()
