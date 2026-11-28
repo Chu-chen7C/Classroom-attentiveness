@@ -35,6 +35,10 @@ instance/
 *.prototxt
 *.weights
 
+# 例外：随仓库交付的自训练权重（约 8 MB），保证 clone 后开箱即用
+!backend/models/attention_cls_best.pt
+!backend/models/behavior_det_best.pt
+
 # IDE
 .idea/
 .vscode/

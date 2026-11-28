@@ -63,6 +63,12 @@ def _discover_model_path() -> Optional[Path]:
             return p.resolve()
 
     root = Path(backend_dir())
+
+    # 交付用固定权重：随仓库/交付包分发，避免「按修改时间取最新」选到劣质模型
+    pinned = root / 'models' / 'behavior_det_best.pt'
+    if pinned.is_file():
+        return pinned.resolve()
+
     candidates: List[Path] = []
     for base in (
         root / 'runs' / 'detect' / 'classroom_behavior',
@@ -77,6 +83,10 @@ def _discover_model_path() -> Optional[Path]:
     if not candidates:
         return None
     candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    logger.warning(
+        '[BehaviorDet] 未找到固定权重 models/behavior_det_best.pt，'
+        '回退到按修改时间选择（不保证最优）: %s', candidates[0]
+    )
     return candidates[0].resolve()
 
 

@@ -15,7 +15,7 @@ from app.services.monitor.students_cache import (
     get_cached_students_for_classroom,
     invalidate_students_cache,
 )
-from app.utils.auth import token_required
+from app.utils.auth import token_required, teacher_required
 from app.config import Config
 import logging
 import time
@@ -50,6 +50,7 @@ def _monitoring_busy_response():
 
 
 @face_bp.route('/detect', methods=['POST'])
+@token_required
 def detect():
     data = request.get_json()
     image_data = data.get('image')
@@ -64,6 +65,7 @@ def detect():
 
 
 @face_bp.route('/extract-features', methods=['POST'])
+@token_required
 def extract_features():
     data = request.get_json()
     image_data = data.get('image')
@@ -82,6 +84,7 @@ def extract_features():
 
 
 @face_bp.route('/recognize', methods=['POST'])
+@token_required
 def recognize():
     data = request.get_json()
     image_data = data.get('image')
@@ -386,6 +389,7 @@ def monitoring_rtsp_stream():
 
 
 @face_bp.route('/compare', methods=['POST'])
+@token_required
 def compare_faces():
     data = request.get_json()
     image1 = data.get('image1')
@@ -414,6 +418,7 @@ def compare_faces():
 
 
 @face_bp.route('/stats', methods=['GET'])
+@token_required
 def get_stats():
     stats = get_performance_stats()
     return jsonify(stats)
@@ -546,11 +551,13 @@ def health_check():
 
 
 @face_bp.route('/calibration', methods=['GET'])
+@token_required
 def get_face_calibration():
     return jsonify({'calibration': get_calibration()})
 
 
 @face_bp.route('/calibration', methods=['POST'])
+@teacher_required
 def set_face_calibration():
     data = request.get_json() or {}
     return jsonify({'calibration': update_calibration(data)})

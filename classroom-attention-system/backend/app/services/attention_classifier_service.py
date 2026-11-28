@@ -53,14 +53,22 @@ _fusion_buffers: Dict[int, Deque[Tuple[float, str, float]]] = {}
 
 
 def _discover_model_path() -> Optional[Path]:
+    root = Path(backend_dir())
+
     explicit = str(getattr(Config, 'ATTENTION_CLS_MODEL_PATH', '') or '').strip()
     if explicit:
         p = Path(explicit)
+        if not p.is_file():
+            p = root / explicit
         if p.is_file():
             return p.resolve()
         logger.warning('[AttentionCls] 配置的模型不存在: %s', explicit)
 
-    root = Path(backend_dir())
+    # 交付用固定权重：随仓库/交付包分发，避免「按修改时间取最新」选到劣质模型
+    pinned = root / 'models' / 'attention_cls_best.pt'
+    if pinned.is_file():
+        return pinned.resolve()
+
     candidates: List[Path] = []
     search_roots = [
         root / 'runs' / 'classify' / 'runs' / 'attention_cls',
@@ -75,6 +83,10 @@ def _discover_model_path() -> Optional[Path]:
     if not candidates:
         return None
     candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    logger.warning(
+        '[AttentionCls] 未找到固定权重 models/attention_cls_best.pt，'
+        '回退到按修改时间选择（不保证最优）: %s', candidates[0]
+    )
     return candidates[0].resolve()
 
 

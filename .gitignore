@@ -190,6 +190,10 @@ backend-env/
 *.pt
 *.pth
 
+# 交付内置的自训练权重（约 8 MB）：不随 *.pt 忽略，保证 clone 后开箱即用
+!classroom-attention-system/backend/models/attention_cls_best.pt
+!classroom-attention-system/backend/models/behavior_det_best.pt
+
 # 日志与缓存（运行时产生）
 *.log
 logs/
