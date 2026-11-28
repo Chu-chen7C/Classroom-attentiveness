@@ -22,7 +22,7 @@
 ## 技术栈
 
 ### 后端
-- **框架**：Flask + Flask-SocketIO
+- **框架**：Flask（实时能力为 HTTP 轮询 + MJPEG 流；Flask-SocketIO 依赖存在但未注册事件）
 - **数据库**：SQL Server
 - **AI 模型**：YOLO11n-pose（人体+姿态）+ YuNet/SFace（人脸）+ YOLO11n-cls（专注分类，自训练）
 - **语言**：Python 3.8+
@@ -190,6 +190,11 @@ npm run dev
 | `yolo11n.pt` | 课堂行为 8 类检测训练基座 |
 | `face_detection_yunet_2023mar.onnx` | 人脸检测 |
 | `face_recognition_sface_2021dec.onnx` | 人脸识别 |
+| `attention_cls_best.pt` | **自训练**专注四分类权重（固定交付版，v6） |
+| `behavior_det_best.pt` | **自训练**课堂行为 8 类检测权重（固定交付版，v4） |
+
+> 前五项可由 `scripts/download_models.py` 下载；后两项为自训练权重，随仓库/交付包直接提供，无需下载。
+> 代码优先加载这两个固定文件，找不到时才回退到 `runs/**/best.pt`（按修改时间取最新，不保证最优）。
 
 ```bash
 cd backend

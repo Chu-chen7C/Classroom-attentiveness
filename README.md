@@ -43,7 +43,7 @@
                         │
                         └─ AI Agent（Function Calling × 8 工具 + RAG 策略检索）
                                  │
-React 18 前端（实时仪表盘 / 历史分析 / AI 助教对话）←— SocketIO/REST
+React 18 前端（实时仪表盘 / 历史分析 / AI 助教对话）←— REST 轮询 + MJPEG 流
 ```
 
 ***
@@ -52,7 +52,7 @@ React 18 前端（实时仪表盘 / 历史分析 / AI 助教对话）←— Sock
 
 | 层级 | 技术                                                          |
 | -- | ----------------------------------------------------------- |
-| 后端 | Python 3.8+、Flask、Flask-SocketIO、SQL Server                 |
+| 后端 | Python 3.8+、Flask、SQL Server（实时为 HTTP 轮询 + MJPEG，非 WebSocket）       |
 | 前端 | React 18、TypeScript、Vite、Ant Design 5                       |
 | 视觉 | YOLO11n-pose、YuNet / SFace（OpenCV）、自训练 YOLO11n-cls / detect |
 
@@ -82,7 +82,9 @@ React 18 前端（实时仪表盘 / 历史分析 / AI 助教对话）←— Sock
 
 - ❌ `.env` 等含密钥的配置文件
 
-- ❌ `*.pt` 模型权重（运行前执行下载脚本）
+- ❌ `*.pt` 基础模型权重（运行前执行 `scripts/download_models.py`）
+
+  ✅ 例外：`backend/models/attention_cls_best.pt`、`backend/models/behavior_det_best.pt` 两个**自训练权重**随仓库提供，clone 后即可用。
 
 - ❌ `uploads/` 运行时上传的人脸与训练图片
 
@@ -195,9 +197,11 @@ AI 互动建议（可选）需配置 `GLM_API_KEY` 等，详见 `.env.example`�
 | ------ | ----- | -------- | ------------- |
 | 队长（开发） | *谈健阳* | *广西师范大学* | *19144386896* |
 | 队员     | *甘达宇*  | *广西师范大学* | 18176220925   |
+| 队员     | *庞健雄*  | *广西师范大学* | 15676369793   |
 | 指导教师   | *李帼*  | *广西师范大学* | *18007885039* |
+| 指导教师   | *陆声链* | *广西师范大学* | 18176415901   |
 
-> 参赛前请将上表补充为真实团队信息（姓名、学校/院系、邮箱或手机号）。
+> 主项目团队共 5 人。参赛平台填报时请与报名系统登记的成员逐一对齐；若报名表仅登记 2 人，则演示文稿按 2 人呈现，不与本表混淆。
 
 ***
 
