@@ -1,4 +1,5 @@
 import pyodbc
+import re
 import threading
 import time
 import logging
@@ -248,15 +249,27 @@ def execute_one(sql: str, params: tuple = ()) -> Optional[Dict[str, Any]]:
 
 
 def execute_insert(sql: str, params: tuple = ()) -> int:
-    """Execute an INSERT query and return the new record ID"""
+    """Execute an INSERT query and return the new record ID.
+
+    Supports both ``INSERT ... VALUES`` and ``INSERT ... SELECT`` forms. The
+    ``OUTPUT INSERTED.id`` clause is injected before the first top-level
+    ``VALUES``/``SELECT`` keyword, so statement forms without a literal
+    ``VALUES`` no longer raise ``ValueError``.
+    """
     with get_connection() as conn:
         cursor = conn.cursor()
         try:
             if sql.strip().upper().startswith('INSERT'):
                 # Add OUTPUT clause to get inserted ID
-                if 'OUTPUT INSERTED.id' not in sql.upper():
-                    insert_part, values_part = sql.split('VALUES', 1)
-                    output_sql = f"{insert_part} OUTPUT INSERTED.id VALUES{values_part}"
+                if 'OUTPUT INSERTED' not in sql.upper():
+                    match = re.search(r'\b(VALUES|SELECT)\b', sql, re.IGNORECASE)
+                    if not match:
+                        raise ValueError(
+                            "INSERT statement must contain a VALUES or SELECT clause"
+                        )
+                    output_sql = (
+                        f"{sql[:match.start()]}OUTPUT INSERTED.id {sql[match.start():]}"
+                    )
                 else:
                     output_sql = sql
 

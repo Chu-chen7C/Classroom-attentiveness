@@ -7,7 +7,7 @@ import logging
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Union
 
-from app.database import execute_query, get_connection
+from app.database import execute_query, transaction
 from app.services.attention_scoring import sql_count_high, sql_count_low, sql_count_medium
 
 logger = logging.getLogger(__name__)
@@ -68,15 +68,12 @@ WHEN NOT MATCHED BY TARGET THEN
       THEN CAST((src.high_count + src.medium_count) * 100.0 AS DECIMAL(9,4)) / CAST(src.behavior_samples AS DECIMAL(9,4))
       ELSE 0 END);
 """
-    conn = get_connection()
-    cur = conn.cursor()
-    try:
-        cur.execute(merge_sql, (int(classroom_id), d_sql))
-    except Exception:
-        logger.exception('[focus_stats] MERGE failed')
-        raise
-    finally:
-        cur.close()
+    with transaction() as cur:
+        try:
+            cur.execute(merge_sql, (int(classroom_id), d_sql))
+        except Exception:
+            logger.exception('[focus_stats] MERGE failed')
+            raise
 
     cnt = execute_query(
         """SELECT COUNT(*) AS c FROM dbo.FocusStatDaily

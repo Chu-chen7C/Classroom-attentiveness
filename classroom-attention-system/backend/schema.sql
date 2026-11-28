@@ -272,7 +272,7 @@ BEGIN
         effect NVARCHAR(20) CHECK (effect IN ('effective', 'ineffective', 'pending')) DEFAULT 'pending',
 
         created_at DATETIME2 DEFAULT GETDATE(),
-        FOREIGN KEY (session_id) REFERENCES ClassSessions(id),
+        FOREIGN KEY (session_id) REFERENCES ClassSessions(session_id),
         FOREIGN KEY (classroom_id) REFERENCES Classrooms(id),
         FOREIGN KEY (executed_by) REFERENCES Users(id)
     );

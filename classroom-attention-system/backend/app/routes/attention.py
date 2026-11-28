@@ -824,6 +824,24 @@ def _get_posture_score(posture):
     return _POSTURE_SCORES.get(posture, 5)
 
 
+def _serialize_state_distribution(rows):
+    """Normalize state-distribution rows into the history-review API payload.
+
+    A NULL ``state_type`` is reported as ``looking_forward``, and a missing
+    average score degrades to ``0.0`` instead of raising ``TypeError`` while
+    building the response.
+    """
+    result = []
+    for row in rows or []:
+        avg_score = row.get('avg_score')
+        result.append({
+            'stateType': row.get('state_type') or 'looking_forward',
+            'count': row.get('count', 0),
+            'avgScore': round(float(avg_score), 2) if avg_score is not None else 0.0,
+        })
+    return result
+
+
 def _get_timeline_summary(classroom_id: int, student_id=None, days=7):
     # 使用安全的查询构建器获取统计信息
     stats_sql, stats_params = TimelineQueryBuilder.build_summary_query(
@@ -847,10 +865,7 @@ def _get_timeline_summary(classroom_id: int, student_id=None, days=7):
         'highRate': round(float(stats['high_rate']), 2) if stats and stats['high_rate'] else 0,
         'mediumRate': round(float(stats['medium_rate']), 2) if stats and stats['medium_rate'] else 0,
         'lowRate': round(float(stats['low_rate']), 2) if stats and stats['low_rate'] else 0,
-        'stateDistribution': [
-            {'stateType': s['state_type'], 'count': s['count'], 'avgScore': round(float(s['avg_score']), 2)}
-            for s in state_distribution
-        ]
+        'stateDistribution': _serialize_state_distribution(state_distribution)
     }
 
 
