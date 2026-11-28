@@ -6,11 +6,27 @@ type ApiRequestInit = Omit<RequestInit, 'headers'> & {
 
 const BASE_URL = '/api';
 
+/**
+ * 后端地址前缀：默认与前端同源（空串），跨域部署时用 VITE_API_URL 覆盖。
+ * 去掉末尾斜杠，避免拼出 `//api`。
+ */
+export function getApiBaseUrl(): string {
+  const configured = (import.meta.env.VITE_API_URL || '').trim();
+  return configured.replace(/\/+$/, '');
+}
+
+/** 拼出完整 API 地址；path 以 / 开头且不含 /api 前缀。 */
+export function apiUrl(path: string): string {
+  return `${getApiBaseUrl()}${BASE_URL}${path}`;
+}
+
+/** 统一判断「用户主动中断」：兼容原生 AbortError 与 request() 归一化后的对象。 */
+export function isAbortError(err: any): boolean {
+  return !!err && (err.name === 'AbortError' || err.code === 499 || err.aborted === true);
+}
+
 function getFullUrl(path: string): string {
-  if (import.meta.env.DEV) {
-    return `${BASE_URL}${path}`;
-  }
-  return `${import.meta.env.VITE_API_URL || 'http://localhost:5000'}${BASE_URL}${path}`;
+  return apiUrl(path);
 }
 const REQUEST_TIMEOUT = 30000;
 let csrfToken: string | null = null;
@@ -155,7 +171,9 @@ async function request<T>(url: string, options: ApiRequestInit = {}): Promise<T>
     clearTimeout(timeoutId);
     if (err?.name === 'AbortError' || err?.code === 20) {
       console.warn('[API] 请求被中断:', url);
-      throw { code: 499, error: '请求被中断', aborted: true };
+      // 保留 name='AbortError'，让调用方既能用 err.aborted / code===499，
+      // 也能沿用 err.name === 'AbortError' 的既有判断（此前丢失 name 导致误报失败）
+      throw { name: 'AbortError', code: 499, error: '请求被中断', aborted: true };
     }
     throw err;
   }

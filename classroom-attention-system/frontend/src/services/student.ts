@@ -1,4 +1,4 @@
-import { api } from './api';
+import { api, apiUrl } from './api';
 
 export interface Student {
     id: string
@@ -55,10 +55,7 @@ export interface BatchImportImagesResult {
 }
 
 function getApiBase(path: string): string {
-  if (import.meta.env.DEV) {
-    return `/api${path}`;
-  }
-  return `${import.meta.env.VITE_API_URL || 'http://localhost:5000'}${path}`;
+  return apiUrl(path);
 }
 
 /** 导出学生名单 Excel，文件名为「班级名称+学生名单.xlsx」 */

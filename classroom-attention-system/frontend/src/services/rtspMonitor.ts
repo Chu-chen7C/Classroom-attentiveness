@@ -1,4 +1,4 @@
-import api from './api';
+import api, { apiUrl } from './api';
 
 export type RtspMonitorState = 'idle' | 'connecting' | 'running' | 'error' | string;
 
@@ -37,11 +37,7 @@ export interface RtspStartPayload {
 }
 
 function snapshotBaseUrl(): string {
-  if (import.meta.env.DEV) {
-    return '/api/face/monitoring/rtsp/snapshot';
-  }
-  const base = import.meta.env.VITE_API_URL || 'http://localhost:5000';
-  return `${base}/api/face/monitoring/rtsp/snapshot`;
+  return apiUrl('/face/monitoring/rtsp/snapshot');
 }
 
 export function getRtspSnapshotUrl(cacheBust?: number): string {
@@ -50,11 +46,7 @@ export function getRtspSnapshotUrl(cacheBust?: number): string {
 }
 
 function streamBaseUrl(): string {
-  if (import.meta.env.DEV) {
-    return '/api/face/monitoring/rtsp/stream';
-  }
-  const base = import.meta.env.VITE_API_URL || 'http://localhost:5000';
-  return `${base}/api/face/monitoring/rtsp/stream`;
+  return apiUrl('/face/monitoring/rtsp/stream');
 }
 
 /** MJPEG 流直通地址：<img> 一次连接持续收帧，替代快照轮询 */

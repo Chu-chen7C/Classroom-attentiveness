@@ -24,13 +24,13 @@ import {
 } from '@ant-design/icons';
 import dayjs from 'dayjs';
 import { getClassrooms, type Classroom } from '../../services/classroom';
+import { apiUrl } from '../../services/api';
 
 const { RangePicker } = DatePicker;
 const { Title, Text } = Typography;
 
 function getApiBase(path: string): string {
-  if (import.meta.env.DEV) return `/api${path}`;
-  return `${import.meta.env.VITE_API_URL || 'http://localhost:5000'}${path}`;
+  return apiUrl(path);
 }
 
 function resolveDateRange(

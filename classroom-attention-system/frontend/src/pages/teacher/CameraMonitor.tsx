@@ -59,7 +59,7 @@ import {
 } from 'recharts';
 import { startAttentionSession, stopAttentionSession, classifyAttentionScore } from '../../services/attention';
 import { getClassrooms } from '../../services/classroom';
-import { api } from '../../services/api';
+import { api, isAbortError } from '../../services/api';
 import {
   getRtspConfig,
   getRtspLatest,
@@ -1779,7 +1779,7 @@ const CameraMonitor = () => {
         if (rtspState === 'running') setLastError('');
       } catch (err: any) {
         const errMsg = formatRequestError(err);
-        if (err?.name === 'AbortError' || /abort/i.test(errMsg)) return;
+        if (isAbortError(err) || /abort/i.test(errMsg)) return;
         console.error('[CameraMonitor] RTSP latest poll failed:', err);
         setLastError(errMsg.includes('fetch') ? '网络连接失败' : errMsg);
         recordDetectionAttempt(0, true);
@@ -1899,7 +1899,7 @@ const CameraMonitor = () => {
       }
     } catch (err: any) {
       const errMsg = formatRequestError(err);
-      if (err?.name === 'AbortError' || /abort/i.test(errMsg)) {
+      if (isAbortError(err) || /abort/i.test(errMsg)) {
         return;
       }
       if (/ERR_NETWORK_CHANGED|network changed/i.test(errMsg)) {
