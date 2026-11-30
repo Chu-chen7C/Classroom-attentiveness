@@ -167,10 +167,12 @@ class SessionQueryBuilder:
     @staticmethod
     def build_sessions_query(
         classroom_id: int,
-        days: int = 30
+        days: int = 30,
+        limit: int = 30,
     ) -> Tuple[str, Tuple[Any, ...]]:
+        limit = max(1, min(int(limit), 200))
         query = """
-            SELECT cs.id, cs.session_id, cs.classroom_id, c.name as classroom_name,
+            SELECT TOP (?) cs.id, cs.session_id, cs.classroom_id, c.name as classroom_name,
                    cs.start_time, cs.end_time, cs.status,
                    cs.total_records, cs.avg_attention_score,
                    cs.high_attention_rate, cs.medium_attention_rate, cs.low_attention_rate
@@ -180,7 +182,7 @@ class SessionQueryBuilder:
               AND cs.start_time >= DATEADD(day, -?, GETDATE())
             ORDER BY cs.start_time DESC
         """
-        return query, (classroom_id, days)
+        return query, (limit, classroom_id, days)
 
     @staticmethod
     def build_session_students_query(

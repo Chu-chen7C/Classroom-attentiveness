@@ -639,14 +639,22 @@ def get_attention_timeline():
 
     rows = execute_query(sql, params)
 
+    # 一次性取学生姓名，避免逐条查询（N+1）
+    student_ids = {int(row['student_id']) for row in rows if row.get('student_id')}
+    student_map = {}
+    if student_ids:
+        placeholders = ','.join('?' for _ in student_ids)
+        for stu in execute_query(
+            f"SELECT id, real_name, student_number FROM Students WHERE id IN ({placeholders})",
+            tuple(student_ids),
+        ):
+            student_map[int(stu['id'])] = stu
+
     result = []
     for row in rows:
         student_info = None
         if row['student_id']:
-            stu = execute_one(
-                "SELECT real_name, student_number FROM Students WHERE id = ?",
-                (row['student_id'],)
-            )
+            stu = student_map.get(int(row['student_id']))
             if stu:
                 student_info = {
                     'id': str(row['student_id']),
@@ -748,14 +756,17 @@ def save_detection_record():
 @token_required
 def review_history(classroom_id):
     days = int(request.args.get('days', 30))
+    limit = int(request.args.get('limit', 30))
     only_with_data = request.args.get('onlyWithData', 'true').lower() not in (
         '0', 'false', 'no',
     )
 
     finalize_orphan_sessions(classroom_id)
 
-    # 使用安全的查询构建器
-    sessions_sql, sessions_params = SessionQueryBuilder.build_sessions_query(classroom_id, days)
+    # 使用安全的查询构建器（限制返回会话数，避免一次拉取过多历史）
+    sessions_sql, sessions_params = SessionQueryBuilder.build_sessions_query(
+        classroom_id, days, limit,
+    )
     sessions = execute_query(sessions_sql, sessions_params)
 
     session_list = []

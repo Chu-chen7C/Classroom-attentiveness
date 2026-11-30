@@ -77,13 +77,38 @@ const RealtimeMonitor = () => {
     if (!selectedClassroomId) return;
 
     const timer = setInterval(() => {
+      if (document.hidden) return;
       setCurrentTime(new Date());
-      updateRealtimeData(selectedClassroomId);
+      void updateRealtimeData(selectedClassroomId);
     }, 5000);
 
-    updateRealtimeData(selectedClassroomId);
+    void updateRealtimeData(selectedClassroomId);
+    void updateTrend(selectedClassroomId);
 
     return () => clearInterval(timer);
+  }, [selectedClassroomId]);
+
+  // 趋势按 30 秒刷新即可（与 5 秒的实时列表解耦，减少请求量）
+  useEffect(() => {
+    if (!selectedClassroomId) return;
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      void updateTrend(selectedClassroomId);
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, [selectedClassroomId]);
+
+  // 切回标签页时立即补一次数据
+  useEffect(() => {
+    if (!selectedClassroomId) return;
+    const handleVisible = () => {
+      if (document.hidden) return;
+      void updateRealtimeData(selectedClassroomId);
+      void updateTrend(selectedClassroomId);
+      void loadAlerts(selectedClassroomId);
+    };
+    document.addEventListener('visibilitychange', handleVisible);
+    return () => document.removeEventListener('visibilitychange', handleVisible);
   }, [selectedClassroomId]);
 
   useEffect(() => {
@@ -107,11 +132,15 @@ const RealtimeMonitor = () => {
       return;
     }
     void loadAlerts(selectedClassroomId);
-    const timer = window.setInterval(() => void loadAlerts(selectedClassroomId), 30000);
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      void loadAlerts(selectedClassroomId);
+    }, 30000);
     return () => window.clearInterval(timer);
   }, [selectedClassroomId, loadAlerts]);
 
   const requestSeqRef = useRef(0);
+  const trendSeqRef = useRef(0);
   const lastErrorToastRef = useRef(0);
 
   const updateRealtimeData = async (classroomId: string) => {
@@ -142,22 +171,6 @@ const RealtimeMonitor = () => {
         };
       }) as AttentionData[];
       setAttentionData(mapped);
-
-      try {
-        const trend = await getRealtimeAttentionTrend(Number(classroomId), 60);
-        if (requestId !== requestSeqRef.current) return;
-        const points = trend.points ?? [];
-        setChartData(
-          points.map((p) => ({
-            time: p.time,
-            timestamp: p.timestamp,
-            value: p.value,
-            label: p.sampleCount > 0 ? `${p.sampleCount} 条` : undefined,
-          }))
-        );
-      } catch {
-        /* 趋势图失败时不阻断列表刷新 */
-      }
     } catch {
       if (requestId !== requestSeqRef.current) return;
       // 轮询场景失败提示节流，避免每 5 秒弹一次错误
@@ -166,6 +179,25 @@ const RealtimeMonitor = () => {
         lastErrorToastRef.current = now;
         message.error('获取实时监控数据失败');
       }
+    }
+  };
+
+  const updateTrend = async (classroomId: string) => {
+    const requestId = ++trendSeqRef.current;
+    try {
+      const trend = await getRealtimeAttentionTrend(Number(classroomId), 60);
+      if (requestId !== trendSeqRef.current) return;
+      const points = trend.points ?? [];
+      setChartData(
+        points.map((p) => ({
+          time: p.time,
+          timestamp: p.timestamp,
+          value: p.value,
+          label: p.sampleCount > 0 ? `${p.sampleCount} 条` : undefined,
+        }))
+      );
+    } catch {
+      /* 趋势图失败不影响主看板 */
     }
   };
 
