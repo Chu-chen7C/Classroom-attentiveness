@@ -8,6 +8,7 @@ import {
   RobotOutlined,
   SettingOutlined,
   CalendarOutlined,
+  QuestionCircleOutlined,
 } from '@ant-design/icons';
 import HistoryIcon from '../assets/历史数据.svg';
 import MonitorIcon from '../assets/监控.svg';
@@ -33,8 +34,12 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
   const navigate = useNavigate();
   const normalizedPath = location.pathname.replace(/\/+$/, '') || '/';
   const isMonitorRoute = normalizedPath === '/monitor';
-  // 课表下的子页面（如 /schedule/1/data）仍高亮「我的课表」
-  const menuKey = normalizedPath.startsWith('/schedule') ? '/schedule' : normalizedPath;
+  // 课表/课堂互动的子页面仍高亮各自一级菜单
+  const menuKey = normalizedPath.startsWith('/schedule')
+    ? '/schedule'
+    : normalizedPath.startsWith('/interactions')
+      ? '/interactions'
+      : normalizedPath;
 
   const menuItems = [
     {
@@ -56,6 +61,11 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
       key: '/schedule',
       icon: <CalendarOutlined style={{ fontSize: 32 }} />,
       label: '我的课表',
+    },
+    {
+      key: '/interactions',
+      icon: <QuestionCircleOutlined style={{ fontSize: 32 }} />,
+      label: '课堂互动',
     },
     {
       key: '/face-register',

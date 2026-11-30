@@ -241,6 +241,15 @@ python scripts/download_models.py --yolo11 # 可选：预下载 YOLO11n 到 mode
 - `GET /api/schedules/:id/data?date=YYYY-MM-DD` - 该课程在指定日期、指定节次窗口内的**逐学生**专注度（含未采集学生、高/中/低分布、主要状态）
 - `GET /api/schedules/:id/students/:studentId?date=YYYY-MM-DD` - 单个学生在该时间窗内的专注画像（1 分钟曲线、状态带、走神时段、稳定性、班级对比、近 5 周趋势、解读建议）
 
+### 课堂互动
+
+- `GET /api/interactions` - 互动列表（含题目数、参与人数、累计互动分）
+- `POST /api/interactions` - 创建互动（关联课表课程 + 题目数组，题目含题型/题干/选项/答案/分值/权重）
+- `GET /api/interactions/:id` - 互动详情（题目、班级学生名单与得分、最近作答）
+- `DELETE /api/interactions/:id` - 删除互动
+- `POST /api/interactions/:id/responses` - 记录一次作答（`isCorrect` 决定是否得分，得分 = 分值 × 权重）
+- `GET /api/interactions/students/:studentId` - 学生的互动历史与累计互动分（不写入专注度）
+
 ### 人脸管理
 
 - `POST /api/face/register` - 注册人脸
@@ -261,8 +270,9 @@ python scripts/download_models.py --yolo11 # 可选：预下载 YOLO11n 到 mode
 2. **人脸注册** - 注册学生人脸信息
 3. **班级管理** - 管理系统中的班级
 4. **我的课表** - 按星期与节次编排课程（课名、上课老师、地点），绑定班级后点课程进入「课程检测数据」页；点任一学生进入个人专注画像：结论、1 分钟专注曲线与状态带、需关注时段、专注时长构成、走神次数与波动、与班级/近 5 周对比、解读建议
-5. **历史回顾** - 查看历史监控数据
-6. **报表导出** - 导出专注度报表
+5. **课堂互动** - 按课表课程创建课堂问答（选择题 / 填空题，可设分值与权重），进入后点名作答、自动累计「互动分」；互动分独立于专注度，可在学生画像中回看
+6. **历史回顾** - 查看历史监控数据
+7. **报表导出** - 导出专注度报表
 
 ### 学生端
 

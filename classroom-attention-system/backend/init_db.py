@@ -211,6 +211,69 @@ TABLE_DEFS = {
         END
     """,
 
+    "ClassInteractions": """
+        IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[dbo].[ClassInteractions]') AND type IN (N'U'))
+        BEGIN
+            CREATE TABLE ClassInteractions (
+                id INT IDENTITY(1,1) PRIMARY KEY,
+                teacher_id INT NOT NULL,
+                schedule_id INT NULL,
+                classroom_id INT NOT NULL,
+                title NVARCHAR(100) NOT NULL,
+                interaction_date DATE NOT NULL,
+                created_at DATETIME2 NOT NULL DEFAULT GETDATE(),
+                updated_at DATETIME2 NOT NULL DEFAULT GETDATE(),
+                CONSTRAINT FK_Interactions_Teacher FOREIGN KEY (teacher_id) REFERENCES Users(id),
+                CONSTRAINT FK_Interactions_Schedule FOREIGN KEY (schedule_id) REFERENCES ClassSchedules(id),
+                CONSTRAINT FK_Interactions_Classroom FOREIGN KEY (classroom_id) REFERENCES Classrooms(id)
+            );
+            CREATE INDEX idx_interactions_teacher ON ClassInteractions(teacher_id, interaction_date DESC);
+            CREATE INDEX idx_interactions_classroom ON ClassInteractions(classroom_id, interaction_date DESC);
+        END
+    """,
+
+    "InteractionQuestions": """
+        IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[dbo].[InteractionQuestions]') AND type IN (N'U'))
+        BEGIN
+            CREATE TABLE InteractionQuestions (
+                id INT IDENTITY(1,1) PRIMARY KEY,
+                interaction_id INT NOT NULL,
+                order_no INT NOT NULL,
+                question_type NVARCHAR(10) NOT NULL,
+                stem NVARCHAR(500) NOT NULL,
+                options NVARCHAR(MAX),
+                correct_answer NVARCHAR(200),
+                points DECIMAL(5,2) NOT NULL DEFAULT 2,
+                weight DECIMAL(4,2) NOT NULL DEFAULT 1,
+                created_at DATETIME2 NOT NULL DEFAULT GETDATE(),
+                CONSTRAINT FK_Questions_Interaction FOREIGN KEY (interaction_id) REFERENCES ClassInteractions(id),
+                CONSTRAINT CK_Questions_Type CHECK (question_type IN ('choice', 'blank'))
+            );
+            CREATE INDEX idx_questions_interaction ON InteractionQuestions(interaction_id, order_no);
+        END
+    """,
+
+    "InteractionResponses": """
+        IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[dbo].[InteractionResponses]') AND type IN (N'U'))
+        BEGIN
+            CREATE TABLE InteractionResponses (
+                id INT IDENTITY(1,1) PRIMARY KEY,
+                interaction_id INT NOT NULL,
+                question_id INT NOT NULL,
+                student_id INT NOT NULL,
+                answer NVARCHAR(200),
+                is_correct BIT NOT NULL,
+                score DECIMAL(5,2) NOT NULL DEFAULT 0,
+                responded_at DATETIME2 NOT NULL DEFAULT GETDATE(),
+                CONSTRAINT FK_Responses_Interaction FOREIGN KEY (interaction_id) REFERENCES ClassInteractions(id),
+                CONSTRAINT FK_Responses_Question FOREIGN KEY (question_id) REFERENCES InteractionQuestions(id),
+                CONSTRAINT FK_Responses_Student FOREIGN KEY (student_id) REFERENCES Students(id)
+            );
+            CREATE INDEX idx_responses_interaction ON InteractionResponses(interaction_id);
+            CREATE INDEX idx_responses_student ON InteractionResponses(student_id, responded_at DESC);
+        END
+    """,
+
     "SystemSettings": """
         IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[dbo].[SystemSettings]') AND type IN (N'U'))
         BEGIN

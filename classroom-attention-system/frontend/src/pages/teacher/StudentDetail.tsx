@@ -37,6 +37,7 @@ import {
 import dayjs from 'dayjs';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { getStudentDetail, type StudentDetailResponse, type StudentSeriesPoint } from '../../services/schedule';
+import { getStudentInteractions, type StudentInteractionHistory } from '../../services/interaction';
 import { useAttentionScoring } from '../../hooks/useAttentionScoring';
 
 const { Title, Text } = Typography;
@@ -75,6 +76,22 @@ const StudentDetail = () => {
   const [data, setData] = useState<StudentDetailResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [interactions, setInteractions] = useState<StudentInteractionHistory | null>(null);
+
+  useEffect(() => {
+    if (!studentId) return;
+    let cancelled = false;
+    getStudentInteractions(studentId)
+      .then((result) => {
+        if (!cancelled) setInteractions(result);
+      })
+      .catch(() => {
+        if (!cancelled) setInteractions(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [studentId]);
 
   const loadData = useCallback(async () => {
     if (!scheduleId || !studentId) return;
@@ -400,6 +417,47 @@ const StudentDetail = () => {
           </Card>
         </Col>
       </Row>
+
+      {/* 课堂互动（不计入专注度） */}
+      <Card
+        title="课堂互动表现"
+        extra={<Text type="secondary" style={{ fontSize: 12 }}>互动分不计入专注度</Text>}
+      >
+        <Row gutter={16}>
+          <Col span={8}>
+            <Statistic title="累计互动分" value={interactions?.totalScore ?? 0} />
+          </Col>
+          <Col span={8}>
+            <Statistic title="答题数" value={interactions?.totalAnswered ?? 0} />
+          </Col>
+          <Col span={8}>
+            <Statistic title="正确率" value={interactions?.accuracy ?? 0} suffix="%" />
+          </Col>
+        </Row>
+        <div style={{ marginTop: 12 }}>
+          {(interactions?.recent ?? []).length === 0 ? (
+            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无课堂互动记录" />
+          ) : (
+            <Space direction="vertical" size={8} style={{ width: '100%' }}>
+              {(interactions?.recent ?? []).slice(0, 5).map((item) => (
+                <Row key={item.responseId} justify="space-between" align="middle">
+                  <Col flex="auto">
+                    <Text style={{ fontSize: 13 }}>{item.stem}</Text>
+                    <Text type="secondary" style={{ fontSize: 12, display: 'block' }}>
+                      {item.title}
+                      {item.date ? ` · ${dayjs(item.date).format('YYYY-MM-DD')}` : ''}
+                      {item.answer ? ` · 作答：${item.answer}` : ''}
+                    </Text>
+                  </Col>
+                  <Col>
+                    {item.isCorrect ? <Tag color="green">+{item.score}</Tag> : <Tag color="red">错</Tag>}
+                  </Col>
+                </Row>
+              ))}
+            </Space>
+          )}
+        </div>
+      </Card>
 
       {/* 第五层：解读与建议 + 可信度 */}
       <Card>

@@ -77,6 +77,7 @@ def create_app(config_name: str = 'development') -> Flask:
     from app.routes.suggestion import suggestion_bp
     from app.routes.agent import agent_bp
     from app.routes.schedule import schedule_bp
+    from app.routes.interaction import interaction_bp
 
     app.register_blueprint(auth_bp, url_prefix='/api/auth')
     app.register_blueprint(classroom_bp, url_prefix='/api/classrooms')
@@ -86,6 +87,7 @@ def create_app(config_name: str = 'development') -> Flask:
     app.register_blueprint(suggestion_bp, url_prefix='/api/suggestions')
     app.register_blueprint(agent_bp, url_prefix='/api/agent')
     app.register_blueprint(schedule_bp, url_prefix='/api/schedules')
+    app.register_blueprint(interaction_bp, url_prefix='/api/interactions')
 
     @app.route('/api/health')
     def health_check():
