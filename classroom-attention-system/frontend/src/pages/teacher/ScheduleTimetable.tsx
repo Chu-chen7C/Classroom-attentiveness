@@ -248,7 +248,7 @@ const ScheduleTimetable = () => {
   const openDetection = (item: ScheduleItem) => {
     const date = dateOfWeekday(item.weekday).format('YYYY-MM-DD');
     setDetail(null);
-    navigate(`/history?classroomId=${item.classroomId}&date=${date}`);
+    navigate(`/schedule/${item.id}/data?date=${date}`);
   };
 
   const entryStartingAt = (weekday: number, section: number) =>

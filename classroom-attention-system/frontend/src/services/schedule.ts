@@ -40,3 +40,47 @@ export const updateSchedule = (id: string, payload: SchedulePayload) =>
 
 export const deleteSchedule = (id: string) =>
   api.delete<{ message: string }>(`/schedules/${id}`);
+
+export interface CourseStudentRow {
+  id: string;
+  studentNumber: string;
+  name: string;
+  samples: number;
+  avgScore: number | null;
+  level: 'high' | 'medium' | 'low' | 'none';
+  highCount: number;
+  mediumCount: number;
+  lowCount: number;
+  highRate: number;
+  lastRecordedAt: string | null;
+  dominantState: string;
+}
+
+export interface CourseDataResponse {
+  schedule: ScheduleItem;
+  window: {
+    date: string;
+    startTime: string;
+    endTime: string;
+    startAt: string;
+    endAt: string;
+  };
+  source: 'behavior' | 'attention';
+  summary: {
+    students: number;
+    recordedStudents: number;
+    samples: number;
+    avgScore: number | null;
+    highCount: number;
+    mediumCount: number;
+    lowCount: number;
+    highRate: number;
+    mediumRate: number;
+    lowRate: number;
+  };
+  students: CourseStudentRow[];
+}
+
+/** 某门课在指定日期、指定节次窗口内的逐学生专注度 */
+export const getCourseData = (id: string, date: string) =>
+  api.get<CourseDataResponse>(`/schedules/${id}/data?date=${encodeURIComponent(date)}`);

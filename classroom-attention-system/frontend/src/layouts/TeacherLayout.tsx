@@ -33,6 +33,8 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
   const navigate = useNavigate();
   const normalizedPath = location.pathname.replace(/\/+$/, '') || '/';
   const isMonitorRoute = normalizedPath === '/monitor';
+  // 课表下的子页面（如 /schedule/1/data）仍高亮「我的课表」
+  const menuKey = normalizedPath.startsWith('/schedule') ? '/schedule' : normalizedPath;
 
   const menuItems = [
     {
@@ -283,7 +285,7 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
         {/* 菜单 */}
         <Menu
           mode="inline"
-          selectedKeys={[location.pathname]}
+          selectedKeys={[menuKey]}
           items={menuItems}
           onClick={handleMenuClick}
           style={{

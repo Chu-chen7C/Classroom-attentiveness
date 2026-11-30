@@ -1,0 +1,347 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Alert,
+  Button,
+  Card,
+  Col,
+  Empty,
+  Row,
+  Space,
+  Statistic,
+  Table,
+  Tag,
+  Typography,
+  message,
+} from 'antd';
+import type { ColumnsType } from 'antd/es/table';
+import {
+  ArrowLeftOutlined,
+  ClockCircleOutlined,
+  ReloadOutlined,
+  TeamOutlined,
+  TrophyOutlined,
+  UserOutlined,
+} from '@ant-design/icons';
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Cell,
+  ReferenceLine,
+  ResponsiveContainer,
+  Tooltip as RechartsTooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import dayjs from 'dayjs';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { getCourseData, type CourseDataResponse, type CourseStudentRow } from '../../services/schedule';
+import { useAttentionScoring } from '../../hooks/useAttentionScoring';
+
+const { Title, Text } = Typography;
+
+const WEEKDAY_LABELS = ['', '周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+
+const LEVEL_META: Record<CourseStudentRow['level'], { label: string; color: string }> = {
+  high: { label: '高', color: 'green' },
+  medium: { label: '中', color: 'orange' },
+  low: { label: '低', color: 'red' },
+  none: { label: '未采集', color: 'default' },
+};
+
+const CourseData = () => {
+  const navigate = useNavigate();
+  const { scheduleId = '' } = useParams<{ scheduleId: string }>();
+  const [searchParams] = useSearchParams();
+  const date = searchParams.get('date') || '';
+  const { highMin, mediumMin } = useAttentionScoring();
+
+  const [data, setData] = useState<CourseDataResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadData = useCallback(async () => {
+    if (!scheduleId) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const result = await getCourseData(scheduleId, date);
+      setData(result);
+    } catch (err: any) {
+      const text = err?.error || '加载课程数据失败';
+      setError(text);
+      message.error(text);
+    } finally {
+      setLoading(false);
+    }
+  }, [scheduleId, date]);
+
+  useEffect(() => {
+    void loadData();
+  }, [loadData]);
+
+  const students = data?.students ?? [];
+
+  const chartData = useMemo(
+    () =>
+      students
+        .filter((s) => s.samples > 0)
+        .slice(0, 20)
+        .map((s) => ({
+          name: s.name,
+          score: s.avgScore ?? 0,
+          level: s.level,
+        })),
+    [students],
+  );
+
+  const columns: ColumnsType<CourseStudentRow> = [
+    {
+      title: '学号',
+      dataIndex: 'studentNumber',
+      width: 130,
+      render: (value: string) => <Text type="secondary">{value}</Text>,
+    },
+    {
+      title: '姓名',
+      dataIndex: 'name',
+      width: 110,
+      render: (value: string, row) => (
+        <Space size={6}>
+          <Text strong>{value}</Text>
+          {row.samples === 0 && <Tag>未采集</Tag>}
+        </Space>
+      ),
+    },
+    {
+      title: '平均专注度',
+      dataIndex: 'avgScore',
+      width: 130,
+      align: 'center',
+      sorter: (a, b) => (a.avgScore ?? -1) - (b.avgScore ?? -1),
+      render: (value: number | null) =>
+        value == null ? <Text type="secondary">—</Text> : <Text strong>{value.toFixed(2)}</Text>,
+    },
+    {
+      title: '等级',
+      dataIndex: 'level',
+      width: 100,
+      align: 'center',
+      filters: Object.entries(LEVEL_META).map(([value, meta]) => ({ text: meta.label, value })),
+      onFilter: (value, row) => row.level === value,
+      render: (level: CourseStudentRow['level']) => (
+        <Tag color={LEVEL_META[level].color}>{LEVEL_META[level].label}</Tag>
+      ),
+    },
+    {
+      title: '高专注占比',
+      dataIndex: 'highRate',
+      width: 170,
+      sorter: (a, b) => a.highRate - b.highRate,
+      render: (rate: number, row) => (
+        <Space size={8} style={{ width: '100%' }}>
+          <div style={{ width: 90 }}>
+            <div
+              style={{
+                height: 8,
+                borderRadius: 4,
+                background: '#f0f0f0',
+                overflow: 'hidden',
+              }}
+            >
+              <div
+                style={{
+                  width: `${Math.min(100, rate)}%`,
+                  height: '100%',
+                  background: row.level === 'none' ? '#d9d9d9' : '#52c41a',
+                }}
+              />
+            </div>
+          </div>
+          <Text style={{ fontSize: 12 }}>{rate.toFixed(1)}%</Text>
+        </Space>
+      ),
+    },
+    {
+      title: '采样数',
+      dataIndex: 'samples',
+      width: 90,
+      align: 'right',
+      sorter: (a, b) => a.samples - b.samples,
+    },
+    {
+      title: '主要状态',
+      dataIndex: 'dominantState',
+      width: 110,
+      render: (value: string) => (value ? <Tag color="blue">{value}</Tag> : <Text type="secondary">—</Text>),
+    },
+    {
+      title: '最近记录',
+      dataIndex: 'lastRecordedAt',
+      width: 110,
+      render: (value: string | null) =>
+        value ? <Text style={{ fontSize: 12 }}>{dayjs(value).format('HH:mm:ss')}</Text> : <Text type="secondary">—</Text>,
+    },
+  ];
+
+  const schedule = data?.schedule;
+  const summary = data?.summary;
+
+  return (
+    <Space direction="vertical" size={16} style={{ width: '100%' }}>
+      <Card loading={loading && !data}>
+        <Row gutter={[16, 16]} align="middle">
+          <Col flex="auto">
+            <Space direction="vertical" size={2}>
+              <Space>
+                <Button icon={<ArrowLeftOutlined />} onClick={() => navigate('/schedule')}>
+                  返回课表
+                </Button>
+                <Button icon={<ReloadOutlined />} onClick={() => void loadData()} loading={loading}>
+                  刷新
+                </Button>
+              </Space>
+              <Title level={4} style={{ margin: '8px 0 0' }}>
+                {schedule?.courseName || '课程检测数据'}
+              </Title>
+              {schedule && data && (
+                <Text type="secondary">
+                  {WEEKDAY_LABELS[schedule.weekday]} 第 {schedule.sectionStart}
+                  {schedule.sectionEnd > schedule.sectionStart ? `–${schedule.sectionEnd}` : ''} 节
+                  （{data.window.startTime}–{data.window.endTime}） · {data.window.date} · 班级 {schedule.classroomName}
+                  {schedule.lecturer ? ` · 授课 ${schedule.lecturer}` : ''}
+                  {schedule.location ? ` · ${schedule.location}` : ''}
+                </Text>
+              )}
+            </Space>
+          </Col>
+        </Row>
+      </Card>
+
+      {error && <Alert type="error" showIcon message={error} />}
+
+      {data?.source === 'attention' && (
+        <Alert
+          type="warning"
+          showIcon
+          message="本次数据来自 AttentionData（BehaviorDetail 在该时间段无记录），状态分布可能缺失"
+        />
+      )}
+
+      {summary && summary.samples === 0 && (
+        <Alert
+          type="info"
+          showIcon
+          message="该时间段暂无采集数据"
+          description="可能这节课尚未开始、摄像头未开启，或学生人脸未注册导致无法识别。"
+        />
+      )}
+
+      <Row gutter={16}>
+        <Col xs={12} md={6}>
+          <Card>
+            <Statistic
+              title={<Space size={4}><TeamOutlined />班级人数</Space>}
+              value={summary?.students ?? 0}
+            />
+          </Card>
+        </Col>
+        <Col xs={12} md={6}>
+          <Card>
+            <Statistic
+              title={<Space size={4}><UserOutlined />已采集</Space>}
+              value={summary?.recordedStudents ?? 0}
+              suffix={`/ ${summary?.students ?? 0}`}
+            />
+          </Card>
+        </Col>
+        <Col xs={12} md={6}>
+          <Card>
+            <Statistic
+              title={<Space size={4}><TrophyOutlined />班级平均专注度</Space>}
+              value={summary?.avgScore ?? '—'}
+              precision={summary?.avgScore != null ? 2 : undefined}
+            />
+          </Card>
+        </Col>
+        <Col xs={12} md={6}>
+          <Card>
+            <Statistic
+              title={<Space size={4}><ClockCircleOutlined />采样数 / 高专注率</Space>}
+              value={summary?.samples ?? 0}
+              suffix={
+                summary && summary.samples > 0 ? ` / ${summary.highRate.toFixed(1)}%` : ''
+              }
+            />
+          </Card>
+        </Col>
+      </Row>
+
+      {chartData.length > 0 && (
+        <Card title="各学生平均专注度">
+          <div style={{ width: '100%', height: 260 }}>
+            <ResponsiveContainer>
+              <BarChart data={chartData} margin={{ top: 8, right: 16, left: -8, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" />
+                <XAxis dataKey="name" interval={0} angle={-20} textAnchor="end" height={56} fontSize={12} />
+                <YAxis domain={[0, 10]} />
+                <RechartsTooltip
+                  formatter={(value) => [`${Number(value).toFixed(2)} 分`, '平均专注度']}
+                />
+                <ReferenceLine
+                  y={highMin}
+                  stroke="#52c41a"
+                  strokeDasharray="4 4"
+                  label={{ value: '高', position: 'right', fontSize: 11 }}
+                />
+                <ReferenceLine
+                  y={mediumMin}
+                  stroke="#faad14"
+                  strokeDasharray="4 4"
+                  label={{ value: '中', position: 'right', fontSize: 11 }}
+                />
+                <Bar dataKey="score" radius={[4, 4, 0, 0]}>
+                  {chartData.map((entry) => (
+                    <Cell
+                      key={entry.name}
+                      fill={entry.level === 'high' ? '#52c41a' : entry.level === 'medium' ? '#faad14' : '#f5222d'}
+                    />
+                  ))}
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </Card>
+      )}
+
+      <Card
+        title={
+          <Space>
+            学生明细
+            <Text type="secondary" style={{ fontWeight: 400, fontSize: 12 }}>
+              共 {students.length} 人，按平均专注度排序
+            </Text>
+          </Space>
+        }
+      >
+        {students.length === 0 && !loading ? (
+          <Empty description="该班级暂无学生，请先在班级管理中添加学生" />
+        ) : (
+          <Table<CourseStudentRow>
+            rowKey="id"
+            dataSource={students}
+            columns={columns}
+            loading={loading}
+            pagination={false}
+            size="middle"
+            scroll={{ x: 960 }}
+            rowClassName={(row) => (row.samples === 0 ? 'course-row-empty' : '')}
+          />
+        )}
+      </Card>
+    </Space>
+  );
+};
+
+export default CourseData;

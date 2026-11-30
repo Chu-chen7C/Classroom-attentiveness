@@ -91,3 +91,8 @@ body {
   border-radius: 50%;
   animation: pulse 1.5s ease-in-out infinite;
 }
+
+/* 课表：无采集数据的学生行弱化显示 */
+.course-row-empty td {
+  opacity: 0.55;
+}
