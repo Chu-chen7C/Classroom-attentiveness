@@ -4,6 +4,7 @@ import {
   Button,
   Card,
   DatePicker,
+  Divider,
   Empty,
   Form,
   Input,
@@ -22,12 +23,14 @@ import {
   EditOutlined,
   LeftOutlined,
   PlusOutlined,
+  QuestionCircleOutlined,
   RightOutlined,
 } from '@ant-design/icons';
 import dayjs from 'dayjs';
 import type { Dayjs } from 'dayjs';
 import { useNavigate } from 'react-router-dom';
 import { getClassrooms, type Classroom } from '../../services/classroom';
+import { listInteractions, type InteractionSummary } from '../../services/interaction';
 import {
   createSchedule,
   deleteSchedule,
@@ -112,6 +115,7 @@ const ScheduleTimetable = () => {
   const [weekStart, setWeekStart] = useState<Dayjs>(() => mondayOf(dayjs()));
   const [schedules, setSchedules] = useState<ScheduleItem[]>([]);
   const [classrooms, setClassrooms] = useState<Classroom[]>([]);
+  const [interactions, setInteractions] = useState<InteractionSummary[]>([]);
   const [loading, setLoading] = useState(false);
   const [formOpen, setFormOpen] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -121,15 +125,29 @@ const ScheduleTimetable = () => {
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [list, classes] = await Promise.all([listSchedules(), getClassrooms()]);
+      const [list, classes, interactionList] = await Promise.all([
+        listSchedules(),
+        getClassrooms(),
+        listInteractions(),
+      ]);
       setSchedules(list);
       setClassrooms(classes);
+      setInteractions(interactionList);
     } catch (err: any) {
       message.error(err?.error || '加载课表失败');
     } finally {
       setLoading(false);
     }
   }, []);
+
+  const interactionsBySchedule = useMemo(() => {
+    const map: Record<string, InteractionSummary[]> = {};
+    interactions.forEach((item) => {
+      if (!item.scheduleId) return;
+      (map[item.scheduleId] = map[item.scheduleId] || []).push(item);
+    });
+    return map;
+  }, [interactions]);
 
   useEffect(() => {
     void loadData();
@@ -286,7 +304,22 @@ const ScheduleTimetable = () => {
           boxShadow: '0 1px 3px rgba(0,0,0,.12)',
         }}
       >
-        <div style={{ fontWeight: 600, fontSize: 13, lineHeight: 1.35 }}>{item.courseName}</div>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 4 }}>
+          <div style={{ fontWeight: 600, fontSize: 13, lineHeight: 1.35 }}>{item.courseName}</div>
+          {(interactionsBySchedule[item.id]?.length ?? 0) > 0 && (
+            <span
+              style={{
+                fontSize: 10,
+                background: 'rgba(255,255,255,.28)',
+                borderRadius: 4,
+                padding: '0 4px',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              互动
+            </span>
+          )}
+        </div>
         {item.lecturer && <div style={{ fontSize: 11, opacity: 0.92 }}>{item.lecturer}</div>}
         <div style={{ fontSize: 11, opacity: 0.92 }}>{item.classroomName}</div>
         {item.location && <div style={{ fontSize: 10, opacity: 0.8 }}>{item.location}</div>}
@@ -578,6 +611,61 @@ const ScheduleTimetable = () => {
             <Text type="secondary" style={{ fontSize: 12 }}>
               生效期：{detail.startDate || '不限'} ~ {detail.endDate || '长期'}
             </Text>
+
+            <Divider style={{ margin: '10px 0 4px' }} />
+            <Space style={{ width: '100%', justifyContent: 'space-between' }} align="center">
+              <Text strong>课堂互动</Text>
+              <Button
+                size="small"
+                type="link"
+                icon={<QuestionCircleOutlined />}
+                onClick={() => {
+                  setDetail(null);
+                  navigate('/interactions');
+                }}
+              >
+                去创建
+              </Button>
+            </Space>
+
+            {(interactionsBySchedule[detail.id] ?? []).length === 0 ? (
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                本节还没有课堂互动；在「课堂互动」里为本课程创建题目后，可直接从课表进入答题。
+              </Text>
+            ) : (
+              <Space direction="vertical" size={8} style={{ width: '100%' }}>
+                {(interactionsBySchedule[detail.id] ?? []).map((item) => (
+                  <div
+                    key={item.id}
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 8,
+                      border: '1px solid #f0f0f0',
+                      borderRadius: 6,
+                      padding: '6px 8px',
+                    }}
+                  >
+                    <Space size={6} wrap>
+                      <Tag color="blue">{item.date ? dayjs(item.date).format('MM-DD') : '未定日期'}</Tag>
+                      <Text style={{ fontSize: 13 }}>{item.title}</Text>
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        {item.questionCount ?? 0} 题 · {item.participantCount ?? 0} 人参与
+                      </Text>
+                    </Space>
+                    <Button
+                      type="primary"
+                      size="small"
+                      icon={<QuestionCircleOutlined />}
+                      onClick={() => navigate(`/interactions/${item.id}`)}
+                    >
+                      进入答题
+                    </Button>
+                  </div>
+                ))}
+              </Space>
+            )}
           </Space>
         )}
       </Modal>

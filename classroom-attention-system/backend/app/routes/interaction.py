@@ -137,8 +137,19 @@ def _serialize_interaction(row: Dict[str, Any]) -> Dict[str, Any]:
 @teacher_required
 def list_interactions():
     teacher_id = g.current_user['user_id']
+    params: List[Any] = [teacher_id]
+    where = 'WHERE i.teacher_id = ?'
+
+    schedule_id = request.args.get('scheduleId')
+    if schedule_id:
+        try:
+            params.append(int(schedule_id))
+        except (TypeError, ValueError):
+            return jsonify({'error': 'scheduleId 无效', 'code': 400}), 400
+        where += ' AND i.schedule_id = ?'
+
     rows = execute_query(
-        """SELECT i.*, c.name AS classroom_name, s.course_name, s.weekday,
+        f"""SELECT i.*, c.name AS classroom_name, s.course_name, s.weekday,
                   s.section_start, s.section_end,
                   (SELECT COUNT(*) FROM InteractionQuestions q WHERE q.interaction_id = i.id) AS question_count,
                   (SELECT COUNT(*) FROM InteractionResponses r WHERE r.interaction_id = i.id) AS response_count,
@@ -149,9 +160,9 @@ def list_interactions():
            FROM ClassInteractions i
            JOIN Classrooms c ON c.id = i.classroom_id
            LEFT JOIN ClassSchedules s ON s.id = i.schedule_id
-           WHERE i.teacher_id = ?
+           {where}
            ORDER BY i.interaction_date DESC, i.id DESC""",
-        (teacher_id,),
+        tuple(params),
     )
     result = []
     for row in rows:

@@ -117,7 +117,10 @@ export interface StudentInteractionHistory {
   }[];
 }
 
-export const listInteractions = () => api.get<InteractionSummary[]>('/interactions');
+export const listInteractions = (scheduleId?: string) =>
+  api.get<InteractionSummary[]>(
+    scheduleId ? `/interactions?scheduleId=${encodeURIComponent(scheduleId)}` : '/interactions',
+  );
 
 export const createInteraction = (payload: CreateInteractionPayload) =>
   api.post<{ message: string; interaction: InteractionSummary }>('/interactions', payload);
