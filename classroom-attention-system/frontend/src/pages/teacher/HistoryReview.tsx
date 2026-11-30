@@ -52,6 +52,7 @@ import { getHistoryReview, type SessionData, type OverallStats } from '../../ser
 import { useAttentionScoring } from '../../hooks/useAttentionScoring';
 import { asNumber, formatScore } from '../../utils/numbers';
 import dayjs from 'dayjs';
+import { useSearchParams } from 'react-router-dom';
 
 const STATE_TYPE_MAP: Record<string, string> = {
   looking_forward: '正视前方',
@@ -85,7 +86,11 @@ const STATE_COLOR_MAP: Record<string, string> = {
 
 const HistoryReview = () => {
   const { highMin, mediumMin, scoreColor } = useAttentionScoring();
-  const [selectedClassId, setSelectedClassId] = useState<string>('');
+  // 支持从课表下钻：/history?classroomId=1&date=2026-11-30
+  const [searchParams] = useSearchParams();
+  const deepLinkClassId = searchParams.get('classroomId') || '';
+  const deepLinkDate = searchParams.get('date') || '';
+  const [selectedClassId, setSelectedClassId] = useState<string>(deepLinkClassId);
   const [classes, setClasses] = useState<{ id: string; name: string }[]>([]);
   const [activeTab, setActiveTab] = useState('overview');
   const [loading, setLoading] = useState(false);
@@ -119,11 +124,20 @@ const HistoryReview = () => {
     setLoading(true);
     try {
       const result = await getHistoryReview(Number(selectedClassId));
-      setSessions(result.sessions || []);
+      const sessionList = result.sessions || [];
+      setSessions(sessionList);
       setOverallStats(result.overallStats);
       setSelectedStudent('');
-      if (result.sessions && result.sessions.length > 0) {
-        setSelectedSession(result.sessions[0]);
+      if (sessionList.length > 0) {
+        const matched = deepLinkDate
+          ? sessionList.find(
+              (s) => s.startTime && dayjs(s.startTime).format('YYYY-MM-DD') === deepLinkDate,
+            )
+          : undefined;
+        if (deepLinkDate && !matched) {
+          message.warning('该日期暂无课堂记录，已显示最近一次会话');
+        }
+        setSelectedSession(matched ?? sessionList[0]);
       } else {
         setSelectedSession(null);
       }

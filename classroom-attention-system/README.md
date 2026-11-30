@@ -232,6 +232,13 @@ python scripts/download_models.py --yolo11 # 可选：预下载 YOLO11n 到 mode
 - `POST /api/classrooms` - 创建班级
 - `GET /api/classrooms/:id` - 获取班级详情
 
+### 课表
+
+- `GET /api/schedules` - 获取当前教师课表（可选 `?classroomId=` 过滤）
+- `POST /api/schedules` - 新增课程（课名、班级、星期、起止节次、生效起止日期、上课老师、地点）
+- `PUT /api/schedules/:id` - 修改课程
+- `DELETE /api/schedules/:id` - 删除课程
+
 ### 人脸管理
 
 - `POST /api/face/register` - 注册人脸
@@ -251,8 +258,9 @@ python scripts/download_models.py --yolo11 # 可选：预下载 YOLO11n 到 mode
 1. **摄像头监控** - 实时监控课堂，查看学生专注度
 2. **人脸注册** - 注册学生人脸信息
 3. **班级管理** - 管理系统中的班级
-4. **历史回顾** - 查看历史监控数据
-5. **报表导出** - 导出专注度报表
+4. **我的课表** - 按星期与节次编排课程（课名、上课老师、地点），绑定班级后点课程即可查看该次课的专注度数据
+5. **历史回顾** - 查看历史监控数据
+6. **报表导出** - 导出专注度报表
 
 ### 学生端
 
@@ -263,7 +271,7 @@ python scripts/download_models.py --yolo11 # 可选：预下载 YOLO11n 到 mode
 1. **摄像头权限**：使用监控功能需授权浏览器访问摄像头
 2. **数据库连接**：确保 SQL Server 服务正常运行
 3. **模型下载**：首次运行会自动下载 AI 模型，需保持网络连接
-4. **端口占用**：确保 5000 和 3000 端口未被其他程序占用
+4. **端口占用**：确保 5000（后端）与 5188（前端）端口未被其他程序占用
 
 ## 开发指南
 

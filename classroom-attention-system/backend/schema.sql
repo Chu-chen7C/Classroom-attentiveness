@@ -369,6 +369,39 @@ END
 GO
 
 -- ========================================
+-- 11. 课程表 (ClassSchedules) — 教师周课表，绑定班级用于下钻专注度
+-- ========================================
+IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[dbo].[ClassSchedules]') AND type IN (N'U'))
+BEGIN
+    CREATE TABLE ClassSchedules (
+        id INT IDENTITY(1,1) PRIMARY KEY,
+        teacher_id INT NOT NULL,
+        classroom_id INT NOT NULL,
+        course_name NVARCHAR(100) NOT NULL,
+        lecturer NVARCHAR(50),
+        location NVARCHAR(100),
+        weekday TINYINT NOT NULL,          -- 1=周一 ... 7=周日
+        section_start TINYINT NOT NULL,    -- 1..12
+        section_end TINYINT NOT NULL,      -- >= section_start
+        start_date DATE NOT NULL,          -- 生效起始（通常为学期首周周一）
+        end_date DATE,                     -- 生效结束，NULL 表示长期
+        color NVARCHAR(20),
+        created_at DATETIME2 NOT NULL DEFAULT GETDATE(),
+        updated_at DATETIME2 NOT NULL DEFAULT GETDATE(),
+        CONSTRAINT FK_ClassSchedules_Teacher FOREIGN KEY (teacher_id) REFERENCES Users(id),
+        CONSTRAINT FK_ClassSchedules_Classroom FOREIGN KEY (classroom_id) REFERENCES Classrooms(id),
+        CONSTRAINT CK_ClassSchedules_Weekday CHECK (weekday BETWEEN 1 AND 7),
+        CONSTRAINT CK_ClassSchedules_Sections CHECK (
+            section_start BETWEEN 1 AND 12
+            AND section_end BETWEEN section_start AND 12
+        )
+    );
+    CREATE INDEX idx_schedules_teacher ON ClassSchedules(teacher_id, weekday, section_start);
+    CREATE INDEX idx_schedules_classroom ON ClassSchedules(classroom_id);
+END
+GO
+
+-- ========================================
 -- 初始数据: 默认管理员账号
 -- 密码为 123456 的 SHA256 hash
 -- SHA256('123456') = 8d969eef6ecad3c29a3a629280e686cf0c3f5d5a86aff3ca12020c923adc6c92

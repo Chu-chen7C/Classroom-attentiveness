@@ -7,6 +7,7 @@ import {
   BellOutlined,
   RobotOutlined,
   SettingOutlined,
+  CalendarOutlined,
 } from '@ant-design/icons';
 import HistoryIcon from '../assets/历史数据.svg';
 import MonitorIcon from '../assets/监控.svg';
@@ -48,6 +49,11 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
       key: '/classes',
       icon: <TeamOutlined style={{ fontSize: 32 }} />,
       label: '班级管理',
+    },
+    {
+      key: '/schedule',
+      icon: <CalendarOutlined style={{ fontSize: 32 }} />,
+      label: '我的课表',
     },
     {
       key: '/face-register',

@@ -180,6 +180,37 @@ TABLE_DEFS = {
         END
     """,
 
+    "ClassSchedules": """
+        IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[dbo].[ClassSchedules]') AND type IN (N'U'))
+        BEGIN
+            CREATE TABLE ClassSchedules (
+                id INT IDENTITY(1,1) PRIMARY KEY,
+                teacher_id INT NOT NULL,
+                classroom_id INT NOT NULL,
+                course_name NVARCHAR(100) NOT NULL,
+                lecturer NVARCHAR(50),
+                location NVARCHAR(100),
+                weekday TINYINT NOT NULL,
+                section_start TINYINT NOT NULL,
+                section_end TINYINT NOT NULL,
+                start_date DATE NOT NULL,
+                end_date DATE,
+                color NVARCHAR(20),
+                created_at DATETIME2 NOT NULL DEFAULT GETDATE(),
+                updated_at DATETIME2 NOT NULL DEFAULT GETDATE(),
+                CONSTRAINT FK_ClassSchedules_Teacher FOREIGN KEY (teacher_id) REFERENCES Users(id),
+                CONSTRAINT FK_ClassSchedules_Classroom FOREIGN KEY (classroom_id) REFERENCES Classrooms(id),
+                CONSTRAINT CK_ClassSchedules_Weekday CHECK (weekday BETWEEN 1 AND 7),
+                CONSTRAINT CK_ClassSchedules_Sections CHECK (
+                    section_start BETWEEN 1 AND 12
+                    AND section_end BETWEEN section_start AND 12
+                )
+            );
+            CREATE INDEX idx_schedules_teacher ON ClassSchedules(teacher_id, weekday, section_start);
+            CREATE INDEX idx_schedules_classroom ON ClassSchedules(classroom_id);
+        END
+    """,
+
     "SystemSettings": """
         IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[dbo].[SystemSettings]') AND type IN (N'U'))
         BEGIN
