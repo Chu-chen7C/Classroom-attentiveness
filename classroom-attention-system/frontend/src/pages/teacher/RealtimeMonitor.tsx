@@ -395,15 +395,16 @@ const RealtimeMonitor = () => {
                   />
                   <YAxis domain={[0, 10]} />
                   <RechartsTooltip
-                    labelFormatter={(_label, payload) => {
+                    labelFormatter={(_label: any, payload: any[]) => {
                       const ts = payload?.[0]?.payload?.timestamp;
                       return ts ? `时间：${ts}` : _label;
                     }}
-                    formatter={(value: number | undefined) => {
-                      if (value == null || Number.isNaN(value)) {
+                    formatter={(value) => {
+                      const numeric = typeof value === 'number' ? value : Number(value);
+                      if (!Number.isFinite(numeric)) {
                         return ['无数据', '专注度'];
                       }
-                      return [`${value.toFixed(1)}分`, '专注度'];
+                      return [`${numeric.toFixed(1)}分`, '专注度'];
                     }}
                   />
                   <Area

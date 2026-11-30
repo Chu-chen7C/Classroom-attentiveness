@@ -1,5 +1,4 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
-import { message } from 'antd';
 import { api } from '../services/api';
 
 export interface FaceDetectionResult {
@@ -17,9 +16,10 @@ interface UseFaceDetectionOptions {
 const DETECTION_INTERVAL = 300;
 
 export function useFaceDetection(options: UseFaceDetectionOptions = {}) {
-  const [isLoading, setIsLoading] = useState(false);
+  // 检测是持续轮询（300ms 一拍），不存在「一次性加载中」语义；
+  // 保留该字段兼容消费方，恒为 false。
+  const [isLoading] = useState(false);
   const [isDetecting, setIsDetecting] = useState(false);
-  const [error, setError] = useState<Error | null>(null);
   const [lastResult, setLastResult] = useState<FaceDetectionResult>({
     faceDetected: false,
     boundingBox: null,
@@ -27,7 +27,6 @@ export function useFaceDetection(options: UseFaceDetectionOptions = {}) {
   });
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const detectTimerRef = useRef<number | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const isProcessingRef = useRef(false);
@@ -155,7 +154,6 @@ export function useFaceDetection(options: UseFaceDetectionOptions = {}) {
   return {
     isLoading,
     isDetecting,
-    error,
     lastResult,
     startDetection,
     stopDetection,
