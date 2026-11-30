@@ -466,6 +466,34 @@ END
 GO
 
 -- ========================================
+-- 13. 性能索引（AttentionData 等热表）
+-- ========================================
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_attention_classroom_time' AND object_id = OBJECT_ID('dbo.AttentionData'))
+    CREATE INDEX idx_attention_classroom_time ON AttentionData(classroom_id, timestamp);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_attention_classroom_session' AND object_id = OBJECT_ID('dbo.AttentionData'))
+    CREATE INDEX idx_attention_classroom_session ON AttentionData(classroom_id, session_id);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_attention_student_time' AND object_id = OBJECT_ID('dbo.AttentionData'))
+    CREATE INDEX idx_attention_student_time ON AttentionData(student_id, timestamp);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_behavior_classroom_session_time' AND object_id = OBJECT_ID('dbo.BehaviorDetail'))
+    CREATE INDEX idx_behavior_classroom_session_time ON BehaviorDetail(classroom_id, session_id, recorded_at);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_sessions_classroom_start' AND object_id = OBJECT_ID('dbo.ClassSessions'))
+    CREATE INDEX idx_sessions_classroom_start ON ClassSessions(classroom_id, start_time DESC);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_interactions_schedule_date' AND object_id = OBJECT_ID('dbo.ClassInteractions'))
+    CREATE INDEX idx_interactions_schedule_date ON ClassInteractions(schedule_id, interaction_date);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_responses_interaction_question' AND object_id = OBJECT_ID('dbo.InteractionResponses'))
+    CREATE INDEX idx_responses_interaction_question ON InteractionResponses(interaction_id, question_id);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_responses_interaction_student' AND object_id = OBJECT_ID('dbo.InteractionResponses'))
+    CREATE INDEX idx_responses_interaction_student ON InteractionResponses(interaction_id, student_id);
+GO
+
+-- ========================================
 -- 初始数据: 默认管理员账号
 -- 密码为 123456 的 SHA256 hash
 -- SHA256('123456') = 8d969eef6ecad3c29a3a629280e686cf0c3f5d5a86aff3ca12020c923adc6c92
