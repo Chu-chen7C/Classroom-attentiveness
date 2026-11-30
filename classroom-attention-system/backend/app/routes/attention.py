@@ -1,7 +1,10 @@
 from flask import Blueprint, request, jsonify, g
 from datetime import datetime, timedelta
 import logging
+import threading
+import time as _time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from app.database import execute_query, execute_one, execute_insert, execute_update
 from app.utils.auth import token_required, teacher_required
 from app.utils.datetime import format_datetime, parse_datetime
@@ -34,6 +37,34 @@ _active_sessions: dict = {}
 
 # 日汇总自愈：每个班级每天最多回填一次，避免空表时反复 MERGE
 _focus_backfill_done: dict = {}
+
+# 历史复盘结果短期缓存：同一班级/窗口 60 秒内直接命中，避免重复全量计算
+_REVIEW_CACHE: dict = {}
+_REVIEW_CACHE_TTL = 60.0
+_REVIEW_CACHE_LIMIT = 32
+_review_cache_lock = threading.Lock()
+
+
+def _review_cache_get(key):
+    now = _time.time()
+    with _review_cache_lock:
+        entry = _REVIEW_CACHE.get(key)
+        if not entry:
+            return None
+        if now - entry[0] > _REVIEW_CACHE_TTL:
+            _REVIEW_CACHE.pop(key, None)
+            return None
+        return entry[1]
+
+
+def _review_cache_set(key, value):
+    now = _time.time()
+    with _review_cache_lock:
+        if len(_REVIEW_CACHE) >= _REVIEW_CACHE_LIMIT:
+            oldest = sorted(_REVIEW_CACHE.items(), key=lambda kv: kv[1][0])[:8]
+            for stale_key, _ in oldest:
+                _REVIEW_CACHE.pop(stale_key, None)
+        _REVIEW_CACHE[key] = (now, value)
 
 
 @attention_bp.before_request
@@ -761,6 +792,11 @@ def review_history(classroom_id):
         '0', 'false', 'no',
     )
 
+    cache_key = (classroom_id, days, limit, only_with_data)
+    cached = _review_cache_get(cache_key)
+    if cached is not None:
+        return jsonify(cached)
+
     finalize_orphan_sessions(classroom_id)
 
     # 使用安全的查询构建器（限制返回会话数，避免一次拉取过多历史）
@@ -769,11 +805,12 @@ def review_history(classroom_id):
     )
     sessions = execute_query(sessions_sql, sessions_params)
 
-    session_list = []
     scope_ad = session_scope_ad('ad')
     scope_bd = session_scope_bd('bd')
-    for s in sessions:
+
+    def build_session(s):
         from app.services.attention_scoring import sql_count_high, sql_count_low, sql_count_medium
+        from app.utils.timeline_window import aggregate_timeline_windows, fusion_window_sec
 
         sess_params = session_scope_params(s['session_id'], s['start_time'], s['end_time'])
 
@@ -810,7 +847,6 @@ def review_history(classroom_id):
                ORDER BY bd.recorded_at ASC""",
             (classroom_id, *sess_params),
         )
-        from app.utils.timeline_window import aggregate_timeline_windows, fusion_window_sec
 
         timeline_data = aggregate_timeline_windows(timeline_raw, time_key='start_time')
         window_sec = fusion_window_sec()
@@ -819,10 +855,10 @@ def review_history(classroom_id):
             classroom_id, s['session_id'], s['start_time'], s['end_time'],
         )
         if only_with_data and not live['hasData']:
-            continue
+            return None
 
         eff = effective_session_fields(s, live)
-        session_list.append({
+        return {
             'id': str(s['id']),
             'sessionId': s['session_id'],
             'classroomName': s['classroom_name'],
@@ -837,15 +873,21 @@ def review_history(classroom_id):
             'students': [_serialize_review_student(sd) for sd in students_data],
             'timeline': [_serialize_review_timeline(t) for t in timeline_data],
             'windowSeconds': window_sec,
-        })
+        }
+
+    # 会话之间互不依赖，并行查询（数据库连接池上限 10，这里 4 路足够）
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        built = list(pool.map(build_session, sessions))
+    session_list = [item for item in built if item]
 
     overall_stats = _get_overall_classroom_stats(classroom_id, days)
-
-    return jsonify({
+    payload = {
         'sessions': session_list,
         'totalSessions': len(session_list),
-        'overallStats': overall_stats
-    })
+        'overallStats': overall_stats,
+    }
+    _review_cache_set(cache_key, payload)
+    return jsonify(payload)
 
 
 def _calculate_session_stats(session_id):
