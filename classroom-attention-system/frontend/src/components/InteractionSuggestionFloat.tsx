@@ -46,6 +46,7 @@ const InteractionSuggestionFloat = ({
   sessionId,
 }: InteractionSuggestionFloatProps) => {
   const [suggestions, setSuggestions] = useState<InteractionSuggestion[]>([]);
+  const [effects, setEffects] = useState<InteractionSuggestion[]>([]);
   const [activeSuggestion, setActiveSuggestion] = useState<InteractionSuggestion | null>(null);
   const [isMinimized, setIsMinimized] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -100,6 +101,20 @@ const InteractionSuggestionFloat = ({
           }
           return list[0] || null;
         });
+
+        // 已执行建议的效果（后端会在执行 10 分钟后自动回收）
+        try {
+          const executed = await getSuggestions(classroomId, 'executed');
+          if (mountedRef.current) {
+            setEffects(
+              executed
+                .filter((item) => item.effect === 'effective' || item.effect === 'ineffective')
+                .slice(0, 5),
+            );
+          }
+        } catch {
+          // 效果列表失败不影响主流程
+        }
       } catch (err: unknown) {
         if (!options.silent) {
           const aborted =
@@ -343,6 +358,7 @@ const InteractionSuggestionFloat = ({
               </Space>
             </div>
           ) : (
+            <>
             <List
               dataSource={suggestions}
               locale={{ emptyText: '暂无 AI 建议，请确保监控已写入数据后点击刷新' }}
@@ -391,6 +407,35 @@ const InteractionSuggestionFloat = ({
                 </List.Item>
               )}
             />
+            {effects.length > 0 && (
+              <div style={{ marginTop: 12, borderTop: '1px solid #f0f0f0', paddingTop: 8 }}>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  已执行效果（执行 10 分钟后自动回收）
+                </Text>
+                {effects.map((item) => {
+                  const delta = item.effectDelta ?? 0;
+                  return (
+                    <Space
+                      key={item.id}
+                      style={{ width: '100%', justifyContent: 'space-between', marginTop: 6 }}
+                    >
+                      <Text ellipsis style={{ maxWidth: 190, fontSize: 12 }}>
+                        {item.title}
+                      </Text>
+                      <Space size={4}>
+                        <Text style={{ fontSize: 12, color: delta >= 0 ? '#52c41a' : '#f5222d' }}>
+                          {delta >= 0 ? '+' : ''}{delta.toFixed(2)} 分
+                        </Text>
+                        <Tag color={item.effect === 'effective' ? 'green' : 'default'}>
+                          {item.effect === 'effective' ? '有效' : '不明显'}
+                        </Tag>
+                      </Space>
+                    </Space>
+                  );
+                })}
+              </div>
+            )}
+            </>
           )}
         </Spin>
       </Card>

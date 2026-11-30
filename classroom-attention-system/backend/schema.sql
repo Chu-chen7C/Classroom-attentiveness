@@ -439,7 +439,7 @@ BEGIN
         weight DECIMAL(4,2) NOT NULL DEFAULT 1,
         created_at DATETIME2 NOT NULL DEFAULT GETDATE(),
         CONSTRAINT FK_Questions_Interaction FOREIGN KEY (interaction_id) REFERENCES ClassInteractions(id),
-        CONSTRAINT CK_Questions_Type CHECK (question_type IN ('choice', 'blank'))
+        CONSTRAINT CK_Questions_Type CHECK (question_type IN ('choice', 'blank', 'poll'))
     );
     CREATE INDEX idx_questions_interaction ON InteractionQuestions(interaction_id, order_no);
 END

@@ -357,6 +357,26 @@ def _build_realtime_summary(records: list, enrolled_count: int) -> dict:
     }
 
 
+@attention_bp.route('/alerts', methods=['GET'])
+@teacher_required
+def get_attention_alerts():
+    """实时课堂警报：近 N 分钟的班级专注/姿态/识别率提示。"""
+    classroom_id = request.args.get('classroomId')
+    if not classroom_id:
+        return jsonify({'error': '缺少 classroomId', 'code': 400}), 400
+    try:
+        classroom_id_int = int(classroom_id)
+    except (TypeError, ValueError):
+        return jsonify({'error': 'classroomId 无效', 'code': 400}), 400
+    try:
+        window_minutes = int(request.args.get('windowMinutes', 10))
+    except (TypeError, ValueError):
+        window_minutes = 10
+
+    from app.services.realtime_alerts import build_realtime_alerts
+    return jsonify(build_realtime_alerts(classroom_id_int, window_minutes))
+
+
 @attention_bp.route('/realtime/<int:classroom_id>', methods=['GET'])
 @token_required
 def get_realtime_data(classroom_id):

@@ -61,8 +61,8 @@ def _validate_questions(raw: Any) -> Tuple[Optional[List[Dict[str, Any]]], Optio
         if not isinstance(item, dict):
             return None, f'第 {index} 题格式不正确'
         qtype = str(item.get('type') or '').strip()
-        if qtype not in ('choice', 'blank'):
-            return None, f'第 {index} 题题型必须是选择题或填空题'
+        if qtype not in ('choice', 'blank', 'poll'):
+            return None, f'第 {index} 题题型必须是选择题、填空题或投票'
         stem = str(item.get('stem') or '').strip()
         if not stem:
             return None, f'第 {index} 题题干不能为空'
@@ -71,14 +71,18 @@ def _validate_questions(raw: Any) -> Tuple[Optional[List[Dict[str, Any]]], Optio
 
         options: List[str] = []
         correct = str(item.get('correctAnswer') or '').strip()
-        if qtype == 'choice':
+        if qtype in ('choice', 'poll'):
             options = _parse_options(item.get('options'))
             if len(options) < 2:
-                return None, f'第 {index} 题（选择题）至少需要 2 个选项'
+                return None, f'第 {index} 题至少需要 2 个选项'
             keys = [_OPTION_KEYS[i] for i in range(len(options))]
-            if correct.upper() not in keys:
-                return None, f'第 {index} 题请选择正确答案（{"、".join(keys)}）'
-            correct = correct.upper()
+            if qtype == 'choice':
+                if correct.upper() not in keys:
+                    return None, f'第 {index} 题请选择正确答案（{"、".join(keys)}）'
+                correct = correct.upper()
+            else:
+                # 投票没有标准答案，仅统计票数
+                correct = ''
         else:
             if not correct:
                 return None, f'第 {index} 题（填空题）请填写参考答案'
@@ -295,16 +299,40 @@ def interaction_detail(interaction_id: int):
         'weight': float(q['weight']),
         'attempts': int(q['attempts'] or 0),
         'correctCount': int(q['correct_count'] or 0),
+        'votes': [],
     } for q in question_rows]
+
+    poll_questions = [q for q in questions if q['type'] == 'poll' and q['options']]
+    if poll_questions:
+        vote_rows = execute_query(
+            """SELECT question_id, answer, COUNT(*) AS c
+               FROM InteractionResponses
+               WHERE interaction_id = ?
+               GROUP BY question_id, answer""",
+            (interaction_id,),
+        ) or []
+        counts = {}
+        for row in vote_rows:
+            counts[(str(row['question_id']), row['answer'] or '')] = int(row['c'])
+        for question in poll_questions:
+            question['votes'] = [
+                {
+                    'key': option['key'],
+                    'text': option['text'],
+                    'count': counts.get((question['id'], option['key']), 0),
+                }
+                for option in question['options']
+            ]
 
     student_rows = execute_query(
         """SELECT st.id, st.student_number, st.real_name,
-                  ISNULL(SUM(r.score), 0) AS score,
-                  COUNT(r.id) AS answered,
-                  SUM(CASE WHEN r.is_correct = 1 THEN 1 ELSE 0 END) AS correct
+                  ISNULL(SUM(CASE WHEN q.question_type <> 'poll' THEN r.score ELSE 0 END), 0) AS score,
+                  SUM(CASE WHEN q.question_type <> 'poll' THEN 1 ELSE 0 END) AS answered,
+                  SUM(CASE WHEN q.question_type <> 'poll' AND r.is_correct = 1 THEN 1 ELSE 0 END) AS correct
            FROM Students st
            LEFT JOIN InteractionResponses r
                   ON r.student_id = st.id AND r.interaction_id = ?
+           LEFT JOIN InteractionQuestions q ON q.id = r.question_id
            WHERE st.classroom_id = ?
            GROUP BY st.id, st.student_number, st.real_name
            ORDER BY score DESC, st.student_number""",
@@ -378,7 +406,7 @@ def add_response(interaction_id: int):
     if not student:
         return jsonify({'error': '学生不属于该互动绑定的班级', 'code': 404}), 404
 
-    is_correct = bool(data.get('isCorrect'))
+    is_correct = bool(data.get('isCorrect')) and question['question_type'] != 'poll'
     answer = str(data.get('answer') or '').strip()[:200]
     score = round(float(question['points']) * float(question['weight']), 2) if is_correct else 0.0
 
@@ -426,9 +454,11 @@ def student_interactions(student_id: int):
                   ISNULL(SUM(r.score), 0) AS score
            FROM InteractionResponses r
            JOIN ClassInteractions i ON i.id = r.interaction_id
+           JOIN InteractionQuestions q ON q.id = r.question_id
            JOIN Classrooms c ON c.id = i.classroom_id
            LEFT JOIN ClassSchedules s ON s.id = i.schedule_id
            WHERE r.student_id = ? AND i.teacher_id = ?
+             AND q.question_type <> 'poll'
            GROUP BY i.id, i.title, i.interaction_date, s.course_name, c.name
            ORDER BY i.interaction_date DESC, i.id DESC""",
         (student_id, teacher_id),
@@ -450,6 +480,7 @@ def student_interactions(student_id: int):
            JOIN InteractionQuestions q ON q.id = r.question_id
            JOIN ClassInteractions i ON i.id = r.interaction_id
            WHERE r.student_id = ? AND i.teacher_id = ?
+             AND q.question_type <> 'poll'
            ORDER BY r.responded_at DESC, r.id DESC""",
         (student_id, teacher_id),
     )

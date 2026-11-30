@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import {
   Row,
   Col,
@@ -36,7 +36,9 @@ import { getClassrooms, type Classroom } from '../../services/classroom';
 import {
   getRealtimeAttention,
   getRealtimeAttentionTrend,
+  getAttentionAlerts,
   type RealtimeAttentionSummary,
+  type AttentionAlert,
   classifyAttentionScore,
 } from '../../services/attention';
 import { useAttentionScoring } from '../../hooks/useAttentionScoring';
@@ -52,6 +54,7 @@ const RealtimeMonitor = () => {
   const [showSuggestion, setShowSuggestion] = useState(true);
   const [classrooms, setClassrooms] = useState<Classroom[]>([]);
   const [selectedClassroomId, setSelectedClassroomId] = useState<string>('');
+  const [alerts, setAlerts] = useState<AttentionAlert[]>([]);
 
   useEffect(() => {
     const loadClassrooms = async () => {
@@ -88,6 +91,25 @@ const RealtimeMonitor = () => {
       localStorage.setItem(ACTIVE_MONITOR_CLASSROOM_KEY, selectedClassroomId);
     }
   }, [selectedClassroomId]);
+
+  const loadAlerts = useCallback(async (classroomId: string) => {
+    try {
+      const result = await getAttentionAlerts(Number(classroomId));
+      setAlerts(result.alerts || []);
+    } catch {
+      // 警报获取失败不影响主看板
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!selectedClassroomId) {
+      setAlerts([]);
+      return;
+    }
+    void loadAlerts(selectedClassroomId);
+    const timer = window.setInterval(() => void loadAlerts(selectedClassroomId), 30000);
+    return () => window.clearInterval(timer);
+  }, [selectedClassroomId, loadAlerts]);
 
   const requestSeqRef = useRef(0);
   const lastErrorToastRef = useRef(0);
@@ -316,6 +338,20 @@ const RealtimeMonitor = () => {
           )}
         </Space>
       </Card>
+
+      {alerts.length > 0 && (
+        <Space direction="vertical" size={8} style={{ width: '100%', marginBottom: 24 }}>
+          {alerts.map((alert) => (
+            <Alert
+              key={alert.code}
+              type={alert.level === 'warning' || alert.level === 'critical' ? 'warning' : 'info'}
+              showIcon
+              message={alert.title}
+              description={alert.detail}
+            />
+          ))}
+        </Space>
+      )}
 
       {/* 统计卡片 */}
       <Row gutter={16} style={{ marginBottom: 24 }}>

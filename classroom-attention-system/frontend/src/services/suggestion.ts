@@ -16,6 +16,10 @@ interface SuggestionApiItem {
   triggerCondition?: string
   createdAt?: string
   source?: string
+  effect?: string
+  beforeAttentionRate?: number | null
+  afterAttentionRate?: number | null
+  effectDelta?: number | null
 }
 
 export interface GenerateSuggestionsResult {
@@ -49,6 +53,11 @@ function mapSuggestion(item: SuggestionApiItem): InteractionSuggestion {
     triggerCondition: item.triggerCondition,
     createdAt: item.createdAt,
     source: item.source,
+    status: item.status,
+    effect: item.effect,
+    beforeAttentionRate: item.beforeAttentionRate ?? null,
+    afterAttentionRate: item.afterAttentionRate ?? null,
+    effectDelta: item.effectDelta ?? null,
   };
 }
 

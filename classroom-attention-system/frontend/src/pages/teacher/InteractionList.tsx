@@ -130,6 +130,22 @@ const InteractionList = () => {
         message.error(`${label}：请填写题干`);
         return;
       }
+      if (question.type === 'poll') {
+        const options = collectOptions(question);
+        if (options.length < 2) {
+          message.error(`${label}：投票题至少填写 A、B 两个选项，且需按 A→D 顺序填写`);
+          return;
+        }
+        questions.push({
+          type: 'poll',
+          stem: question.stem.trim(),
+          options,
+          correctAnswer: '',
+          points: 1,
+          weight: 1,
+        });
+        continue;
+      }
       if (question.type === 'choice') {
         const options = collectOptions(question);
         if (options.length < 2) {
@@ -370,6 +386,7 @@ const InteractionList = () => {
                             options={[
                               { value: 'choice', label: '选择题' },
                               { value: 'blank', label: '填空题' },
+                              { value: 'poll', label: '投票（不计分）' },
                             ]}
                           />
                         </Form.Item>
@@ -409,26 +426,42 @@ const InteractionList = () => {
                             </Form.Item>
                           );
                         }
+
+                        const optionInputs = (
+                          <Row gutter={8}>
+                            {OPTION_KEYS.map((key, optionIndex) => (
+                              <Col span={6} key={key}>
+                                <Form.Item
+                                  name={[field.name, `option${key}`]}
+                                  label={`选项 ${key}`}
+                                  rules={[
+                                    {
+                                      required: optionIndex < 2,
+                                      message: '至少填写 A、B 两个选项',
+                                    },
+                                  ]}
+                                >
+                                  <Input maxLength={200} placeholder={`选项 ${key}`} />
+                                </Form.Item>
+                              </Col>
+                            ))}
+                          </Row>
+                        );
+
+                        if (type === 'poll') {
+                          return (
+                            <>
+                              {optionInputs}
+                              <Text type="secondary" style={{ fontSize: 12 }}>
+                                投票题没有标准答案，学生逐票计入票数，不计互动分。
+                              </Text>
+                            </>
+                          );
+                        }
+
                         return (
                           <>
-                            <Row gutter={8}>
-                              {OPTION_KEYS.map((key, optionIndex) => (
-                                <Col span={6} key={key}>
-                                  <Form.Item
-                                    name={[field.name, `option${key}`]}
-                                    label={`选项 ${key}`}
-                                    rules={[
-                                      {
-                                        required: optionIndex < 2,
-                                        message: '至少填写 A、B 两个选项',
-                                      },
-                                    ]}
-                                  >
-                                    <Input maxLength={200} placeholder={`选项 ${key}`} />
-                                  </Form.Item>
-                                </Col>
-                              ))}
-                            </Row>
+                            {optionInputs}
                             <Form.Item
                               name={[field.name, 'correctKey']}
                               label="正确答案"

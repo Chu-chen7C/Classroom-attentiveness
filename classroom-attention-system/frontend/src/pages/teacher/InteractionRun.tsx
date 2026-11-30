@@ -7,6 +7,7 @@ import {
   Col,
   Empty,
   Input,
+  Progress,
   Row,
   Select,
   Space,
@@ -22,6 +23,7 @@ import {
   LeftOutlined,
   ReloadOutlined,
   RightOutlined,
+  UserSwitchOutlined,
 } from '@ant-design/icons';
 import dayjs from 'dayjs';
 import { useNavigate, useParams } from 'react-router-dom';
@@ -45,6 +47,8 @@ const InteractionRun = () => {
   const [studentId, setStudentId] = useState<string>('');
   const [questionIndex, setQuestionIndex] = useState(0);
   const [blankAnswer, setBlankAnswer] = useState('');
+  const [calledIds, setCalledIds] = useState<string[]>([]);
+  const [picking, setPicking] = useState(false);
 
   const loadDetail = useCallback(async () => {
     if (!interactionId) return;
@@ -71,11 +75,14 @@ const InteractionRun = () => {
 
   const answeredQuestionIds = useMemo(() => {
     const ids = new Set<string>();
+    const pollIds = new Set(questions.filter((question) => question.type === 'poll').map((question) => question.id));
     (detail?.responses ?? []).forEach((response) => {
-      if (response.studentId === studentId) ids.add(response.questionId);
+      if (response.studentId === studentId && !pollIds.has(response.questionId)) {
+        ids.add(response.questionId);
+      }
     });
     return ids;
-  }, [detail, studentId]);
+  }, [detail, studentId, questions]);
 
   const submit = async (isCorrect: boolean, answer?: string) => {
     if (!currentQuestion || !studentId) {
@@ -91,7 +98,11 @@ const InteractionRun = () => {
         isCorrect,
       });
       message.success(
-        isCorrect ? `回答正确，+${result.score} 分（该生累计 ${result.studentTotal} 分）` : '已记为答错（0 分）',
+        currentQuestion.type === 'poll'
+          ? `已记录投票：${answer}`
+          : isCorrect
+            ? `回答正确，+${result.score} 分（该生累计 ${result.studentTotal} 分）`
+            : '已记为答错（0 分）',
       );
       setBlankAnswer('');
       await loadDetail();
@@ -105,6 +116,23 @@ const InteractionRun = () => {
   const handleChoice = (key: string) => {
     if (!currentQuestion) return;
     void submit(key === currentQuestion.correctAnswer, key);
+  };
+
+  const handleVote = (key: string) => {
+    if (!currentQuestion) return;
+    void submit(false, key);
+  };
+
+  const pickRandomStudent = () => {
+    if (students.length === 0) return;
+    const remaining = students.filter((student) => !calledIds.includes(student.id));
+    const pool = remaining.length > 0 ? remaining : students;
+    const picked = pool[Math.floor(Math.random() * pool.length)];
+    setStudentId(picked.id);
+    setCalledIds((previous) => (remaining.length > 0 ? [...previous, picked.id] : [picked.id]));
+    setPicking(true);
+    window.setTimeout(() => setPicking(false), 600);
+    message.success(`点名：${picked.name}`);
   };
 
   const meta = detail?.interaction;
@@ -157,6 +185,15 @@ const InteractionRun = () => {
                       label: `${student.name}（${student.studentNumber}）· ${student.score} 分`,
                     }))}
                   />
+                  <Button icon={<UserSwitchOutlined spin={picking} />} onClick={pickRandomStudent}>
+                    随机点名
+                  </Button>
+                  {calledIds.length > 0 && (
+                    <Tag>
+                      本轮已点 {calledIds.length}/{students.length}
+                      {calledIds.length >= students.length ? '（已全部点过，继续将重新开始）' : ''}
+                    </Tag>
+                  )}
                   {currentStudent && (
                     <Space size={6}>
                       <Tag color="blue">互动分 {currentStudent.score}</Tag>
@@ -187,12 +224,30 @@ const InteractionRun = () => {
               {currentQuestion && (
                 <Space direction="vertical" size={12} style={{ width: '100%' }}>
                   <Space size={8} wrap>
-                    <Tag color={currentQuestion.type === 'choice' ? 'geekblue' : 'purple'}>
-                      {currentQuestion.type === 'choice' ? '选择题' : '填空题'}
+                    <Tag
+                      color={
+                        currentQuestion.type === 'choice'
+                          ? 'geekblue'
+                          : currentQuestion.type === 'poll'
+                            ? 'gold'
+                            : 'purple'
+                      }
+                    >
+                      {currentQuestion.type === 'choice'
+                        ? '选择题'
+                        : currentQuestion.type === 'poll'
+                          ? '投票'
+                          : '填空题'}
                     </Tag>
-                    <Tag>分值 {currentQuestion.points}</Tag>
-                    <Tag>权重 {currentQuestion.weight}</Tag>
-                    <Tag>满分 {round(currentQuestion.points * currentQuestion.weight)}</Tag>
+                    {currentQuestion.type === 'poll' ? (
+                      <Tag>不计分</Tag>
+                    ) : (
+                      <>
+                        <Tag>分值 {currentQuestion.points}</Tag>
+                        <Tag>权重 {currentQuestion.weight}</Tag>
+                        <Tag>满分 {round(currentQuestion.points * currentQuestion.weight)}</Tag>
+                      </>
+                    )}
                     {answeredQuestionIds.has(currentQuestion.id) && <Tag color="green">该生已答</Tag>}
                   </Space>
 
@@ -200,7 +255,40 @@ const InteractionRun = () => {
                     第 {currentQuestion.order} 题：{currentQuestion.stem}
                   </Title>
 
-                  {currentQuestion.type === 'choice' ? (
+                  {currentQuestion.type === 'poll' ? (
+                    <Space direction="vertical" size={10} style={{ width: '100%' }}>
+                      {currentQuestion.options.map((option) => {
+                        const totalVotes = currentQuestion.votes.reduce((sum, vote) => sum + vote.count, 0);
+                        const voteCount = currentQuestion.votes.find((vote) => vote.key === option.key)?.count ?? 0;
+                        const percent = totalVotes > 0 ? Math.round((voteCount * 100) / totalVotes) : 0;
+                        return (
+                          <div key={option.key}>
+                            <Space style={{ width: '100%', justifyContent: 'space-between' }}>
+                              <Text>
+                                <Text strong style={{ marginRight: 6 }}>{option.key}.</Text>
+                                {option.text}
+                              </Text>
+                              <Space size={8}>
+                                <Text type="secondary">{voteCount} 票</Text>
+                                <Button
+                                  size="small"
+                                  type="primary"
+                                  loading={submitting}
+                                  onClick={() => handleVote(option.key)}
+                                >
+                                  +1 票
+                                </Button>
+                              </Space>
+                            </Space>
+                            <Progress percent={percent} showInfo={false} strokeColor="#faad14" size="small" />
+                          </div>
+                        );
+                      })}
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        投票不计对错、不计互动分，仅统计各选项票数；一名学生一票，重复点击会重复计数。
+                      </Text>
+                    </Space>
+                  ) : currentQuestion.type === 'choice' ? (
                     <Space direction="vertical" size={10} style={{ width: '100%' }}>
                       {currentQuestion.options.map((option) => (
                         <Button

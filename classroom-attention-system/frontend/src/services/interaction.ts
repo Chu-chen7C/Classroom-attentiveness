@@ -1,6 +1,6 @@
 import { api } from './api';
 
-export type QuestionType = 'choice' | 'blank';
+export type QuestionType = 'choice' | 'blank' | 'poll';
 
 export interface QuestionOption {
   key: string;
@@ -18,6 +18,7 @@ export interface InteractionQuestion {
   weight: number;
   attempts: number;
   correctCount: number;
+  votes: { key: string; text: string; count: number }[];
 }
 
 export interface InteractionStudent {
@@ -70,7 +71,7 @@ export interface QuestionPayload {
   type: QuestionType;
   stem: string;
   options?: string[];
-  correctAnswer: string;
+  correctAnswer?: string;
   points: number;
   weight: number;
 }

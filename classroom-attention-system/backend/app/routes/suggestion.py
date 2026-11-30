@@ -3,6 +3,7 @@ from datetime import datetime
 from app.database import execute_query, execute_one, execute_insert, execute_update
 from app.utils.auth import token_required, teacher_required
 from app.services.suggestion_service import generate_suggestions, evaluate_suggestion_effect
+from app.services.suggestion_effect import evaluate_pending_suggestions
 from app.services.ai_suggestion_service import (
     ai_suggestions_enabled,
     generate_ai_suggestions,
@@ -41,6 +42,11 @@ def _serialize_suggestion_row(s: dict) -> dict:
         'triggerCondition': s['trigger_condition'],
         'beforeAttentionRate': float(s['before_attention_rate']) if s['before_attention_rate'] else None,
         'afterAttentionRate': float(s['after_attention_rate']) if s['after_attention_rate'] else None,
+        'effectDelta': (
+            round(float(s['after_attention_rate']) - float(s['before_attention_rate']), 2)
+            if s['after_attention_rate'] is not None and s['before_attention_rate'] is not None
+            else None
+        ),
         'effect': s['effect'],
         'createdAt': _fmt(s['created_at']),
         'executedAt': _fmt(s['executed_at']),
@@ -96,6 +102,12 @@ def list_suggestions():
         session_id = request.args.get('sessionId')
         status_filter = request.args.get('status')
 
+        # 惰性回收：已执行且到期（10 分钟）的建议，读取时自动评估效果
+        try:
+            evaluate_pending_suggestions(int(classroom_id) if classroom_id else None)
+        except Exception:
+            pass
+
         conditions = []
         params = []
 
@@ -110,7 +122,7 @@ def list_suggestions():
             params.append(status_filter)
 
         # 仅返回 AI 生成的建议（trigger_condition 以 [AI] 标记）
-        conditions.append("sug.trigger_condition LIKE '[AI]%'")
+        conditions.append("sug.trigger_condition LIKE '[[]AI]%'")
 
         where_clause = " AND ".join(conditions) if conditions else "1=1"
 
@@ -145,7 +157,7 @@ def generate():
             existing = execute_query(
                 """SELECT sug.* FROM InteractionSuggestions sug
                    WHERE sug.classroom_id = ? AND sug.status = 'pending'
-                     AND sug.trigger_condition LIKE '[AI]%'
+                     AND sug.trigger_condition LIKE '[[]AI]%'
                    ORDER BY sug.created_at DESC""",
                 (classroom_id_int,),
             )
@@ -164,7 +176,7 @@ def generate():
             existing = execute_query(
                 """SELECT sug.* FROM InteractionSuggestions sug
                    WHERE sug.classroom_id = ? AND sug.status = 'pending'
-                     AND sug.trigger_condition LIKE '[AI]%'
+                     AND sug.trigger_condition LIKE '[[]AI]%'
                    ORDER BY sug.created_at DESC""",
                 (classroom_id_int,),
             )

@@ -258,3 +258,30 @@ export async function getHistoryReview(
   const params = options?.days ? `?days=${options.days}` : '';
   return api.get(`/attention/review/${classroomId}${params}`);
 }
+
+export interface AttentionAlert {
+  code: string
+  level: 'info' | 'warning' | 'critical' | string
+  title: string
+  detail: string
+  students?: Array<{ studentId: string; name: string; avgScore: number; samples: number }>
+}
+
+export interface AttentionAlertsResponse {
+  classroomId: string
+  windowMinutes: number
+  source: string
+  generatedAt: string
+  metrics: { samples: number; avgScore: number | null; highRate: number; lastAt: string | null }
+  alerts: AttentionAlert[]
+}
+
+/** 实时课堂警报：近 N 分钟低专注 / 姿态 / 识别率提示 */
+export async function getAttentionAlerts(
+  classroomId: number,
+  windowMinutes = 10
+): Promise<AttentionAlertsResponse> {
+  return api.get<AttentionAlertsResponse>(
+    `/attention/alerts?classroomId=${classroomId}&windowMinutes=${windowMinutes}`
+  );
+}

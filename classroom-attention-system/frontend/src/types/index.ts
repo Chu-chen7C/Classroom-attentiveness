@@ -40,6 +40,11 @@ export interface InteractionSuggestion {
   triggerCondition?: string;
   createdAt?: string;
   source?: string;
+  status?: string;
+  effect?: 'effective' | 'ineffective' | 'pending' | string;
+  beforeAttentionRate?: number | null;
+  afterAttentionRate?: number | null;
+  effectDelta?: number | null;
 }
 
 export interface AttentionData {
