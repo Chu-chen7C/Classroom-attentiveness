@@ -18,6 +18,7 @@ import ReportExport from './pages/teacher/ReportExport';
 import AgentAssistant from './pages/teacher/AgentAssistant';
 import ScheduleTimetable from './pages/teacher/ScheduleTimetable';
 import CourseData from './pages/teacher/CourseData';
+import StudentDetail from './pages/teacher/StudentDetail';
 import StudentHome from './pages/student/StudentHome';
 
 function App() {
@@ -124,6 +125,7 @@ function App() {
             <Route path="classes" element={<ClassManager />} />
             <Route path="schedule" element={<ScheduleTimetable />} />
             <Route path="schedule/:scheduleId/data" element={<CourseData />} />
+            <Route path="schedule/:scheduleId/students/:studentId" element={<StudentDetail />} />
             <Route path="face-register" element={<FaceRegister />} />
             {/* 监控页由 TeacherLayout 内常驻 CameraMonitor 渲染，避免重复挂载抢占摄像头 */}
             <Route path="monitor" element={null} />

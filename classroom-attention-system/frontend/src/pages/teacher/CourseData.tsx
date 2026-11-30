@@ -343,7 +343,7 @@ const CourseData = () => {
           <Space>
             学生明细
             <Text type="secondary" style={{ fontWeight: 400, fontSize: 12 }}>
-              共 {students.length} 人，按平均专注度排序
+              共 {students.length} 人，按平均专注度排序；点击任一学生查看个人专注画像
             </Text>
           </Space>
         }
@@ -360,6 +360,13 @@ const CourseData = () => {
             size="middle"
             scroll={{ x: 960 }}
             rowClassName={(row) => (row.samples === 0 ? 'course-row-empty' : '')}
+            onRow={(row) => ({
+              onClick: () => {
+                const targetDate = data?.window.date || date;
+                navigate(`/schedule/${scheduleId}/students/${row.id}?date=${targetDate}`);
+              },
+              style: { cursor: 'pointer' },
+            })}
           />
         )}
       </Card>

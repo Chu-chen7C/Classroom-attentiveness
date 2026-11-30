@@ -84,3 +84,61 @@ export interface CourseDataResponse {
 /** 某门课在指定日期、指定节次窗口内的逐学生专注度 */
 export const getCourseData = (id: string, date: string) =>
   api.get<CourseDataResponse>(`/schedules/${id}/data?date=${encodeURIComponent(date)}`);
+
+export interface StudentSeriesPoint {
+  minute: number;
+  label: string;
+  score: number | null;
+  level: 'high' | 'medium' | 'low' | 'none';
+  samples: number;
+  stateKey: string;
+  state: string;
+}
+
+export interface StudentDetailResponse {
+  schedule: ScheduleItem;
+  window: {
+    date: string;
+    startTime: string;
+    endTime: string;
+    startAt: string;
+    endAt: string;
+  };
+  student: { id: string; studentNumber: string; name: string };
+  source: 'behavior' | 'attention';
+  summary: {
+    avgScore: number | null;
+    level: 'high' | 'medium' | 'low' | 'none';
+    samples: number;
+    coverageRate: number;
+    coveredMinutes: number;
+    totalMinutes: number;
+    highMinutes: number;
+    mediumMinutes: number;
+    lowMinutes: number;
+    distractCount: number;
+    distractMinutes: number;
+    longestFocusMinutes: number;
+    volatility: number;
+    avgConfidence: number | null;
+    lastRecordedAt: string | null;
+  };
+  comparison: {
+    classAvg: number | null;
+    classHighRate: number;
+    delta: number | null;
+    percentile: number | null;
+  };
+  series: StudentSeriesPoint[];
+  composition: { state: string; minutes: number; ratio: number }[];
+  lowSegments: { start: string; end: string; minutes: number; avgScore: number | null }[];
+  events: { type: string; label: string; start: string; end: string; minutes: number }[];
+  trend: { date: string; label: string; avgScore: number | null; samples: number }[];
+  insight: { headline: string; detail: string; suggestion: string };
+}
+
+/** 单个学生在某次课程时间窗内的专注画像 */
+export const getStudentDetail = (scheduleId: string, studentId: string, date: string) =>
+  api.get<StudentDetailResponse>(
+    `/schedules/${scheduleId}/students/${studentId}?date=${encodeURIComponent(date)}`,
+  );

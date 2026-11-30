@@ -5,6 +5,7 @@
 """
 from datetime import date, datetime, time, timedelta
 from typing import Any, Dict, List, Optional, Tuple
+import statistics
 
 from flask import Blueprint, g, jsonify, request
 
@@ -46,6 +47,19 @@ _STATE_LABELS = {
     'mouth_open': '张嘴',
     'low_light': '光线不足',
 }
+
+# 视为「非专注」的状态（用于连续走神事件）
+_LOW_STATES = {'head_down', 'eyes_closed', 'eyes_closed_both', 'eyes_closed_single'}
+
+# 回退数据源 AttentionData 的姿态字段 → 展示名
+_POSTURE_LABELS = {
+    'forward_sitting': '正视前方',
+    'turn_side': '侧身',
+    'obvious_side': '明显转头',
+    'lie_on_desk': '趴桌',
+}
+
+_LEVEL_LABELS = {'high': '高专注', 'medium': '中等', 'low': '偏低', 'none': '无数据'}
 
 
 def _parse_date(value: Any, field: str) -> Optional[date]:
@@ -451,4 +465,395 @@ def schedule_course_data(schedule_id: int):
             'lowRate': round(low_total * 100.0 / total_samples, 1) if total_samples else 0.0,
         },
         'students': recorded + empty,
+    })
+
+
+# ---------------------------------------------------------------------------
+# 单个学生 · 单次课程专注画像
+# ---------------------------------------------------------------------------
+
+def _source_tables(source: str) -> Tuple[str, str]:
+    if source == 'behavior':
+        return 'BehaviorDetail', 'recorded_at'
+    return 'AttentionData', 'timestamp'
+
+
+def _fetch_student_frames(
+    classroom_id: int,
+    student_id: int,
+    source: str,
+    start: datetime,
+    end: datetime,
+) -> List[Dict[str, Any]]:
+    table, time_col = _source_tables(source)
+    state_col = 'state_type' if source == 'behavior' else 'posture_type'
+    return execute_query(
+        f"""SELECT {time_col} AS ts, attention_score, attention_level,
+                   {state_col} AS state, confidence
+            FROM {table}
+            WHERE classroom_id = ? AND student_id = ?
+              AND {time_col} >= ? AND {time_col} <= ?
+            ORDER BY {time_col}""",
+        (classroom_id, student_id, start, end),
+    )
+
+
+def _class_window_stats(classroom_id: int, source: str, start: datetime, end: datetime) -> Dict[str, Any]:
+    table, time_col = _source_tables(source)
+    high_min = attention_thresholds()['high_min']
+    row = execute_one(
+        f"""SELECT COUNT(*) AS samples,
+                   AVG(CAST(attention_score AS DECIMAL(9,4))) AS avg_score,
+                   SUM(CASE WHEN attention_score >= ? THEN 1 ELSE 0 END) AS high_count
+            FROM {table}
+            WHERE classroom_id = ? AND {time_col} >= ? AND {time_col} <= ?
+              AND attention_score IS NOT NULL""",
+        (high_min, classroom_id, start, end),
+    )
+    return row or {'samples': 0, 'avg_score': None, 'high_count': 0}
+
+
+def _student_averages(
+    classroom_id: int,
+    source: str,
+    start: datetime,
+    end: datetime,
+) -> List[Dict[str, Any]]:
+    table, time_col = _source_tables(source)
+    return execute_query(
+        f"""SELECT student_id, AVG(CAST(attention_score AS DECIMAL(9,4))) AS avg_score
+            FROM {table}
+            WHERE classroom_id = ? AND {time_col} >= ? AND {time_col} <= ?
+              AND student_id IS NOT NULL
+            GROUP BY student_id""",
+        (classroom_id, start, end),
+    )
+
+
+def _student_window_avg(
+    classroom_id: int,
+    student_id: int,
+    source: str,
+    start: datetime,
+    end: datetime,
+) -> Dict[str, Any]:
+    table, time_col = _source_tables(source)
+    row = execute_one(
+        f"""SELECT COUNT(*) AS samples, AVG(CAST(attention_score AS DECIMAL(9,4))) AS avg_score
+            FROM {table}
+            WHERE classroom_id = ? AND student_id = ?
+              AND {time_col} >= ? AND {time_col} <= ?""",
+        (classroom_id, student_id, start, end),
+    )
+    return row or {'samples': 0, 'avg_score': None}
+
+
+def _segments(series: List[Dict[str, Any]], predicate, min_len: int = 1) -> List[Tuple[int, int]]:
+    spans: List[Tuple[int, int]] = []
+    start_index = None
+    for index, item in enumerate(series):
+        matched = predicate(item)
+        if matched and start_index is None:
+            start_index = index
+        elif not matched and start_index is not None:
+            if index - start_index >= min_len:
+                spans.append((start_index, index - 1))
+            start_index = None
+    if start_index is not None and len(series) - start_index >= min_len:
+        spans.append((start_index, len(series) - 1))
+    return spans
+
+
+@schedule_bp.route('/<int:schedule_id>/students/<int:student_id>', methods=['GET'])
+@teacher_required
+def schedule_student_detail(schedule_id: int, student_id: int):
+    """单个学生在某次课程时间窗内的专注画像（结论 / 曲线 / 行为 / 稳定性 / 对比 / 建议）。"""
+    teacher_id = g.current_user['user_id']
+    schedule = _fetch_one(schedule_id, teacher_id)
+    if not schedule:
+        return jsonify({'error': '课程不存在或无权访问', 'code': 404}), 404
+
+    classroom_id = int(schedule['classroom_id'])
+    student = execute_one(
+        """SELECT id, student_number, real_name FROM Students
+           WHERE id = ? AND classroom_id = ?""",
+        (student_id, classroom_id),
+    )
+    if not student:
+        return jsonify({'error': '该学生不属于此课程绑定的班级', 'code': 404}), 404
+
+    date_text = request.args.get('date')
+    if date_text:
+        try:
+            day = datetime.strptime(str(date_text)[:10], '%Y-%m-%d').date()
+        except ValueError:
+            return jsonify({'error': 'date 格式应为 YYYY-MM-DD', 'code': 400}), 400
+    else:
+        today = date.today()
+        day = today + timedelta(days=int(schedule['weekday']) - today.isoweekday())
+
+    window = _window(schedule, day)
+    offset = _utc_offset()
+    thresholds = attention_thresholds()
+    high_min = float(thresholds['high_min'])
+    medium_min = float(thresholds['medium_min'])
+
+    probe = execute_one(
+        """SELECT COUNT(*) AS c FROM BehaviorDetail
+           WHERE classroom_id = ? AND recorded_at >= ? AND recorded_at <= ?""",
+        (classroom_id, window['utcStart'], window['utcEnd']),
+    )
+    source = 'behavior' if int((probe or {}).get('c') or 0) > 0 else 'attention'
+    if source == 'behavior':
+        src_start, src_end = window['utcStart'], window['utcEnd']
+    else:
+        src_start, src_end = window['startAt'], window['endAt']
+
+    frames = _fetch_student_frames(classroom_id, student_id, source, src_start, src_end)
+
+    def level_of(score: Optional[float]) -> str:
+        if score is None:
+            return 'none'
+        if score >= high_min:
+            return 'high'
+        if score >= medium_min:
+            return 'medium'
+        return 'low'
+
+    start_local = window['startAt']
+    total_minutes = int((window['endAt'] - start_local).total_seconds() // 60) + 1
+    buckets = [{'sum': 0.0, 'count': 0, 'states': {}} for _ in range(total_minutes)]
+
+    for frame in frames:
+        ts = frame['ts']
+        ts_local = ts + offset if source == 'behavior' else ts
+        index = int((ts_local - start_local).total_seconds() // 60)
+        if index < 0 or index >= total_minutes:
+            continue
+        bucket = buckets[index]
+        if frame['attention_score'] is not None:
+            bucket['sum'] += float(frame['attention_score'])
+            bucket['count'] += 1
+        raw_state = frame.get('state')
+        if raw_state:
+            bucket['states'][raw_state] = bucket['states'].get(raw_state, 0) + 1
+
+    series: List[Dict[str, Any]] = []
+    scores: List[float] = []
+    for index, bucket in enumerate(buckets):
+        label = (start_local + timedelta(minutes=index)).strftime('%H:%M')
+        score = round(bucket['sum'] / bucket['count'], 2) if bucket['count'] else None
+        if score is not None:
+            scores.append(score)
+        raw_state = ''
+        if bucket['states']:
+            raw_state = max(bucket['states'].items(), key=lambda kv: kv[1])[0]
+        if source == 'behavior':
+            state_label = _STATE_LABELS.get(raw_state, raw_state)
+        else:
+            state_label = _POSTURE_LABELS.get(raw_state, raw_state)
+        series.append({
+            'minute': index,
+            'label': label,
+            'score': score,
+            'level': level_of(score),
+            'samples': bucket['count'],
+            'stateKey': raw_state,
+            'state': state_label,
+        })
+
+    covered_minutes = sum(1 for bucket in buckets if bucket['count'] > 0)
+    coverage_rate = round(covered_minutes / total_minutes, 3) if total_minutes else 0.0
+
+    high_minutes = sum(1 for item in series if item['level'] == 'high')
+    medium_minutes = sum(1 for item in series if item['level'] == 'medium')
+    low_minutes = sum(1 for item in series if item['level'] == 'low')
+
+    low_spans = _segments(series, lambda item: item['score'] is not None and item['score'] < medium_min, 3)
+    low_segments = []
+    for start_index, end_index in low_spans:
+        span_items = series[start_index:end_index + 1]
+        span_scores = [item['score'] for item in span_items if item['score'] is not None]
+        low_segments.append({
+            'start': series[start_index]['label'],
+            'end': series[end_index]['label'],
+            'minutes': end_index - start_index + 1,
+            'avgScore': round(sum(span_scores) / len(span_scores), 2) if span_scores else None,
+        })
+    low_segments.sort(key=lambda item: item['minutes'], reverse=True)
+
+    focus_spans = _segments(series, lambda item: item['score'] is not None and item['score'] >= medium_min)
+    longest_focus = max((end - start + 1 for start, end in focus_spans), default=0)
+
+    # 连续低头 / 闭眼事件（仅 behavior 源有 state_type）
+    events: List[Dict[str, Any]] = []
+    if source == 'behavior':
+        low_rows = [
+            ((frame['ts'] + offset), frame['state'])
+            for frame in frames
+            if frame.get('state') in _LOW_STATES
+        ]
+        run_start = None
+        last_ts = None
+        runs: List[Tuple[datetime, datetime]] = []
+        for ts_local, _state in low_rows:
+            if last_ts is None or (ts_local - last_ts).total_seconds() > 20:
+                if run_start is not None and last_ts is not None:
+                    if (last_ts - run_start).total_seconds() >= 60:
+                        runs.append((run_start, last_ts))
+                run_start = ts_local
+            last_ts = ts_local
+        if run_start is not None and last_ts is not None and (last_ts - run_start).total_seconds() >= 60:
+            runs.append((run_start, last_ts))
+        runs.sort(key=lambda item: (item[1] - item[0]), reverse=True)
+        for run_begin, run_end in runs[:3]:
+            events.append({
+                'type': 'head_down',
+                'label': '持续低头/闭眼',
+                'start': run_begin.strftime('%H:%M'),
+                'end': run_end.strftime('%H:%M'),
+                'minutes': round((run_end - run_begin).total_seconds() / 60, 1),
+            })
+
+    composition_counts: Dict[str, int] = {}
+    for item in series:
+        if not item['samples']:
+            continue
+        key = item['state'] or '未识别'
+        composition_counts[key] = composition_counts.get(key, 0) + 1
+    composition_total = sum(composition_counts.values())
+    composition = [
+        {'state': name, 'minutes': count, 'ratio': round(count / composition_total, 3)}
+        for name, count in sorted(composition_counts.items(), key=lambda kv: kv[1], reverse=True)
+    ] if composition_total else []
+
+    avg_score = round(sum(scores) / len(scores), 2) if scores else None
+    volatility = round(statistics.pstdev(scores), 2) if len(scores) >= 2 else 0.0
+    confidences = [float(frame['confidence']) for frame in frames if frame.get('confidence') is not None]
+    avg_confidence = round(sum(confidences) / len(confidences), 3) if confidences else None
+    last_at = None
+    if frames:
+        last_raw = frames[-1]['ts']
+        last_at = (last_raw + offset if source == 'behavior' else last_raw).isoformat(timespec='seconds')
+
+    class_stats = _class_window_stats(classroom_id, source, src_start, src_end)
+    class_avg = (
+        round(float(class_stats['avg_score']), 2)
+        if class_stats and class_stats.get('avg_score') is not None
+        else None
+    )
+    class_samples = int((class_stats or {}).get('samples') or 0)
+    class_high_rate = (
+        round(int(class_stats.get('high_count') or 0) * 100.0 / class_samples, 1)
+        if class_samples
+        else 0.0
+    )
+
+    percentile = None
+    if avg_score is not None:
+        averages = _student_averages(classroom_id, source, src_start, src_end)
+        if averages:
+            not_worse = sum(1 for row in averages if float(row['avg_score']) <= avg_score)
+            percentile = round(not_worse * 100.0 / len(averages), 0)
+
+    # 近 5 周同一门课的趋势
+    trend = []
+    for weeks_ago in range(4, -1, -1):
+        target_day = day - timedelta(days=7 * weeks_ago)
+        target_window = _window(schedule, target_day)
+        if source == 'behavior':
+            target_start, target_end = target_window['utcStart'], target_window['utcEnd']
+        else:
+            target_start, target_end = target_window['startAt'], target_window['endAt']
+        row = _student_window_avg(classroom_id, student_id, source, target_start, target_end)
+        trend.append({
+            'date': target_day.isoformat(),
+            'label': target_day.strftime('%m-%d'),
+            'avgScore': round(float(row['avg_score']), 2) if row.get('avg_score') is not None else None,
+            'samples': int(row.get('samples') or 0),
+        })
+
+    # 结论与建议（规则生成，避免依赖外部模型时延）
+    delta = round(avg_score - class_avg, 2) if (avg_score is not None and class_avg is not None) else None
+    headline_parts = []
+    if avg_score is not None:
+        headline_parts.append(f"平均 {avg_score:.1f} 分（{_LEVEL_LABELS[level_of(avg_score)]}）")
+        if delta is not None:
+            headline_parts.append(f"{'高于' if delta >= 0 else '低于'}班级 {abs(delta):.1f} 分")
+    else:
+        headline_parts.append('本节未采集到该生数据')
+    headline = '，'.join(headline_parts)
+
+    detail_parts = []
+    if low_segments:
+        worst = low_segments[0]
+        detail_parts.append(
+            f"低专注主要集中在 {worst['start']}–{worst['end']}（{worst['minutes']} 分钟，均值 {worst['avgScore']}）"
+        )
+    if longest_focus:
+        detail_parts.append(f"最长连续专注 {longest_focus} 分钟")
+    if volatility >= 1.5:
+        detail_parts.append(f"专注度波动较大（标准差 {volatility}）")
+    elif scores:
+        detail_parts.append('整体节奏较平稳')
+    detail = '；'.join(detail_parts) if detail_parts else '暂无可分析的时间段数据'
+
+    if coverage_rate < 0.6 and avg_score is not None:
+        suggestion = '该生识别覆盖率偏低，结论仅供参考；建议先确认座位视野与人脸录入情况。'
+    elif low_segments:
+        worst = low_segments[0]
+        suggestion = f"建议在 {worst['start']} 前后安排一次提问、板书或短暂讨论，打断持续低专注。"
+    elif avg_score is not None:
+        suggestion = '本节状态稳定，可维持当前节奏；如需提升，可在中后段增加互动。'
+    else:
+        suggestion = '本节课未采集到该生数据，无法给出建议。'
+
+    return jsonify({
+        'schedule': _serialize(schedule),
+        'window': {
+            'date': window['date'],
+            'startTime': window['startTime'],
+            'endTime': window['endTime'],
+            'startAt': window['startAt'].isoformat(timespec='seconds'),
+            'endAt': window['endAt'].isoformat(timespec='seconds'),
+        },
+        'student': {
+            'id': str(student['id']),
+            'studentNumber': student['student_number'],
+            'name': student['real_name'],
+        },
+        'source': source,
+        'summary': {
+            'avgScore': avg_score,
+            'level': level_of(avg_score),
+            'samples': len(frames),
+            'coverageRate': coverage_rate,
+            'coveredMinutes': covered_minutes,
+            'totalMinutes': total_minutes,
+            'highMinutes': high_minutes,
+            'mediumMinutes': medium_minutes,
+            'lowMinutes': low_minutes,
+            'distractCount': len(low_segments),
+            'distractMinutes': sum(item['minutes'] for item in low_segments),
+            'longestFocusMinutes': longest_focus,
+            'volatility': volatility,
+            'avgConfidence': avg_confidence,
+            'lastRecordedAt': last_at,
+        },
+        'comparison': {
+            'classAvg': class_avg,
+            'classHighRate': class_high_rate,
+            'delta': delta,
+            'percentile': percentile,
+        },
+        'series': series,
+        'composition': composition,
+        'lowSegments': low_segments[:3],
+        'events': events,
+        'trend': trend,
+        'insight': {
+            'headline': headline,
+            'detail': detail,
+            'suggestion': suggestion,
+        },
     })
