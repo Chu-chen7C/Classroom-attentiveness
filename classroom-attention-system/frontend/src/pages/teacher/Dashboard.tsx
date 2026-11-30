@@ -1,6 +1,6 @@
  
 import { useState, useEffect } from 'react';
-import { Row, Col, Card, Button, List, Progress, Space, Avatar, Badge, Empty, Spin, message, Alert } from 'antd';
+import { Row, Col, Card, Button, List, Space, Avatar, Badge, Empty, Spin, message, Alert } from 'antd';
 import {
   PlayCircleOutlined,
   ArrowRightOutlined,
@@ -10,14 +10,10 @@ import {
 import HistoryIcon from '../../assets/历史数据.svg';
 import MonitorIcon from '../../assets/监控.svg';
 import FaceAddIcon from '../../assets/添加 加好友 添加朋友.svg';
-import FocusIcon from '../../assets/专注.svg';
-import HighIcon from '../../assets/高.svg';
-import MediumIcon from '../../assets/中等等级 (1).svg';
-import LowIcon from '../../assets/低于.svg';
 import TipIcon from '../../assets/提示.svg';
 import { useNavigate } from 'react-router-dom';
 import type { Classroom } from '../../types';
-import { getOverviewStats, getClassrooms } from '../../services/classroom';
+import { getClassrooms } from '../../services/classroom';
 import {
   getHistoryReview,
   getFocusStatDaily,
@@ -31,12 +27,6 @@ const Dashboard = () => {
   const navigate = useNavigate();
   const { scoreColor } = useAttentionScoring();
   const [currentClassroom, setCurrentClassroom] = useState<Classroom | null>(null);
-  const [attentionStats, setAttentionStats] = useState({
-    avgScore: 0,
-    highRate: 0,
-    mediumRate: 0,
-    lowRate: 0,
-  });
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [rankLoading, setRankLoading] = useState(false);
@@ -56,19 +46,8 @@ const Dashboard = () => {
       setLoading(true);
       setLoadError(null);
       try {
-        const [stats, classrooms] = await Promise.all([
-          getOverviewStats(),
-          getClassrooms(),
-        ]);
+        const classrooms = await getClassrooms();
         if (cancelled) return;
-
-        const high = stats.highAttentionRate || 0;
-        setAttentionStats({
-          avgScore: stats.avgAttentionScore || 0,
-          highRate: high,
-          mediumRate: Math.max(0, 100 - high * 2),
-          lowRate: Math.max(0, 100 - high - Math.max(0, 100 - high * 2)),
-        });
 
         if (classrooms.length > 0) {
           const latest = classrooms[0];
@@ -149,45 +128,7 @@ const Dashboard = () => {
     },
   ];
 
-  const statCards = [
-    {
-      title: '平均专注度',
-      value: attentionStats.avgScore,
-      suffix: '/10',
-      precision: 1,
-      color: '#667eea',
-      bgColor: 'linear-gradient(135deg, #667eea20 0%, #764ba220 100%)',
-      icon: <img src={FocusIcon} style={{ width: 36, height: 36, filter: 'brightness(0) invert(1)' }} />,
-      progress: attentionStats.avgScore * 10,
-    },
-    {
-      title: '高专注占比',
-      value: attentionStats.highRate,
-      suffix: '%',
-      color: '#52c41a',
-      bgColor: 'linear-gradient(135deg, #52c41a20 0%, #389e0d20 100%)',
-      icon: <img src={HighIcon} style={{ width: 36, height: 36, filter: 'brightness(0) invert(1)' }} />,
-      progress: attentionStats.highRate,
-    },
-    {
-      title: '中专注占比',
-      value: attentionStats.mediumRate,
-      suffix: '%',
-      color: '#faad14',
-      bgColor: 'linear-gradient(135deg, #faad1420 0%, #d4880620 100%)',
-      icon: <img src={MediumIcon} style={{ width: 36, height: 36, filter: 'brightness(0) invert(1)' }} />,
-      progress: attentionStats.mediumRate,
-    },
-    {
-      title: '低专注占比',
-      value: attentionStats.lowRate,
-      suffix: '%',
-      color: '#ff4d4f',
-      bgColor: 'linear-gradient(135deg, #ff4d4f20 0%, #cf132220 100%)',
-      icon: <img src={LowIcon} style={{ width: 36, height: 36, filter: 'brightness(0) invert(1)' }} />,
-      progress: attentionStats.lowRate,
-    },
-  ];
+
 
   if (loading) {
     return (
@@ -319,64 +260,6 @@ const Dashboard = () => {
         ))}
       </Row>
 
-      <Row gutter={16} style={{ marginBottom: 24 }}>
-        {statCards.map((stat, index) => (
-          <Col xs={24} sm={12} lg={6} key={index}>
-            <Card
-              style={{
-                borderRadius: 16,
-                border: 'none',
-                background: stat.bgColor,
-              }}
-              styles={{ body: { padding: 24 } }}
-            >
-              <Space align="start" size={16}>
-                <div
-                  style={{
-                    width: 50,
-                    height: 50,
-                    borderRadius: 14,
-                    background: stat.color,
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    fontSize: 24,
-                    color: '#fff',
-                  }}
-                >
-                  {stat.icon}
-                </div>
-                <div style={{ flex: 1 }}>
-                  <div style={{ color: '#666', fontSize: 14, marginBottom: 4 }}>{stat.title}</div>
-                  <div
-                    style={{
-                      color: stat.color,
-                      fontSize: 28,
-                      fontWeight: 700,
-                      lineHeight: 1,
-                    }}
-                  >
-                    {typeof stat.value === 'number' && stat.precision
-                      ? stat.value.toFixed(stat.precision)
-                      : stat.value ?? '—'}
-                    <span style={{ fontSize: 16, fontWeight: 400, marginLeft: 4 }}>
-                      {stat.suffix}
-                    </span>
-                  </div>
-                </div>
-              </Space>
-              <Progress
-                percent={stat.progress}
-                showInfo={false}
-                strokeColor={stat.color}
-                trailColor="rgba(0,0,0,0.06)"
-                style={{ marginTop: 16 }}
-                size={6}
-              />
-            </Card>
-          </Col>
-        ))}
-      </Row>
 
       {currentClassroom && (
         <Row gutter={16} style={{ marginBottom: 24 }}>
