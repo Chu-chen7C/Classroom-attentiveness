@@ -5,6 +5,7 @@ import {
   Button,
   Card,
   Col,
+  DatePicker,
   Empty,
   Row,
   Space,
@@ -17,8 +18,11 @@ import {
 import type { ColumnsType } from 'antd/es/table';
 import {
   ArrowLeftOutlined,
+  CalendarOutlined,
   ClockCircleOutlined,
+  LeftOutlined,
   ReloadOutlined,
+  RightOutlined,
   TeamOutlined,
   TrophyOutlined,
   UserOutlined,
@@ -35,6 +39,7 @@ import {
   YAxis,
 } from 'recharts';
 import dayjs from 'dayjs';
+import type { Dayjs } from 'dayjs';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { getCourseData, type CourseDataResponse, type CourseStudentRow } from '../../services/schedule';
 import { useAttentionScoring } from '../../hooks/useAttentionScoring';
@@ -53,7 +58,7 @@ const LEVEL_META: Record<CourseStudentRow['level'], { label: string; color: stri
 const CourseData = () => {
   const navigate = useNavigate();
   const { scheduleId = '' } = useParams<{ scheduleId: string }>();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const date = searchParams.get('date') || '';
   const { highMin, mediumMin } = useAttentionScoring();
 
@@ -188,19 +193,37 @@ const CourseData = () => {
   const schedule = data?.schedule;
   const summary = data?.summary;
 
+  const goDate = (target: Dayjs) => setSearchParams({ date: target.format('YYYY-MM-DD') });
+  const baseDate = date ? dayjs(date) : dayjs();
+  const currentWeekOccurrence = () => {
+    const today = dayjs();
+    const monday = today.subtract((today.day() + 6) % 7, 'day').startOf('day');
+    return monday.add((schedule?.weekday ?? 1) - 1, 'day');
+  };
+
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
       <Card loading={loading && !data}>
         <Row gutter={[16, 16]} align="middle">
           <Col flex="auto">
             <Space direction="vertical" size={2}>
-              <Space>
+              <Space wrap>
                 <Button icon={<ArrowLeftOutlined />} onClick={() => navigate('/schedule')}>
                   返回课表
                 </Button>
                 <Button icon={<ReloadOutlined />} onClick={() => void loadData()} loading={loading}>
                   刷新
                 </Button>
+                <Button icon={<LeftOutlined />} onClick={() => goDate(baseDate.subtract(7, 'day'))} />
+                <Button onClick={() => goDate(currentWeekOccurrence())}>本周</Button>
+                <Button icon={<RightOutlined />} onClick={() => goDate(baseDate.add(7, 'day'))} />
+                <DatePicker
+                  value={date ? dayjs(date) : null}
+                  onChange={(value) => value && goDate(value)}
+                  allowClear={false}
+                  suffixIcon={<CalendarOutlined />}
+                  style={{ width: 150 }}
+                />
               </Space>
               <Title level={4} style={{ margin: '8px 0 0' }}>
                 {schedule?.courseName || '课程检测数据'}
@@ -234,7 +257,7 @@ const CourseData = () => {
           type="info"
           showIcon
           message="该时间段暂无采集数据"
-          description="可能这节课尚未开始、摄像头未开启，或学生人脸未注册导致无法识别。"
+          description={`${data?.window.date || ''} ${data?.window.startTime || ''}–${data?.window.endTime || ''} 没有检测记录。可切换到其他周次查看；若这节课尚未开始，请先在教室开启「摄像头监控」，学生专注度数据才会产生。`}
         />
       )}
 
