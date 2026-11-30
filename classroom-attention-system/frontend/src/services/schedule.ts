@@ -1,4 +1,4 @@
-import { api } from './api';
+import { api, apiUrl } from './api';
 
 export interface ScheduleItem {
   id: string;
@@ -142,3 +142,48 @@ export const getStudentDetail = (scheduleId: string, studentId: string, date: st
   api.get<StudentDetailResponse>(
     `/schedules/${scheduleId}/students/${studentId}?date=${encodeURIComponent(date)}`,
   );
+
+function filenameFromDisposition(header: string | null, fallback: string): string {
+  if (!header) return fallback;
+  const utf8 = /filename\*=UTF-8''([^;]+)/i.exec(header);
+  if (utf8?.[1]) {
+    try {
+      return decodeURIComponent(utf8[1]);
+    } catch {
+      return fallback;
+    }
+  }
+  const plain = /filename="?([^";]+)"?/i.exec(header);
+  return plain?.[1] || fallback;
+}
+
+/** 下载某门课某次课的课后报告（xlsx） */
+export async function downloadCourseReport(scheduleId: string, date: string): Promise<void> {
+  const response = await fetch(
+    apiUrl(`/schedules/${scheduleId}/report?date=${encodeURIComponent(date)}`),
+    { credentials: 'include' },
+  );
+  if (!response.ok) {
+    let text = '导出失败';
+    try {
+      const data = await response.json();
+      text = data?.error || text;
+    } catch {
+      // 非 JSON 响应，保留默认文案
+    }
+    throw new Error(text);
+  }
+  const blob = await response.blob();
+  const filename = filenameFromDisposition(
+    response.headers.get('Content-Disposition'),
+    `课后报告_${date}.xlsx`,
+  );
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
+}

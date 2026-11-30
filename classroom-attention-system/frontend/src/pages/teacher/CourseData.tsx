@@ -20,6 +20,7 @@ import {
   ArrowLeftOutlined,
   CalendarOutlined,
   ClockCircleOutlined,
+  DownloadOutlined,
   LeftOutlined,
   ReloadOutlined,
   RightOutlined,
@@ -41,7 +42,7 @@ import {
 import dayjs from 'dayjs';
 import type { Dayjs } from 'dayjs';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { getCourseData, type CourseDataResponse, type CourseStudentRow } from '../../services/schedule';
+import { getCourseData, downloadCourseReport, type CourseDataResponse, type CourseStudentRow } from '../../services/schedule';
 import { useAttentionScoring } from '../../hooks/useAttentionScoring';
 
 const { Title, Text } = Typography;
@@ -65,6 +66,7 @@ const CourseData = () => {
   const [data, setData] = useState<CourseDataResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
 
   const loadData = useCallback(async () => {
     if (!scheduleId) return;
@@ -85,6 +87,20 @@ const CourseData = () => {
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  const handleExport = async () => {
+    const targetDate = data?.window.date || date;
+    if (!scheduleId || !targetDate) return;
+    setExporting(true);
+    try {
+      await downloadCourseReport(scheduleId, targetDate);
+      message.success('课后报告已开始下载');
+    } catch (err: any) {
+      message.error(err?.message || '导出失败');
+    } finally {
+      setExporting(false);
+    }
+  };
 
   const students = data?.students ?? [];
 
@@ -213,6 +229,14 @@ const CourseData = () => {
                 </Button>
                 <Button icon={<ReloadOutlined />} onClick={() => void loadData()} loading={loading}>
                   刷新
+                </Button>
+                <Button
+                  type="primary"
+                  icon={<DownloadOutlined />}
+                  loading={exporting}
+                  onClick={() => void handleExport()}
+                >
+                  导出课后报告
                 </Button>
                 <Button icon={<LeftOutlined />} onClick={() => goDate(baseDate.subtract(7, 'day'))} />
                 <Button onClick={() => goDate(currentWeekOccurrence())}>本周</Button>

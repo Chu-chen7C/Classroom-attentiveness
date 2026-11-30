@@ -857,3 +857,314 @@ def schedule_student_detail(schedule_id: int, student_id: int):
             'suggestion': suggestion,
         },
     })
+
+
+# ---------------------------------------------------------------------------
+# 课后报告（Excel 导出）
+# ---------------------------------------------------------------------------
+
+def _student_rows_for_report(
+    classroom_id: int,
+    source: str,
+    start: datetime,
+    end: datetime,
+    high_min: float,
+    medium_min: float,
+) -> List[Dict[str, Any]]:
+    """逐学生聚合，额外统计高/中/低各自覆盖的分钟数。"""
+    table, time_col = _source_tables(source)
+    minute_bucket = f"DATEADD(minute, DATEDIFF(minute, 0, x.{time_col}), 0)"
+    sql = f"""
+        SELECT s.id AS student_id, s.student_number, s.real_name,
+               COUNT(x.id) AS samples,
+               AVG(CAST(x.attention_score AS DECIMAL(9,4))) AS avg_score,
+               COUNT(DISTINCT CASE WHEN x.attention_score >= ? THEN {minute_bucket} END) AS high_minutes,
+               COUNT(DISTINCT CASE WHEN x.attention_score >= ? AND x.attention_score < ?
+                    THEN {minute_bucket} END) AS medium_minutes,
+               COUNT(DISTINCT CASE WHEN x.attention_score < ? THEN {minute_bucket} END) AS low_minutes,
+               MAX(x.{time_col}) AS last_at
+        FROM Students s
+        LEFT JOIN {table} x
+               ON x.student_id = s.id
+              AND x.classroom_id = ?
+              AND x.{time_col} >= ?
+              AND x.{time_col} <= ?
+        WHERE s.classroom_id = ?
+        GROUP BY s.id, s.student_number, s.real_name
+    """
+    return execute_query(
+        sql,
+        (high_min, medium_min, high_min, medium_min, classroom_id, start, end, classroom_id),
+    )
+
+
+def _class_minute_series(
+    classroom_id: int,
+    source: str,
+    start_local: datetime,
+    end_local: datetime,
+) -> List[Dict[str, Any]]:
+    table, time_col = _source_tables(source)
+    offset = _utc_offset()
+    if source == 'behavior':
+        start_db, end_db = start_local - offset, end_local - offset
+    else:
+        start_db, end_db = start_local, end_local
+
+    rows = execute_query(
+        f"""SELECT {time_col} AS ts, attention_score
+            FROM {table}
+            WHERE classroom_id = ? AND {time_col} >= ? AND {time_col} <= ?
+              AND attention_score IS NOT NULL""",
+        (classroom_id, start_db, end_db),
+    )
+    total_minutes = int((end_local - start_local).total_seconds() // 60) + 1
+    buckets = [{'sum': 0.0, 'count': 0} for _ in range(total_minutes)]
+    for row in rows:
+        ts = row['ts']
+        local_ts = ts + offset if source == 'behavior' else ts
+        index = int((local_ts - start_local).total_seconds() // 60)
+        if 0 <= index < total_minutes:
+            buckets[index]['sum'] += float(row['attention_score'])
+            buckets[index]['count'] += 1
+
+    series = []
+    for index, bucket in enumerate(buckets):
+        label = (start_local + timedelta(minutes=index)).strftime('%H:%M')
+        score = round(bucket['sum'] / bucket['count'], 2) if bucket['count'] else None
+        series.append({'label': label, 'score': score})
+    return series
+
+
+@schedule_bp.route('/<int:schedule_id>/report', methods=['GET'])
+@teacher_required
+def schedule_course_report(schedule_id: int):
+    """导出某门课某次课的课后报告（xlsx）。"""
+    from io import BytesIO
+
+    from flask import send_file
+
+    from app.services.course_report import build_course_report_xlsx
+
+    teacher_id = g.current_user['user_id']
+    schedule = _fetch_one(schedule_id, teacher_id)
+    if not schedule:
+        return jsonify({'error': '课程不存在或无权访问', 'code': 404}), 404
+
+    date_text = request.args.get('date')
+    if date_text:
+        try:
+            day = datetime.strptime(str(date_text)[:10], '%Y-%m-%d').date()
+        except ValueError:
+            return jsonify({'error': 'date 格式应为 YYYY-MM-DD', 'code': 400}), 400
+    else:
+        today = date.today()
+        day = today + timedelta(days=int(schedule['weekday']) - today.isoweekday())
+
+    window = _window(schedule, day)
+    classroom_id = int(schedule['classroom_id'])
+    offset = _utc_offset()
+    thresholds = attention_thresholds()
+    high_min = float(thresholds['high_min'])
+    medium_min = float(thresholds['medium_min'])
+
+    probe = execute_one(
+        """SELECT COUNT(*) AS c FROM BehaviorDetail
+           WHERE classroom_id = ? AND recorded_at >= ? AND recorded_at <= ?""",
+        (classroom_id, window['utcStart'], window['utcEnd']),
+    )
+    source = 'behavior' if int((probe or {}).get('c') or 0) > 0 else 'attention'
+    if source == 'behavior':
+        src_start, src_end = window['utcStart'], window['utcEnd']
+    else:
+        src_start, src_end = window['startAt'], window['endAt']
+
+    rows = _student_rows_for_report(
+        classroom_id, source, src_start, src_end, high_min, medium_min,
+    )
+    dominant = (
+        _dominant_states(classroom_id, window['utcStart'], window['utcEnd'])
+        if source == 'behavior'
+        else {}
+    )
+
+    students: List[Dict[str, Any]] = []
+    for row in rows:
+        samples = int(row['samples'] or 0)
+        avg_score = float(row['avg_score']) if row['avg_score'] is not None else None
+        high_minutes = int(row['high_minutes'] or 0)
+        medium_minutes = int(row['medium_minutes'] or 0)
+        low_minutes = int(row['low_minutes'] or 0)
+        level_minutes = high_minutes + medium_minutes + low_minutes
+        last_at = row['last_at']
+        if last_at is not None and source == 'behavior':
+            last_at = last_at + offset
+        students.append({
+            'studentNumber': row['student_number'],
+            'name': row['real_name'],
+            'samples': samples,
+            'avgScore': round(avg_score, 2) if avg_score is not None else None,
+            'level': attention_level_from_score(avg_score) if avg_score is not None else 'none',
+            'highMinutes': high_minutes,
+            'mediumMinutes': medium_minutes,
+            'lowMinutes': low_minutes,
+            'highRate': round(high_minutes * 100.0 / level_minutes, 1) if level_minutes else 0.0,
+            'dominantState': dominant.get(int(row['student_id']), ''),
+            'lastAt': last_at.strftime('%m-%d %H:%M') if last_at is not None else None,
+        })
+
+    students.sort(key=lambda item: (-(item['avgScore'] or 0.0), item['name']))
+    recorded = [item for item in students if item['samples'] > 0]
+    empty = [item for item in students if item['samples'] == 0]
+    ordered_students = recorded + empty
+
+    series = _class_minute_series(classroom_id, source, window['startAt'], window['endAt'])
+    covered_minutes = sum(1 for item in series if item['score'] is not None)
+    low_spans = _segments(
+        series,
+        lambda item: item['score'] is not None and item['score'] < medium_min,
+        3,
+    )
+    low_segments = []
+    for start_index, end_index in low_spans:
+        span_scores = [item['score'] for item in series[start_index:end_index + 1] if item['score'] is not None]
+        low_segments.append({
+            'start': series[start_index]['label'],
+            'end': series[end_index]['label'],
+            'minutes': end_index - start_index + 1,
+            'avgScore': round(sum(span_scores) / len(span_scores), 2) if span_scores else None,
+        })
+    low_segments.sort(key=lambda item: item['minutes'], reverse=True)
+
+    total_samples = sum(item['samples'] for item in students)
+    weighted_avg = (
+        sum((item['avgScore'] or 0.0) * item['samples'] for item in recorded) / total_samples
+        if total_samples else None
+    )
+    covered_scores = [item['score'] for item in series if item['score'] is not None]
+    high_minutes_class = sum(1 for value in covered_scores if value >= high_min)
+    summary = {
+        'students': len(students),
+        'recordedStudents': len(recorded),
+        'samples': total_samples,
+        'avgScore': round(weighted_avg, 2) if weighted_avg is not None else None,
+        'highRate': round(high_minutes_class * 100.0 / len(covered_scores), 1) if covered_scores else 0.0,
+        'coveredMinutes': covered_minutes,
+        'totalMinutes': len(series),
+    }
+
+    interactions = execute_query(
+        """SELECT i.*, (SELECT COUNT(*) FROM InteractionQuestions q WHERE q.interaction_id = i.id) AS question_count,
+                  (SELECT COUNT(*) FROM InteractionResponses r WHERE r.interaction_id = i.id) AS response_count,
+                  (SELECT COUNT(DISTINCT r.student_id) FROM InteractionResponses r
+                     WHERE r.interaction_id = i.id) AS participant_count,
+                  (SELECT ISNULL(SUM(r.score), 0) FROM InteractionResponses r
+                     WHERE r.interaction_id = i.id) AS total_score
+           FROM ClassInteractions i
+           WHERE i.teacher_id = ? AND i.schedule_id = ? AND i.interaction_date = ?
+           ORDER BY i.id""",
+        (teacher_id, schedule_id, day),
+    ) or []
+    interaction_list = [{
+        'title': item['title'],
+        'questionCount': int(item['question_count'] or 0),
+        'responseCount': int(item['response_count'] or 0),
+        'participantCount': int(item['participant_count'] or 0),
+        'totalScore': round(float(item['total_score'] or 0), 2),
+    } for item in interactions]
+
+    interaction_students: List[Dict[str, Any]] = []
+    question_stats: List[Dict[str, Any]] = []
+    if interactions:
+        ids = [int(item['id']) for item in interactions]
+        placeholders = ','.join('?' for _ in ids)
+        interaction_students = execute_query(
+            f"""SELECT st.real_name,
+                       ISNULL(SUM(r.score), 0) AS score,
+                       COUNT(r.id) AS answered,
+                       SUM(CASE WHEN r.is_correct = 1 THEN 1 ELSE 0 END) AS correct
+                FROM InteractionResponses r
+                JOIN Students st ON st.id = r.student_id
+                JOIN InteractionQuestions q ON q.id = r.question_id
+                WHERE r.interaction_id IN ({placeholders})
+                  AND q.question_type <> 'poll'
+                GROUP BY st.id, st.real_name
+                ORDER BY score DESC""",
+            tuple(ids),
+        ) or []
+        interaction_students = [{
+            'name': item['real_name'],
+            'score': round(float(item['score'] or 0), 2),
+            'answered': int(item['answered'] or 0),
+            'correct': int(item['correct'] or 0),
+        } for item in interaction_students]
+
+        question_rows = execute_query(
+            f"""SELECT q.id, q.order_no, q.question_type, q.stem,
+                       COUNT(r.id) AS attempts,
+                       SUM(CASE WHEN r.is_correct = 1 THEN 1 ELSE 0 END) AS correct_count
+                FROM InteractionQuestions q
+                LEFT JOIN InteractionResponses r ON r.question_id = q.id
+                WHERE q.interaction_id IN ({placeholders})
+                GROUP BY q.id, q.order_no, q.question_type, q.stem
+                ORDER BY q.order_no""",
+            tuple(ids),
+        ) or []
+        vote_rows = execute_query(
+            f"""SELECT question_id, answer, COUNT(*) AS c
+                FROM InteractionResponses
+                WHERE interaction_id IN ({placeholders})
+                GROUP BY question_id, answer""",
+            tuple(ids),
+        ) or []
+        vote_counts = {}
+        for item in vote_rows:
+            vote_counts[(int(item['question_id']), item['answer'] or '')] = int(item['c'])
+
+        for item in question_rows:
+            stats = {
+                'order': int(item['order_no']),
+                'type': item['question_type'],
+                'stem': item['stem'],
+                'attempts': int(item['attempts'] or 0),
+                'correctCount': int(item['correct_count'] or 0),
+            }
+            if item['question_type'] == 'poll':
+                stats['votes'] = [
+                    {'key': key, 'count': vote_counts.get((int(item['id']), key), 0)}
+                    for key in ('A', 'B', 'C', 'D')
+                ]
+            question_stats.append(stats)
+
+    weekday_labels = ['', '周一', '周二', '周三', '周四', '周五', '周六', '周日']
+    payload = {
+        'course': {
+            'courseName': schedule['course_name'],
+            'classroomName': schedule.get('classroom_name') or '',
+            'lecturer': schedule.get('lecturer') or '',
+            'location': schedule.get('location') or '',
+            'weekdayLabel': weekday_labels[int(schedule['weekday'])],
+            'sectionLabel': f"第 {schedule['section_start']}"
+                            + (f"-{schedule['section_end']} 节" if int(schedule['section_end']) > int(schedule['section_start']) else ' 节'),
+        },
+        'window': {
+            'date': window['date'],
+            'startTime': window['startTime'],
+            'endTime': window['endTime'],
+        },
+        'summary': summary,
+        'students': ordered_students,
+        'lowSegments': low_segments[:3],
+        'interactions': interaction_list,
+        'interactionStudents': interaction_students,
+        'questionStats': question_stats,
+        'generatedAt': datetime.now().strftime('%Y-%m-%d %H:%M'),
+    }
+
+    content, filename = build_course_report_xlsx(payload)
+    return send_file(
+        BytesIO(content),
+        as_attachment=True,
+        download_name=filename,
+        mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    )
