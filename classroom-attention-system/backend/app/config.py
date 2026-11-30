@@ -143,7 +143,7 @@ class Config:
 
     # 智谱 GLM 大模型 — 实时监控互动建议
     AI_SUGGESTION_ENABLED = os.getenv('AI_SUGGESTION_ENABLED', 'true').lower() in ('1', 'true', 'yes')
-    AI_SUGGESTION_INTERVAL_MINUTES = int(os.getenv('AI_SUGGESTION_INTERVAL_MINUTES', '5'))
+    AI_SUGGESTION_INTERVAL_MINUTES = int(os.getenv('AI_SUGGESTION_INTERVAL_MINUTES', '10'))
     GLM_API_KEY = os.getenv('GLM_API_KEY', '')
     GLM_API_BASE = os.getenv('GLM_API_BASE', 'https://open.bigmodel.cn/api/paas/v4')
     GLM_MODEL = os.getenv('GLM_MODEL', 'glm-4.5-air')

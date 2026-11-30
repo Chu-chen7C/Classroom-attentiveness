@@ -11,8 +11,38 @@ from app.services.ai_suggestion_service import (
     mark_ai_generated,
 )
 from app.config import Config
+from app.utils.access import (
+    can_access_classroom,
+    can_access_suggestion,
+    current_user_from_request,
+)
 
 suggestion_bp = Blueprint('suggestion', __name__)
+
+
+@suggestion_bp.before_request
+def _guard_suggestion_scope():
+    """越权保护：教师只能访问自己班级的建议（IDOR 防护）。"""
+    if request.method == 'OPTIONS':
+        return None
+    user = current_user_from_request()
+    if not user:
+        return None
+    view_args = request.view_args or {}
+    payload = {}
+    if request.method in ('POST', 'PUT', 'PATCH'):
+        payload = request.get_json(silent=True) or {}
+
+    suggestion_id = view_args.get('suggestion_id')
+    if suggestion_id is not None and not can_access_suggestion(suggestion_id, user):
+        return jsonify({'error': '无权访问该建议', 'code': 403}), 403
+
+    classroom_id = request.args.get('classroomId')
+    if classroom_id is None:
+        classroom_id = payload.get('classroomId')
+    if classroom_id is not None and not can_access_classroom(classroom_id, user):
+        return jsonify({'error': '无权访问该班级数据', 'code': 403}), 403
+    return None
 
 _PRIORITY_UI_MAP = {
     'P0': 'high',
@@ -55,9 +85,11 @@ def _serialize_suggestion_row(s: dict) -> dict:
 
 
 def _dismiss_pending_for_classroom(classroom_id: int) -> None:
+    # 被新一轮建议替换掉的旧建议标记为 expired（而非 dismissed），
+    # 便于区分「系统轮换」与「教师主动忽略」
     execute_update(
         """UPDATE InteractionSuggestions
-           SET status = 'dismissed'
+           SET status = 'expired'
            WHERE classroom_id = ? AND status = 'pending'""",
         (classroom_id,),
     )
@@ -66,6 +98,17 @@ def _dismiss_pending_for_classroom(classroom_id: int) -> None:
 def _save_suggestions(classroom_id, session_id, stats, suggestions, *, ai_tag: bool = False):
     saved_ids = []
     for sug in suggestions:
+        # 降噪：30 分钟内不重复推送同名建议（含刚刚轮换掉的 pending/expired）
+        duplicate = execute_one(
+            """SELECT TOP 1 id FROM InteractionSuggestions
+               WHERE classroom_id = ? AND title = ?
+                 AND status IN ('pending', 'expired', 'dismissed')
+                 AND created_at >= DATEADD(minute, -30, GETDATE())""",
+            (int(classroom_id), sug['title']),
+        )
+        if duplicate:
+            continue
+
         trigger = sug.get('triggerCondition') or ''
         if ai_tag and not trigger.startswith('[AI]'):
             trigger = f'[AI] {trigger}'

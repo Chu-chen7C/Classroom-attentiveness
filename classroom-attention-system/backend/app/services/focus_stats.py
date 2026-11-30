@@ -4,7 +4,7 @@ Daily focus statistics rollup for SQL Server (FocusStatDaily), sourced from Beha
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta
 from typing import Any, Dict, List, Optional, Union
 
 from app.database import execute_query, transaction
@@ -22,17 +22,28 @@ def _parse_date(d: Union[str, date, datetime]) -> date:
     return datetime.strptime(s, '%Y-%m-%d').date()
 
 
+def _utc_offset() -> timedelta:
+    return datetime.now() - datetime.utcnow()
+
+
 def rollup_focus_stat_daily(classroom_id: int, stat_date: Union[str, date, datetime]) -> Dict[str, Any]:
     """
-    MERGE aggregates from BehaviorDetail into FocusStatDaily for one classroom + calendar day.
+    MERGE aggregates from BehaviorDetail into FocusStatDaily for one classroom + local calendar day.
+
+    BehaviorDetail.recorded_at 存的是 UTC，这里把「本地自然日」换算成 UTC 区间再聚合，
+    避免 00:00–07:59 的课堂被算到前一天。
     """
     d = _parse_date(stat_date)
     d_sql = d.isoformat()
 
+    offset = _utc_offset()
+    start_utc = datetime.combine(d, time.min) - offset
+    end_utc = start_utc + timedelta(days=1)
+
     merge_sql = f"""
 MERGE dbo.FocusStatDaily AS tgt
 USING (
-  SELECT classroom_id, student_id, CAST(recorded_at AS DATE) AS stat_date,
+  SELECT classroom_id, student_id, CAST(? AS DATE) AS stat_date,
     COUNT(*) AS behavior_samples,
     CAST(AVG(CAST(attention_score AS DECIMAL(9,4))) AS DECIMAL(5,2)) AS avg_attention_score,
     {sql_count_high('attention_score')} AS high_count,
@@ -42,8 +53,8 @@ USING (
         THEN 1 ELSE 0 END) AS anomaly_count
   FROM dbo.BehaviorDetail
   WHERE classroom_id = ? AND student_id IS NOT NULL
-    AND CAST(recorded_at AS DATE) = ?
-  GROUP BY classroom_id, student_id, CAST(recorded_at AS DATE)
+    AND recorded_at >= ? AND recorded_at < ?
+  GROUP BY classroom_id, student_id
 ) AS src
 ON tgt.classroom_id = src.classroom_id AND tgt.student_id = src.student_id AND tgt.stat_date = src.stat_date
 WHEN MATCHED THEN
@@ -70,7 +81,7 @@ WHEN NOT MATCHED BY TARGET THEN
 """
     with transaction() as cur:
         try:
-            cur.execute(merge_sql, (int(classroom_id), d_sql))
+            cur.execute(merge_sql, (d_sql, int(classroom_id), start_utc, end_utc))
         except Exception:
             logger.exception('[focus_stats] MERGE failed')
             raise

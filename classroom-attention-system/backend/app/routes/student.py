@@ -7,8 +7,36 @@ import cv2
 import numpy as np
 from app.database import execute_query, execute_one, execute_insert, execute_update, transaction
 from app.utils.auth import token_required, teacher_required
+from app.utils.access import can_access_classroom, can_access_student, current_user_from_request
 
 student_bp = Blueprint('student', __name__)
+
+
+@student_bp.before_request
+def _guard_student_scope():
+    """越权保护：教师只能访问自己班级的学生（IDOR 防护）。"""
+    if request.method == 'OPTIONS':
+        return None
+    user = current_user_from_request()
+    if not user:
+        return None
+    view_args = request.view_args or {}
+    payload = {}
+    if request.method in ('POST', 'PUT', 'PATCH'):
+        payload = request.get_json(silent=True) or {}
+
+    student_id = view_args.get('student_id')
+    if student_id is None:
+        student_id = payload.get('studentId')
+    if student_id is not None and not can_access_student(student_id, user):
+        return jsonify({'error': '无权访问该学生数据', 'code': 403}), 403
+
+    classroom_id = request.args.get('classroomId')
+    if classroom_id is None:
+        classroom_id = payload.get('classroomId')
+    if classroom_id is not None and not can_access_classroom(classroom_id, user):
+        return jsonify({'error': '无权访问该班级数据', 'code': 403}), 403
+    return None
 
 MAX_ENROLL_INPUT_IMAGES = 12
 MAX_BATCH_IMAGE_FILES = 80

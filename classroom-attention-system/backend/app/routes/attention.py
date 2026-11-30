@@ -20,11 +20,55 @@ from app.services.attention_service import calculate_attention_score, get_class_
 from app.services.suggestion_service import generate_suggestions
 from app.services.focus_stats import query_focus_stat_daily, rollup_focus_stat_daily
 from app.config import Config
+from app.utils.access import (
+    can_access_classroom,
+    can_access_session,
+    can_access_student,
+    current_user_from_request,
+)
 
 logger = logging.getLogger(__name__)
 attention_bp = Blueprint('attention', __name__)
 
 _active_sessions: dict = {}
+
+# 日汇总自愈：每个班级每天最多回填一次，避免空表时反复 MERGE
+_focus_backfill_done: dict = {}
+
+
+@attention_bp.before_request
+def _guard_attention_scope():
+    """越权保护：教师只能访问自己班级的数据（IDOR 防护）。"""
+    if request.method == 'OPTIONS':
+        return None
+    user = current_user_from_request()
+    if not user:
+        return None  # 未登录交给 @token_required 返回 401
+
+    view_args = request.view_args or {}
+    payload = {}
+    if request.method in ('POST', 'PUT', 'PATCH'):
+        payload = request.get_json(silent=True) or {}
+
+    classroom_id = view_args.get('classroom_id')
+    if classroom_id is None:
+        classroom_id = request.args.get('classroomId')
+    if classroom_id is None:
+        classroom_id = payload.get('classroomId')
+    if classroom_id is not None and not can_access_classroom(classroom_id, user):
+        return jsonify({'error': '无权访问该班级数据', 'code': 403}), 403
+
+    student_id = view_args.get('student_id')
+    if student_id is None:
+        student_id = payload.get('studentId')
+    if student_id is not None and not can_access_student(student_id, user):
+        return jsonify({'error': '无权访问该学生数据', 'code': 403}), 403
+
+    session_id = view_args.get('session_id')
+    if session_id is not None and not can_access_session(session_id, user):
+        return jsonify({'error': '无权访问该课堂会话', 'code': 403}), 403
+
+    return None
 
 
 def _json_float(value, default: float = 0.0) -> float:
@@ -440,6 +484,20 @@ def focus_stat_daily_list():
     if not classroom_id:
         return jsonify({'error': '缺少 classroomId', 'code': 400}), 400
     rows = query_focus_stat_daily(classroom_id, days)
+    if not rows:
+        # 自愈：日汇总表为空时，按最近 days 天（最多 14 天）回填一次
+        today = datetime.now().date()
+        if _focus_backfill_done.get(classroom_id) != today:
+            _focus_backfill_done[classroom_id] = today
+            for offset_days in range(min(max(days, 1), 14)):
+                try:
+                    rollup_focus_stat_daily(classroom_id, today - timedelta(days=offset_days))
+                except Exception:
+                    logger.warning(
+                        'focus rollup backfill failed classroom=%s offset=%s',
+                        classroom_id, offset_days,
+                    )
+            rows = query_focus_stat_daily(classroom_id, days)
     out = []
     for r in rows:
         out.append({
