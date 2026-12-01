@@ -47,6 +47,26 @@ def revoke_share(student: Dict[str, Any], token: str) -> bool:
     return True
 
 
+def share_status(student: Dict[str, Any], token: str) -> Optional[Dict[str, Any]]:
+    """返回分享状态（访问次数/有效期/是否已撤销），用于分享弹窗刷新。"""
+    row = execute_one(
+        """SELECT token, view_count, expires_at, revoked_at
+           FROM ReportShares WHERE token = ? AND student_id = ?""",
+        (token, int(student['id'])),
+    )
+    if not row:
+        return None
+    expired = bool(row['expires_at'] and row['expires_at'] < datetime.now())
+    return {
+        'token': row['token'],
+        'viewCount': int(row['view_count'] or 0),
+        'expiresAt': row['expires_at'].isoformat(timespec='seconds') if row['expires_at'] else None,
+        'revoked': row['revoked_at'] is not None,
+        'expired': expired,
+        'active': row['revoked_at'] is None and not expired,
+    }
+
+
 def _load_share(token: str) -> Optional[Dict[str, Any]]:
     row = execute_one(
         """SELECT rs.id, rs.student_id, rs.classroom_id, rs.expires_at, rs.revoked_at, rs.view_count,

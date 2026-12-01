@@ -208,6 +208,18 @@ def create_weekly_share():
     return jsonify(share), 201
 
 
+@student_portal_bp.route('/weekly-card/share/<token>', methods=['GET'])
+@token_required
+def get_weekly_share(token: str):
+    student, error = _require_student()
+    if error:
+        return error
+    status = report_share.share_status(student, token)
+    if not status:
+        return jsonify({'error': '分享不存在', 'code': 404}), 404
+    return jsonify(status)
+
+
 @student_portal_bp.route('/weekly-card/share/<token>', methods=['DELETE'])
 @token_required
 def revoke_weekly_share(token: str):

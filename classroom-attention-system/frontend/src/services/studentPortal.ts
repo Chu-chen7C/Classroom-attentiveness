@@ -142,6 +142,18 @@ export const createWeeklyShare = () =>
 export const revokeWeeklyShare = (token: string) =>
   api.delete<{ message: string }>(`/student-portal/weekly-card/share/${encodeURIComponent(token)}`);
 
+export interface WeeklyShareStatus {
+  token: string;
+  viewCount: number;
+  expiresAt: string | null;
+  revoked: boolean;
+  expired: boolean;
+  active: boolean;
+}
+
+export const getWeeklyShareStatus = (token: string) =>
+  api.get<WeeklyShareStatus>(`/student-portal/weekly-card/share/${encodeURIComponent(token)}`);
+
 export interface PublicWeeklyReport {
   displayName: string;
   classroomName: string;

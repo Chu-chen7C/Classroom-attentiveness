@@ -44,6 +44,7 @@ import {
   YAxis,
 } from 'recharts';
 import { useAttentionScoring } from '../../hooks/useAttentionScoring';
+import { QRCodeSVG } from 'qrcode.react';
 import {
   changeMyPassword,
   downloadWeeklyCard,
@@ -55,6 +56,7 @@ import {
   grantMyConsent,
   createWeeklyShare,
   revokeWeeklyShare,
+  getWeeklyShareStatus,
   type WeeklyShare,
   type StudentGrowth,
   type StudentInteractionSummary,
@@ -114,6 +116,7 @@ const StudentPortal = () => {
   const [shareOpen, setShareOpen] = useState(false);
   const [shareLoading, setShareLoading] = useState(false);
   const [shareInfo, setShareInfo] = useState<WeeklyShare | null>(null);
+  const [shareViews, setShareViews] = useState(0);
   const shareUrl = shareInfo ? `${window.location.origin}${shareInfo.path}` : '';
   const [compareWithClass, setCompareWithClass] = useState(
     () => localStorage.getItem('studentCompareClass') !== 'off',
@@ -217,6 +220,7 @@ const StudentPortal = () => {
     try {
       const share = await createWeeklyShare();
       setShareInfo(share);
+      setShareViews(0);
       setShareOpen(true);
     } catch (err: any) {
       message.error(err?.error || '生成分享链接失败');
@@ -247,6 +251,29 @@ const StudentPortal = () => {
       message.error(err?.error || '停止分享失败');
     } finally {
       setShareLoading(false);
+    }
+  };
+
+  const handleRefreshShareViews = async () => {
+    if (!shareInfo) return;
+    try {
+      const status = await getWeeklyShareStatus(shareInfo.token);
+      setShareViews(status.viewCount);
+    } catch (err: any) {
+      message.error(err?.error || '刷新访问次数失败');
+    }
+  };
+
+  const handleCopyShareText = async () => {
+    if (!shareUrl) return;
+    const minutes = growth?.current?.focusMinutes ?? 0;
+    const streak = growth?.streakDays ?? overview?.streakDays ?? 0;
+    const text = `我在课堂专注度系统本周专注 ${minutes} 分钟，连续 ${streak} 天有课堂记录。我的课堂周报：${shareUrl}`;
+    try {
+      await navigator.clipboard.writeText(text);
+      message.success('分享文案已复制');
+    } catch {
+      message.warning('复制失败，请手动复制链接');
     }
   };
 
@@ -862,6 +889,14 @@ const StudentPortal = () => {
               showIcon
               message="公开页只展示脱敏后的本班周报，不含学号、人脸图像或其他同学数据。"
             />
+            <div style={{ textAlign: 'center' }}>
+              <QRCodeSVG value={shareUrl} size={160} />
+              <div>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  手机扫码查看
+                </Text>
+              </div>
+            </div>
             <Input
               readOnly
               value={shareUrl}
@@ -871,6 +906,17 @@ const StudentPortal = () => {
                 </Button>
               }
             />
+            <Space wrap>
+              <Button size="small" onClick={() => void handleCopyShareText()}>
+                复制分享文案
+              </Button>
+              <Button size="small" onClick={() => void handleRefreshShareViews()}>
+                刷新访问数
+              </Button>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                已访问 {shareViews} 次
+              </Text>
+            </Space>
             <Text type="secondary" style={{ fontSize: 12 }}>
               链接 {shareInfo.days} 天内有效，有效期至 {shareInfo.expiresAt.replace('T', ' ')}；可随时停止分享。
             </Text>
