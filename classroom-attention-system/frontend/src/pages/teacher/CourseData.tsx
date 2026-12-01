@@ -10,6 +10,7 @@ import {
   Space,
   Statistic,
   Table,
+  Tabs,
   Tag,
   Typography,
   message,
@@ -70,6 +71,7 @@ const CourseData = () => {
   const [error, setError] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
   const [quality, setQuality] = useState<CourseQuality | null>(null);
+  const [activeTab, setActiveTab] = useState('overview');
   const [engagement, setEngagement] = useState<CourseEngagement | null>(null);
 
   const loadData = useCallback(async () => {
@@ -302,6 +304,17 @@ const CourseData = () => {
         />
       )}
 
+      <Tabs
+        activeKey={activeTab}
+        onChange={setActiveTab}
+        items={[
+          { key: 'overview', label: '概览' },
+          { key: 'quality', label: '数据质量' },
+          { key: 'students', label: `学生明细 (${students.length})` },
+        ]}
+      />
+
+      {activeTab === 'overview' && (
       <Row gutter={16}>
         <Col xs={12} md={6}>
           <Card>
@@ -341,8 +354,9 @@ const CourseData = () => {
           </Card>
         </Col>
       </Row>
+      )}
 
-      {quality && quality.summary.frames > 0 && (
+      {activeTab === 'quality' && quality && quality.summary.frames > 0 && (
         <Card
           title={
             <Space>
@@ -459,7 +473,7 @@ const CourseData = () => {
         </Card>
       )}
 
-      {engagement && engagement.series.length > 0 && (
+      {activeTab === 'quality' && engagement && engagement.series.length > 0 && (
         <Card
           title={
             <Space>
@@ -560,7 +574,18 @@ const CourseData = () => {
         </Card>
       )}
 
-      {chartData.length > 0 && (
+      {activeTab === 'quality'
+        && !(quality && quality.summary.frames > 0)
+        && !(engagement && engagement.series.length > 0) && (
+        <EmptyState
+          title="暂无数据质量数据"
+          description="该时间段没有采集记录，先去开启课堂监控，才有识别覆盖率与关联分析。"
+          actionText="去摄像头监控"
+          onAction={() => navigate('/monitor')}
+        />
+      )}
+
+      {activeTab === 'overview' && chartData.length > 0 && (
         <Card title="各学生平均专注度">
           <div style={{ width: '100%', height: 260 }}>
             <ResponsiveContainer>
@@ -597,6 +622,7 @@ const CourseData = () => {
         </Card>
       )}
 
+      {activeTab === 'students' && (
       <Card
         title={
           <Space>
@@ -634,6 +660,7 @@ const CourseData = () => {
           />
         )}
       </Card>
+      )}
     </Space>
   );
 };
