@@ -6,6 +6,7 @@ from flask import Blueprint, g, jsonify, request, send_file
 
 from app.database import execute_one, execute_update
 from app.services import student_portal as portal
+from app.services import report_share
 from app.services.audit import log_action
 from app.services.weekly_card import build_weekly_card_png
 from app.utils.auth import hash_password, token_required, verify_password
@@ -187,3 +188,39 @@ def weekly_card():
         as_attachment=True,
         download_name=f'课堂周报_{date.today().isoformat()}.png',
     )
+
+
+@student_portal_bp.route('/weekly-card/share', methods=['POST'])
+@token_required
+def create_weekly_share():
+    """生成 7 天有效的周报分享链接（公开页仅展示脱敏数据）。"""
+    student, error = _require_student()
+    if error:
+        return error
+    share = report_share.create_share(student)
+    log_action(
+        'report.share.create',
+        actor_role='student',
+        target_type='student',
+        target_id=student['id'],
+        detail=f"token={share['token'][:8]}",
+    )
+    return jsonify(share), 201
+
+
+@student_portal_bp.route('/weekly-card/share/<token>', methods=['DELETE'])
+@token_required
+def revoke_weekly_share(token: str):
+    student, error = _require_student()
+    if error:
+        return error
+    if not report_share.revoke_share(student, token):
+        return jsonify({'error': '分享不存在或已失效', 'code': 404}), 404
+    log_action(
+        'report.share.revoke',
+        actor_role='student',
+        target_type='student',
+        target_id=student['id'],
+        detail=f'token={token[:8]}',
+    )
+    return jsonify({'message': '已停止分享'})

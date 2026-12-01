@@ -272,6 +272,9 @@ python scripts/download_models.py --yolo11 # 可选：预下载 YOLO11n 到 mode
 - `GET /api/student-portal/sessions/:sessionId` - 单节课本人曲线、状态构成、班级均值与互动
 - `GET /api/student-portal/growth` - 近 N 周专注时长、互动与正确率趋势
 - `GET /api/student-portal/interactions` - 本人互动记录与累计互动分
+- `POST /api/student-portal/weekly-card/share` - 创建 7 天有效的周报分享链接
+- `DELETE /api/student-portal/weekly-card/share/:token` - 停止分享
+- `GET /api/public/weekly-report/:token` - 公开只读周报（姓名脱敏、不含学号与明细，无需登录）
 
 ### 人脸管理
 
@@ -302,7 +305,7 @@ python scripts/download_models.py --yolo11 # 可选：预下载 YOLO11n 到 mode
 
 1. **今日** - 今日专注分钟、互动次数、连续记录天数；最近一节课的专注曲线、识别覆盖率与一条小建议；下一节课提醒
 2. **我的课堂** - 本人课堂记录列表，点开可看该节课的专注曲线、状态构成、班级均值对比与课堂互动
-3. **成长** - 近 12 周专注时长趋势、本周与上周对比、连续记录；可一键生成「我的课堂周报」图片（PNG，含本周专注/互动/正确率/连续记录与 7 天柱状图，可保存分享）
+3. **成长** - 近 12 周专注时长趋势、本周与上周对比、连续记录；可一键生成「我的课堂周报」图片（PNG，可保存分享）；也可生成 **7 天有效的分享链接**（公开页仅展示脱敏后的聚合数据，可随时停止分享）
 4. **互动** - 累计互动分、答题数、正确率与最近互动记录
 5. **我的** - 个人信息、数据与隐私说明（不存原图、同学不可见）、班级均值对比开关
 
@@ -313,6 +316,9 @@ python scripts/download_models.py --yolo11 # 可选：预下载 YOLO11n 到 mode
 - 支持自然语言提问，自动调用数据工具：班级概览、学生详情、专注趋势、排行、课表对比、学生周表现、策略库、生成干预建议
 - `course_insights`：按课表对比各门课程/时段，回答「哪节课最容易走神」；课表与实际课堂时间未对齐时自动退化为「星期 + 时段」
 - `student_weekly`：回答「某个学生这周怎么样」，给出平均专注、专注时长、互动次数、正确率与环比
+- `schedule_overview`：列出班级课表（星期、节次、地点），回答「周三有什么课」
+- `student_interactions`：学生近期互动表现（答题数、正确率、互动分、最近作答）
+- `data_availability`：班级数据范围（首末日期、帧数、会话数），避免对空数据编造结论
 - 回答要求引用时间窗口、样本量与分数；数据不足时明确说明，不编造统计值
 - 学生端「成长」页可生成周报图片（后端 Pillow 渲染 PNG），全程只使用本人数据
 

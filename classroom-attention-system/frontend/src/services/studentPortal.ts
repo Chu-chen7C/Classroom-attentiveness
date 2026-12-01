@@ -129,6 +129,39 @@ export const grantMyConsent = () =>
 export const changeMyPassword = (oldPassword: string, newPassword: string) =>
   api.post<{ message: string }>('/student-portal/password', { oldPassword, newPassword });
 
+export interface WeeklyShare {
+  token: string;
+  path: string;
+  expiresAt: string;
+  days: number;
+}
+
+export const createWeeklyShare = () =>
+  api.post<WeeklyShare>('/student-portal/weekly-card/share');
+
+export const revokeWeeklyShare = (token: string) =>
+  api.delete<{ message: string }>(`/student-portal/weekly-card/share/${encodeURIComponent(token)}`);
+
+export interface PublicWeeklyReport {
+  displayName: string;
+  classroomName: string;
+  range: string;
+  stats: {
+    focusMinutes: number;
+    interactions: number;
+    accuracy: number;
+    streakDays: number;
+  };
+  daily: { label: string; weekday: string; minutes: number }[];
+  suggestion: string;
+  expiresAt: string | null;
+  viewCount: number;
+  privacyNote: string;
+}
+
+export const getPublicWeeklyReport = (token: string) =>
+  api.get<PublicWeeklyReport>(`/public/weekly-report/${encodeURIComponent(token)}`);
+
 /** 下载「我的课堂周报」PNG（可保存/分享） */
 export async function downloadWeeklyCard(): Promise<void> {
   const response = await fetch(apiUrl('/student-portal/weekly-card'), {

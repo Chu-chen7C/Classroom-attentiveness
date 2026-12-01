@@ -53,6 +53,9 @@ import {
   getMySessionDetail,
   getMySessions,
   grantMyConsent,
+  createWeeklyShare,
+  revokeWeeklyShare,
+  type WeeklyShare,
   type StudentGrowth,
   type StudentInteractionSummary,
   type StudentOverview,
@@ -108,6 +111,10 @@ const StudentPortal = () => {
   const [oldPassword, setOldPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [passwordLoading, setPasswordLoading] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
+  const [shareLoading, setShareLoading] = useState(false);
+  const [shareInfo, setShareInfo] = useState<WeeklyShare | null>(null);
+  const shareUrl = shareInfo ? `${window.location.origin}${shareInfo.path}` : '';
   const [compareWithClass, setCompareWithClass] = useState(
     () => localStorage.getItem('studentCompareClass') !== 'off',
   );
@@ -202,6 +209,44 @@ const StudentPortal = () => {
       message.error(err?.error || '操作失败');
     } finally {
       setConsentLoading(false);
+    }
+  };
+
+  const handleCreateShare = async () => {
+    setShareLoading(true);
+    try {
+      const share = await createWeeklyShare();
+      setShareInfo(share);
+      setShareOpen(true);
+    } catch (err: any) {
+      message.error(err?.error || '生成分享链接失败');
+    } finally {
+      setShareLoading(false);
+    }
+  };
+
+  const handleCopyShare = async () => {
+    if (!shareUrl) return;
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      message.success('分享链接已复制');
+    } catch {
+      message.warning('复制失败，请手动选择链接复制');
+    }
+  };
+
+  const handleRevokeShare = async () => {
+    if (!shareInfo) return;
+    setShareLoading(true);
+    try {
+      await revokeWeeklyShare(shareInfo.token);
+      message.success('已停止分享');
+      setShareOpen(false);
+      setShareInfo(null);
+    } catch (err: any) {
+      message.error(err?.error || '停止分享失败');
+    } finally {
+      setShareLoading(false);
     }
   };
 
@@ -461,13 +506,21 @@ const StudentPortal = () => {
           <Card
             title="近 12 周专注时长"
             extra={
-              <Button
-                icon={<DownloadOutlined />}
-                loading={cardLoading}
-                onClick={() => void handleDownloadCard()}
-              >
-                生成周报图片
-              </Button>
+              <Space>
+                <Button
+                  loading={shareLoading}
+                  onClick={() => void handleCreateShare()}
+                >
+                  分享周报
+                </Button>
+                <Button
+                  icon={<DownloadOutlined />}
+                  loading={cardLoading}
+                  onClick={() => void handleDownloadCard()}
+                >
+                  生成周报图片
+                </Button>
+              </Space>
             }
           >
             <div style={{ width: '100%', height: 220 }}>
@@ -787,6 +840,42 @@ const StudentPortal = () => {
             onChange={(e) => setNewPassword(e.target.value)}
           />
         </Space>
+      </Modal>
+
+      <Modal
+        title="分享周报"
+        open={shareOpen}
+        onCancel={() => setShareOpen(false)}
+        footer={[
+          <Button key="revoke" danger loading={shareLoading} onClick={() => void handleRevokeShare()}>
+            停止分享
+          </Button>,
+          <Button key="close" type="primary" onClick={() => setShareOpen(false)}>
+            关闭
+          </Button>,
+        ]}
+      >
+        {shareInfo && (
+          <Space direction="vertical" size={12} style={{ width: '100%' }}>
+            <Alert
+              type="info"
+              showIcon
+              message="公开页只展示脱敏后的本班周报，不含学号、人脸图像或其他同学数据。"
+            />
+            <Input
+              readOnly
+              value={shareUrl}
+              addonAfter={
+                <Button size="small" onClick={() => void handleCopyShare()}>
+                  复制
+                </Button>
+              }
+            />
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              链接 {shareInfo.days} 天内有效，有效期至 {shareInfo.expiresAt.replace('T', ' ')}；可随时停止分享。
+            </Text>
+          </Space>
+        )}
       </Modal>
     </div>
   );

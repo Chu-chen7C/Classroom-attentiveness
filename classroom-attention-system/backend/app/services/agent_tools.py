@@ -911,6 +911,153 @@ def _tool_student_weekly(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[str,
     )
 
 
+def _tool_schedule_overview(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[str, Any]:
+    """列出班级课表，供 AI 回答「周三有什么课」这类问题。"""
+    classroom, error = _resolve_classroom(ctx, args)
+    if error:
+        return error
+    rows = execute_query(
+        """SELECT id, course_name, lecturer, location, weekday,
+                  section_start, section_end, start_date, end_date
+           FROM ClassSchedules WHERE classroom_id = ?
+           ORDER BY weekday, section_start""",
+        (int(classroom['id']),),
+    ) or []
+    weekday_labels = ['', '周一', '周二', '周三', '周四', '周五', '周六', '周日']
+    courses = [{
+        'scheduleId': int(row['id']),
+        'courseName': row['course_name'],
+        'weekday': int(row['weekday']),
+        'weekdayLabel': weekday_labels[int(row['weekday'])],
+        'sectionStart': int(row['section_start']),
+        'sectionEnd': int(row['section_end']),
+        'lecturer': row.get('lecturer') or '',
+        'location': row.get('location') or '',
+        'startDate': row['start_date'].isoformat() if row.get('start_date') else None,
+        'endDate': row['end_date'].isoformat() if row.get('end_date') else None,
+    } for row in rows]
+    summary = f"{classroom['name']} 共有 {len(courses)} 门课" if courses else f"{classroom['name']} 还没有课表"
+    return _ok(summary, {'classroom': classroom['name'], 'courses': courses},
+               [f'数据源 ClassSchedules，classroom_id={int(classroom["id"])}'])
+
+
+def _tool_student_interactions(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[str, Any]:
+    """查询某个学生的课堂互动表现（答题数、正确率、互动分、最近记录）。"""
+    student_key = str(args.get('student') or '').strip()
+    if not student_key:
+        return _fail('缺少 student 参数', '请提供学生姓名或学号')
+    days = _clamp(_as_int(args.get('days'), 30) or 30, 1, 90)
+    classroom_id = _as_int(args.get('classroom_id'))
+
+    if classroom_id is not None:
+        classroom, error = _resolve_classroom(ctx, args)
+        if error:
+            return error
+        student = execute_one(
+            """SELECT s.id, s.real_name, s.student_number, c.name AS classroom_name
+               FROM Students s JOIN Classrooms c ON c.id = s.classroom_id
+               WHERE s.classroom_id = ? AND (s.real_name = ? OR s.student_number = ?)""",
+            (int(classroom['id']), student_key, student_key),
+        )
+    else:
+        student = execute_one(
+            """SELECT TOP 1 s.id, s.real_name, s.student_number, c.name AS classroom_name
+               FROM Students s JOIN Classrooms c ON c.id = s.classroom_id
+               WHERE c.teacher_id = ? AND (s.real_name = ? OR s.student_number = ?)""",
+            (int(ctx['teacher_id']), student_key, student_key),
+        )
+    if not student:
+        return _fail(f'没有找到学生：{student_key}', '请确认姓名或学号')
+
+    aggregate = execute_one(
+        """SELECT COUNT(*) AS answered,
+                  SUM(CASE WHEN r.is_correct = 1 THEN 1 ELSE 0 END) AS correct,
+                  ISNULL(SUM(r.score), 0) AS score
+           FROM InteractionResponses r
+           JOIN InteractionQuestions q ON q.id = r.question_id
+           WHERE r.student_id = ? AND q.question_type <> 'poll'
+             AND r.responded_at >= DATEADD(day, -?, GETDATE())""",
+        (int(student['id']), days),
+    ) or {}
+    recent = execute_query(
+        """SELECT TOP 5 i.title, q.stem, q.question_type, r.is_correct, r.score, r.responded_at
+           FROM InteractionResponses r
+           JOIN InteractionQuestions q ON q.id = r.question_id
+           JOIN ClassInteractions i ON i.id = r.interaction_id
+           WHERE r.student_id = ? AND r.responded_at >= DATEADD(day, -?, GETDATE())
+           ORDER BY r.responded_at DESC""",
+        (int(student['id']), days),
+    ) or []
+
+    answered = int(aggregate.get('answered') or 0)
+    correct = int(aggregate.get('correct') or 0)
+    accuracy = round(correct * 100.0 / answered, 1) if answered else 0.0
+    summary = (
+        f"{student['real_name']} 近 {days} 天答题 {answered} 次，"
+        f"正确率 {accuracy}%，累计互动分 {round(float(aggregate.get('score') or 0), 2)}"
+    )
+    return _ok(
+        summary,
+        {
+            'student': {'studentNumber': student['student_number'], 'name': student['real_name'],
+                        'classroomName': student['classroom_name']},
+            'days': days,
+            'answered': answered,
+            'correct': correct,
+            'accuracy': accuracy,
+            'score': round(float(aggregate.get('score') or 0), 2),
+            'recent': [{
+                'title': row['title'],
+                'stem': row['stem'],
+                'type': row['question_type'],
+                'isCorrect': bool(row['is_correct']),
+                'score': float(row['score'] or 0),
+                'respondedAt': row['responded_at'].isoformat(timespec='minutes') if row['responded_at'] else None,
+            } for row in recent],
+        },
+        [f'数据源 InteractionResponses，统计窗口近 {days} 天，已排除投票题'],
+    )
+
+
+def _tool_data_availability(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[str, Any]:
+    """告知班级有哪些日期的课堂数据，避免 AI 对空数据编造结论。"""
+    classroom, error = _resolve_classroom(ctx, args)
+    if error:
+        return error
+    classroom_id = int(classroom['id'])
+    row = execute_one(
+        """SELECT COUNT(*) AS frames, MIN(recorded_at) AS min_utc, MAX(recorded_at) AS max_utc,
+                  COUNT(DISTINCT CAST(DATEADD(minute, 480, recorded_at) AS DATE)) AS days
+           FROM BehaviorDetail WHERE classroom_id = ?""",
+        (classroom_id,),
+    ) or {}
+    session_row = execute_one(
+        'SELECT COUNT(*) AS sessions FROM ClassSessions WHERE classroom_id = ?',
+        (classroom_id,),
+    ) or {}
+    frames = int(row.get('frames') or 0)
+    if frames == 0:
+        return _fail(f'{classroom["name"]} 还没有课堂数据', '需要先开启摄像头监控')
+    min_local = row['min_utc'] + (datetime.now() - datetime.utcnow())
+    max_local = row['max_utc'] + (datetime.now() - datetime.utcnow())
+    summary = (
+        f"{classroom['name']} 数据范围 {min_local:%Y-%m-%d} 至 {max_local:%Y-%m-%d}，"
+        f"共 {frames} 帧、{int(session_row.get('sessions') or 0)} 个会话"
+    )
+    return _ok(
+        summary,
+        {
+            'classroom': classroom['name'],
+            'frames': frames,
+            'days': int(row.get('days') or 0),
+            'firstDate': min_local.strftime('%Y-%m-%d'),
+            'lastDate': max_local.strftime('%Y-%m-%d'),
+            'sessions': int(session_row.get('sessions') or 0),
+        },
+        ['数据源 BehaviorDetail（UTC 换算为本地日期）与 ClassSessions'],
+    )
+
+
 TOOL_SCHEMAS: List[Dict[str, Any]] = [    {
         'type': 'function',
         'function': {
@@ -1064,6 +1211,50 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [    {
             },
         },
     },
+    {
+        'type': 'function',
+        'function': {
+            'name': 'schedule_overview',
+            'description': '列出班级课表（课程、星期、节次、地点、授课教师），回答「周三有什么课」时调用。',
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'classroom_id': {'type': 'integer', 'description': '班级 ID'},
+                },
+                'required': ['classroom_id'],
+            },
+        },
+    },
+    {
+        'type': 'function',
+        'function': {
+            'name': 'student_interactions',
+            'description': '查询学生近期课堂互动表现（答题数、正确率、互动分、最近作答），回答「张三互动怎么样」时调用。',
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'student': {'type': 'string', 'description': '学生姓名或学号'},
+                    'classroom_id': {'type': 'integer', 'description': '班级 ID，可选'},
+                    'days': {'type': 'integer', 'description': '统计天数，1-90，默认 30'},
+                },
+                'required': ['student'],
+            },
+        },
+    },
+    {
+        'type': 'function',
+        'function': {
+            'name': 'data_availability',
+            'description': '查询班级有哪些日期的课堂数据（首末日期、帧数、会话数），回答「最近有数据吗」或数据不足时调用。',
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'classroom_id': {'type': 'integer', 'description': '班级 ID'},
+                },
+                'required': ['classroom_id'],
+            },
+        },
+    },
 ]
 
 TOOL_HANDLERS = {
@@ -1077,6 +1268,9 @@ TOOL_HANDLERS = {
     'create_intervention': _tool_create_intervention,
     'course_insights': _tool_course_insights,
     'student_weekly': _tool_student_weekly,
+    'schedule_overview': _tool_schedule_overview,
+    'student_interactions': _tool_student_interactions,
+    'data_availability': _tool_data_availability,
 }
 
 

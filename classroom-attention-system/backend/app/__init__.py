@@ -81,6 +81,7 @@ def create_app(config_name: str = 'development') -> Flask:
     from app.routes.student_portal import student_portal_bp
     from app.routes.audit import audit_bp
     from app.routes.system import system_bp
+    from app.routes.public import public_bp
 
     app.register_blueprint(auth_bp, url_prefix='/api/auth')
     app.register_blueprint(classroom_bp, url_prefix='/api/classrooms')
@@ -94,6 +95,7 @@ def create_app(config_name: str = 'development') -> Flask:
     app.register_blueprint(student_portal_bp, url_prefix='/api/student-portal')
     app.register_blueprint(audit_bp, url_prefix='/api/audit')
     app.register_blueprint(system_bp, url_prefix='/api/system')
+    app.register_blueprint(public_bp, url_prefix='/api/public')
 
     @app.route('/api/health')
     def health_check():
