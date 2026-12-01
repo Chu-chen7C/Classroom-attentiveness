@@ -1,4 +1,4 @@
-import { api } from './api';
+import { api, apiUrl } from './api';
 
 export interface StudentProfile {
   id: string;
@@ -107,3 +107,34 @@ export const getMyGrowth = (weeks = 12) =>
 
 export const getMyInteractions = (limit = 30) =>
   api.get<StudentInteractionSummary>(`/student-portal/interactions?limit=${limit}`);
+
+/** 下载「我的课堂周报」PNG（可保存/分享） */
+export async function downloadWeeklyCard(): Promise<void> {
+  const response = await fetch(apiUrl('/student-portal/weekly-card'), {
+    credentials: 'include',
+  });
+  if (!response.ok) {
+    let text = '生成周报失败';
+    try {
+      const data = await response.json();
+      text = data?.error || text;
+    } catch {
+      // 非 JSON 响应，保留默认文案
+    }
+    throw new Error(text);
+  }
+  const blob = await response.blob();
+  const disposition = response.headers.get('Content-Disposition') || '';
+  const match = /filename\*?=(?:UTF-8''|")?([^";]+)/i.exec(disposition);
+  const filename = match
+    ? decodeURIComponent(match[1].replace(/"/g, ''))
+    : `课堂周报_${new Date().toISOString().slice(0, 10)}.png`;
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
+}

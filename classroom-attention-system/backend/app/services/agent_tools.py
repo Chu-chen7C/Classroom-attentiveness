@@ -7,7 +7,7 @@
 """
 import json
 import logging
-from datetime import datetime
+from datetime import datetime, time, timedelta
 from typing import Any, Dict, List, Optional
 
 from app.config import Config
@@ -603,8 +603,278 @@ def _tool_create_intervention(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict
     return _ok(summary, data, evidence)
 
 
-TOOL_SCHEMAS: List[Dict[str, Any]] = [
-    {
+SECTION_TIMES = {
+    1: (time(8, 0), time(8, 45)), 2: (time(8, 55), time(9, 40)),
+    3: (time(10, 0), time(10, 45)), 4: (time(10, 55), time(11, 40)),
+    5: (time(14, 0), time(14, 45)), 6: (time(14, 55), time(15, 40)),
+    7: (time(16, 0), time(16, 45)), 8: (time(16, 55), time(17, 40)),
+    9: (time(19, 0), time(19, 45)), 10: (time(19, 55), time(20, 40)),
+    11: (time(20, 50), time(21, 35)), 12: (time(21, 45), time(22, 30)),
+}
+
+
+def _utc_offset() -> timedelta:
+    return datetime.now() - datetime.utcnow()
+
+
+def _tool_course_insights(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[str, Any]:
+    """按课表（星期 + 节次）对比各门课程的平均专注度，回答「哪节课最容易走神」。"""
+    days = _clamp(_as_int(args.get('days'), 28) or 28, 1, 90)
+    classroom_id = _as_int(args.get('classroom_id'))
+
+    if classroom_id is not None:
+        classroom, error = _resolve_classroom(ctx, args)
+        if error:
+            return error
+        classrooms = [classroom]
+    else:
+        classrooms = execute_query(
+            'SELECT id, name FROM Classrooms WHERE teacher_id = ?',
+            (int(ctx['teacher_id']),),
+        ) or []
+    if not classrooms:
+        return _fail('当前账号还没有班级', '请先在「班级管理」中创建班级')
+
+    ids = [int(item['id']) for item in classrooms]
+    classroom_names = {int(item['id']): item['name'] for item in classrooms}
+    placeholders = ','.join('?' for _ in ids)
+
+    schedules = execute_query(
+        f"""SELECT id, classroom_id, course_name, weekday, section_start, section_end
+            FROM ClassSchedules WHERE classroom_id IN ({placeholders})""",
+        tuple(ids),
+    ) or []
+    if not schedules:
+        return _fail('还没有课表数据', '请先在「我的课表」中创建课程，再对比各门课')
+
+    sessions = execute_query(
+        f"""SELECT TOP 800 classroom_id, start_time, avg_attention_score
+            FROM ClassSessions
+            WHERE classroom_id IN ({placeholders})
+              AND start_time >= DATEADD(day, -?, GETDATE())
+              AND avg_attention_score IS NOT NULL
+              AND avg_attention_score > 0""",
+        (*ids, days),
+    ) or []
+
+    by_classroom: Dict[int, List[Dict[str, Any]]] = {}
+    for schedule in schedules:
+        by_classroom.setdefault(int(schedule['classroom_id']), []).append(schedule)
+
+    def _collect(require_window: bool) -> Dict[int, Dict[str, Any]]:
+        stats: Dict[int, Dict[str, Any]] = {}
+        for session in sessions:
+            classroom_key = int(session['classroom_id'])
+            start_time = session['start_time']
+            weekday = start_time.isoweekday()
+            for schedule in by_classroom.get(classroom_key, []):
+                if int(schedule['weekday']) != weekday:
+                    continue
+                start_window = SECTION_TIMES.get(int(schedule['section_start']))
+                end_window = SECTION_TIMES.get(int(schedule['section_end']))
+                if not start_window or not end_window:
+                    continue
+                inside = start_window[0] <= start_time.time() <= end_window[1]
+                if require_window and not inside:
+                    continue
+                key = int(schedule['id'])
+                item = stats.setdefault(key, {
+                    'scheduleId': key,
+                    'courseName': schedule['course_name'],
+                    'classroomName': classroom_names.get(classroom_key, ''),
+                    'weekday': weekday,
+                    'sectionStart': int(schedule['section_start']),
+                    'sectionEnd': int(schedule['section_end']),
+                    'sessions': 0,
+                    'scoreSum': 0.0,
+                    'minScore': None,
+                })
+                score = float(session['avg_attention_score'])
+                item['sessions'] += 1
+                item['scoreSum'] += score
+                item['minScore'] = score if item['minScore'] is None else min(item['minScore'], score)
+                break
+        return stats
+
+    stats = _collect(True)
+    matched_by = 'weekday_section'
+    if not stats:
+        # 历史数据的监控会话时间可能没对齐课表节次，退化为「按星期」匹配
+        stats = _collect(False)
+        matched_by = 'weekday'
+    if not stats:
+        # 连星期都对不上时（数据与课表完全错位），按「星期 + 时段」给出可比较的结论
+        slot_stats: Dict[str, Dict[str, Any]] = {}
+        weekday_cn = ['一', '二', '三', '四', '五', '六', '日']
+        for session in sessions:
+            start_time = session['start_time']
+            hour = start_time.hour
+            period = '上午' if hour < 12 else ('下午' if hour < 18 else '晚上')
+            label = f"周{weekday_cn[start_time.isoweekday() - 1]}{period}"
+            item = slot_stats.setdefault(label, {
+                'scheduleId': None,
+                'courseName': label,
+                'classroomName': classroom_names.get(int(session['classroom_id']), ''),
+                'weekday': start_time.isoweekday(),
+                'sectionStart': None,
+                'sectionEnd': None,
+                'sessions': 0,
+                'scoreSum': 0.0,
+                'minScore': None,
+            })
+            score = float(session['avg_attention_score'])
+            item['sessions'] += 1
+            item['scoreSum'] += score
+            item['minScore'] = score if item['minScore'] is None else min(item['minScore'], score)
+        if slot_stats:
+            stats = dict(enumerate(slot_stats.values()))
+            matched_by = 'time_slot'
+
+    if not stats:
+        return _fail(
+            f'近 {days} 天没有可对比的课堂数据',
+            '需要先积累课堂会话，且课表要与上课时间对应',
+        )
+
+    rows = []
+    for item in stats.values():
+        rows.append({
+            'scheduleId': item['scheduleId'],
+            'courseName': item['courseName'],
+            'classroomName': item['classroomName'],
+            'weekday': item['weekday'],
+            'sectionStart': item['sectionStart'],
+            'sectionEnd': item['sectionEnd'],
+            'sessions': item['sessions'],
+            'avgScore': round(item['scoreSum'] / item['sessions'], 2),
+            'minScore': round(item['minScore'], 2),
+        })
+    rows.sort(key=lambda row: row['avgScore'])
+    worst = rows[0]
+    if matched_by == 'time_slot':
+        summary = (
+            f"近 {days} 天最容易走神的时段：{worst['courseName']}（平均 {worst['avgScore']} 分，"
+            f"{worst['sessions']} 节样本）"
+        )
+    else:
+        summary = (
+            f"近 {days} 天最容易走神的课：{worst['courseName']}（周{worst['weekday']} 第"
+            f"{worst['sectionStart']}-{worst['sectionEnd']} 节，平均 {worst['avgScore']} 分，"
+            f"{worst['sessions']} 节样本）"
+        )
+    return _ok(
+        summary,
+        {'days': days, 'courses': rows[:10], 'worst': worst, 'best': rows[-1], 'matchedBy': matched_by},
+        [
+            f'按课表匹配 ClassSessions 后聚合，共 {len(rows)} 门课、{len(sessions)} 个会话',
+            '匹配方式：星期+节次' if matched_by == 'weekday_section' else (
+                '匹配方式：按星期兜底（会话时间未对齐节次）' if matched_by == 'weekday'
+                else '匹配方式：按星期+时段兜底（课表与课堂数据未对齐）'
+            ),
+            '平均分为会话均分的算术平均；样本少于 2 节的课程仅供参考',
+        ],
+    )
+
+
+def _tool_student_weekly(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[str, Any]:
+    """查询某个学生最近 N 天的专注与互动表现，回答「张三这周怎么样」。"""
+    student_key = str(args.get('student') or '').strip()
+    if not student_key:
+        return _fail('缺少 student 参数', '请提供学生姓名或学号')
+    days = _clamp(_as_int(args.get('days'), 7) or 7, 1, 60)
+    classroom_id = _as_int(args.get('classroom_id'))
+    teacher_id = int(ctx['teacher_id'])
+
+    if classroom_id is not None:
+        classroom, error = _resolve_classroom(ctx, args)
+        if error:
+            return error
+        student = execute_one(
+            """SELECT s.id, s.real_name, s.student_number, s.classroom_id, c.name AS classroom_name
+               FROM Students s JOIN Classrooms c ON c.id = s.classroom_id
+               WHERE s.classroom_id = ? AND (s.real_name = ? OR s.student_number = ?)""",
+            (int(classroom['id']), student_key, student_key),
+        )
+    else:
+        student = execute_one(
+            """SELECT TOP 1 s.id, s.real_name, s.student_number, s.classroom_id, c.name AS classroom_name
+               FROM Students s JOIN Classrooms c ON c.id = s.classroom_id
+               WHERE c.teacher_id = ? AND (s.real_name = ? OR s.student_number = ?)""",
+            (teacher_id, student_key, student_key),
+        )
+    if not student:
+        return _fail(f'没有找到学生：{student_key}', '请确认姓名或学号，必要时先指定 classroom_id')
+
+    now = reference_now()
+    offset = _utc_offset()
+    start_local = now - timedelta(days=days)
+    previous_start_local = start_local - timedelta(days=days)
+    student_id = int(student['id'])
+
+    def _window_stats(start, end):
+        return execute_one(
+            """SELECT AVG(attention_score) AS avg_score, COUNT(*) AS samples,
+                      COUNT(DISTINCT DATEADD(minute, DATEDIFF(minute, 0, recorded_at), 0)) AS minutes
+               FROM BehaviorDetail
+               WHERE student_id = ? AND recorded_at >= ? AND recorded_at < ?""",
+            (student_id, start - offset, end - offset),
+        ) or {}
+
+    current = _window_stats(start_local, now)
+    previous = _window_stats(previous_start_local, start_local)
+    interactions = execute_one(
+        """SELECT COUNT(*) AS answered,
+                  SUM(CASE WHEN r.is_correct = 1 THEN 1 ELSE 0 END) AS correct,
+                  ISNULL(SUM(r.score), 0) AS score
+           FROM InteractionResponses r
+           JOIN InteractionQuestions q ON q.id = r.question_id
+           WHERE r.student_id = ? AND q.question_type <> 'poll'
+             AND r.responded_at >= ? AND r.responded_at < ?""",
+        (student_id, start_local, now),
+    ) or {}
+
+    avg_score = round(float(current['avg_score']), 2) if current.get('avg_score') is not None else None
+    prev_avg = round(float(previous['avg_score']), 2) if previous.get('avg_score') is not None else None
+    delta = round(avg_score - prev_avg, 2) if avg_score is not None and prev_avg is not None else None
+    answered = int(interactions.get('answered') or 0)
+    correct = int(interactions.get('correct') or 0)
+    accuracy = round(correct * 100.0 / answered, 1) if answered else 0.0
+    minutes = int(current.get('minutes') or 0)
+
+    parts = [f"{student['real_name']} 近 {days} 天"]
+    parts.append(f"平均专注 {avg_score} 分" if avg_score is not None else '暂无专注数据')
+    parts.append(f"专注时长 {minutes} 分钟")
+    if answered:
+        parts.append(f"互动 {answered} 次（正确率 {accuracy}%）")
+    if delta is not None:
+        parts.append(f"较前 {days} 天 {'+' if delta >= 0 else ''}{delta} 分")
+    summary = '，'.join(parts)
+
+    return _ok(
+        summary,
+        {
+            'student': {
+                'studentNumber': student['student_number'],
+                'name': student['real_name'],
+                'classroomName': student['classroom_name'],
+            },
+            'days': days,
+            'avgScore': avg_score,
+            'focusMinutes': minutes,
+            'samples': int(current.get('samples') or 0),
+            'previousAvgScore': prev_avg,
+            'delta': delta,
+            'interactions': answered,
+            'accuracy': accuracy,
+        },
+        [
+            f'统计窗口：{start_local.strftime("%Y-%m-%d %H:%M")} 至 {now.strftime("%Y-%m-%d %H:%M")}',
+            '专注数据来自 BehaviorDetail，互动数据来自课堂互动；未识别时段不计入',
+        ],
+    )
+
+
+TOOL_SCHEMAS: List[Dict[str, Any]] = [    {
         'type': 'function',
         'function': {
             'name': 'list_classrooms',
@@ -726,6 +996,37 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
             },
         },
     },
+    {
+        'type': 'function',
+        'function': {
+            'name': 'course_insights',
+            'description': '按课表（星期 + 节次）对比各门课程的平均专注度，回答「哪节课/哪门课最容易走神」时调用；可选指定 classroom_id，不指定则对比本人全部班级。',
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'classroom_id': {'type': 'integer', 'description': '班级 ID，可选'},
+                    'days': {'type': 'integer', 'description': '统计天数，1-90，默认 28'},
+                },
+                'required': [],
+            },
+        },
+    },
+    {
+        'type': 'function',
+        'function': {
+            'name': 'student_weekly',
+            'description': '查询某个学生最近 N 天的专注与互动表现（平均分、专注时长、互动次数、正确率、环比），回答「张三这周怎么样」时调用。student 传姓名或学号。',
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'student': {'type': 'string', 'description': '学生姓名或学号'},
+                    'classroom_id': {'type': 'integer', 'description': '班级 ID，可选；不传则在本人班级中查找'},
+                    'days': {'type': 'integer', 'description': '统计天数，1-60，默认 7'},
+                },
+                'required': ['student'],
+            },
+        },
+    },
 ]
 
 TOOL_HANDLERS = {
@@ -737,6 +1038,8 @@ TOOL_HANDLERS = {
     'attention_trends': _tool_attention_trends,
     'search_strategies': _tool_search_strategies,
     'create_intervention': _tool_create_intervention,
+    'course_insights': _tool_course_insights,
+    'student_weekly': _tool_student_weekly,
 }
 
 

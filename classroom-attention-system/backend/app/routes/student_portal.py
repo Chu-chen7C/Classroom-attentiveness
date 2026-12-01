@@ -1,7 +1,11 @@
 """学生端自助接口：只返回当前登录学生本人的数据。"""
-from flask import Blueprint, g, jsonify, request
+from datetime import date
+from io import BytesIO
+
+from flask import Blueprint, g, jsonify, request, send_file
 
 from app.services import student_portal as portal
+from app.services.weekly_card import build_weekly_card_png
 from app.utils.auth import token_required
 
 student_portal_bp = Blueprint('student_portal', __name__)
@@ -67,3 +71,51 @@ def interactions():
         return error
     limit = request.args.get('limit', 30, type=int)
     return jsonify(portal.interaction_summary(student, limit=limit or 30))
+
+
+@student_portal_bp.route('/weekly-card', methods=['GET'])
+@token_required
+def weekly_card():
+    """生成「我的课堂周报」PNG，可保存/分享。"""
+    student, error = _require_student()
+    if error:
+        return error
+
+    daily = portal.daily_focus(student, 7)
+    growth = portal.weekly_growth(student, weeks=2)
+    interactions = portal.interaction_summary(student, limit=50)
+
+    total_minutes = sum(int(item['minutes'] or 0) for item in daily)
+    delta = int(growth.get('deltaMinutes') or 0)
+    if total_minutes <= 0:
+        suggestion = '这周还没有识别到你的课堂数据，先看看座位是否被遮挡、人脸是否已录入。'
+    elif delta > 0:
+        suggestion = f'这周比上周多专注了 {delta} 分钟，保持现在的节奏。'
+    elif delta < 0:
+        suggestion = f'这周专注时长比上周少了 {abs(delta)} 分钟，可以在课前稍微活动一下。'
+    else:
+        suggestion = '本周状态比较稳定，继续保持；看趋势比看单次分数更有意义。'
+
+    payload = {
+        'student': {
+            'name': student['real_name'],
+            'number': student['student_number'],
+            'classroomName': student['classroom_name'],
+        },
+        'range': f"{daily[0]['label']} 至 {daily[-1]['label']}" if daily else '',
+        'stats': {
+            'focusMinutes': total_minutes,
+            'interactions': interactions.get('answered') or 0,
+            'accuracy': interactions.get('accuracy') or 0,
+            'streakDays': growth.get('streakDays') or 0,
+        },
+        'daily': daily,
+        'suggestion': suggestion,
+    }
+    content = build_weekly_card_png(payload)
+    return send_file(
+        BytesIO(content),
+        mimetype='image/png',
+        as_attachment=True,
+        download_name=f'课堂周报_{date.today().isoformat()}.png',
+    )

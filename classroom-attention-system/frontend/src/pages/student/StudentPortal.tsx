@@ -1,4 +1,4 @@
-﻿/* eslint-disable @typescript-eslint/no-explicit-any */
+/* eslint-disable @typescript-eslint/no-explicit-any */
 import { useCallback, useEffect, useState } from 'react';
 import {
   Alert,
@@ -22,6 +22,7 @@ import {
 import {
   BarChartOutlined,
   ClockCircleOutlined,
+  DownloadOutlined,
   FireOutlined,
   LikeOutlined,
   SafetyCertificateOutlined,
@@ -42,6 +43,7 @@ import {
 } from 'recharts';
 import { useAttentionScoring } from '../../hooks/useAttentionScoring';
 import {
+  downloadWeeklyCard,
   getMyGrowth,
   getMyInteractions,
   getMyOverview,
@@ -94,6 +96,7 @@ const StudentPortal = () => {
   const [detailOpen, setDetailOpen] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
   const [activeTab, setActiveTab] = useState('today');
+  const [cardLoading, setCardLoading] = useState(false);
   const [compareWithClass, setCompareWithClass] = useState(
     () => localStorage.getItem('studentCompareClass') !== 'off',
   );
@@ -163,6 +166,18 @@ const StudentPortal = () => {
       setDetailOpen(false);
     } finally {
       setDetailLoading(false);
+    }
+  };
+
+  const handleDownloadCard = async () => {
+    setCardLoading(true);
+    try {
+      await downloadWeeklyCard();
+      message.success('周报图片已生成，可保存或分享');
+    } catch (err: any) {
+      message.error(err?.message || '生成周报失败');
+    } finally {
+      setCardLoading(false);
     }
   };
 
@@ -394,7 +409,18 @@ const StudentPortal = () => {
               </Card>
             </Col>
           </Row>
-          <Card title="近 12 周专注时长">
+          <Card
+            title="近 12 周专注时长"
+            extra={
+              <Button
+                icon={<DownloadOutlined />}
+                loading={cardLoading}
+                onClick={() => void handleDownloadCard()}
+              >
+                生成周报图片
+              </Button>
+            }
+          >
             <div style={{ width: '100%', height: 220 }}>
               <ResponsiveContainer>
                 <LineChart data={growth.weeks} margin={{ top: 8, right: 12, left: -12, bottom: 0 }}>

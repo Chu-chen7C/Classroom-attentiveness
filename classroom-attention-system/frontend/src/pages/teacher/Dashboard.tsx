@@ -38,6 +38,10 @@ const Dashboard = () => {
   }>>([]);
   const [overallStats, setOverallStats] = useState<OverallStats | null>(null);
   const [focusDailyRows, setFocusDailyRows] = useState<FocusStatDailyRow[]>([]);
+  const [classroomCount, setClassroomCount] = useState(0);
+  const [showGuide, setShowGuide] = useState(
+    () => localStorage.getItem('dashboardGuideDismissed') !== '1',
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -48,6 +52,7 @@ const Dashboard = () => {
       try {
         const classrooms = await getClassrooms();
         if (cancelled) return;
+        setClassroomCount(classrooms.length);
 
         if (classrooms.length > 0) {
           const latest = classrooms[0];
@@ -159,6 +164,46 @@ const Dashboard = () => {
 
   return (
     <div>
+      {showGuide && (classroomCount === 0 || (overallStats?.totalRecords ?? 0) === 0) && (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 24, borderRadius: 12 }}
+          message={classroomCount === 0 ? '第一次使用？按这三步开始' : '班级已就绪，去产生第一份课堂数据'}
+          description={
+            <div>
+              <div style={{ marginBottom: 10 }}>
+                {classroomCount === 0
+                  ? '1. 创建班级并导入学生　2. 录入学生人脸　3. 打开课堂监控'
+                  : '打开课堂监控并运行一节课，首页会显示专注度趋势、排行与日汇总。'}
+              </div>
+              <Space wrap>
+                {classroomCount === 0 ? (
+                  <Button type="primary" onClick={() => navigate('/classes')}>
+                    去创建班级
+                  </Button>
+                ) : (
+                  <Button type="primary" onClick={() => navigate('/monitor')}>
+                    去开启监控
+                  </Button>
+                )}
+                <Button onClick={() => navigate('/face-register')}>去录入人脸</Button>
+                <Button onClick={() => navigate('/schedule')}>去排课表</Button>
+                <Button
+                  type="link"
+                  onClick={() => {
+                    localStorage.setItem('dashboardGuideDismissed', '1');
+                    setShowGuide(false);
+                  }}
+                >
+                  不再提示
+                </Button>
+              </Space>
+            </div>
+          }
+        />
+      )}
+
       {currentClassroom && (
         <Card
           style={{

@@ -1,4 +1,4 @@
-import { api, apiUrl } from './api';
+﻿import { api, apiUrl } from './api';
 
 export interface ScheduleItem {
   id: string;
@@ -157,7 +157,9 @@ function filenameFromDisposition(header: string | null, fallback: string): strin
   return plain?.[1] || fallback;
 }
 
-/** 下载某门课某次课的课后报告（xlsx） */export async function downloadCourseReport(scheduleId: string, date: string): Promise<void> {  const response = await fetch(
+/** 下载某门课某次课的课后报告（xlsx） */
+export async function downloadCourseReport(scheduleId: string, date: string): Promise<void> {
+  const response = await fetch(
     apiUrl(`/schedules/${scheduleId}/report?date=${encodeURIComponent(date)}`),
     { credentials: 'include' },
   );

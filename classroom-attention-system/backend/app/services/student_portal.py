@@ -261,6 +261,34 @@ def session_detail(student: Dict[str, Any], session_id: str) -> Optional[Dict[st
     }
 
 
+def daily_focus(student: Dict[str, Any], days: int = 7) -> List[Dict[str, Any]]:
+    """最近 N 天每天的专注分钟与平均分（用于周报图片）。"""
+    days = max(1, min(int(days), 31))
+    offset = _utc_offset()
+    today = date.today()
+    weekday_labels = ['一', '二', '三', '四', '五', '六', '日']
+    result = []
+    for index in range(days - 1, -1, -1):
+        day = today - timedelta(days=index)
+        start_local = datetime.combine(day, time.min)
+        end_local = start_local + timedelta(days=1)
+        row = execute_one(
+            """SELECT COUNT(DISTINCT DATEADD(minute, DATEDIFF(minute, 0, recorded_at), 0)) AS minutes,
+                      AVG(attention_score) AS avg_score
+               FROM BehaviorDetail
+               WHERE student_id = ? AND recorded_at >= ? AND recorded_at < ?""",
+            (int(student['id']), start_local - offset, end_local - offset),
+        ) or {}
+        result.append({
+            'date': day.isoformat(),
+            'label': day.strftime('%m-%d'),
+            'weekday': weekday_labels[day.weekday()],
+            'minutes': int(row.get('minutes') or 0),
+            'avgScore': round(float(row['avg_score']), 2) if row.get('avg_score') is not None else None,
+        })
+    return result
+
+
 def weekly_growth(student: Dict[str, Any], weeks: int = 6) -> Dict[str, Any]:
     weeks = max(1, min(int(weeks), 12))
     offset = _utc_offset()
