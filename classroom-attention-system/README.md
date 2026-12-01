@@ -255,6 +255,14 @@ python scripts/download_models.py --yolo11 # 可选：预下载 YOLO11n 到 mode
 
 - `GET /api/attention/alerts?classroomId=&windowMinutes=10` - 实时课堂警报（全班低专注 / 多人低头 / 持续低专注学生 / 识别率低 / 无数据）
 
+### 学生自助
+
+- `GET /api/student-portal/overview` - 今日专注/互动/连续记录、最近一节课、下一节课与建议
+- `GET /api/student-portal/sessions` - 本人课堂记录列表
+- `GET /api/student-portal/sessions/:sessionId` - 单节课本人曲线、状态构成、班级均值与互动
+- `GET /api/student-portal/growth` - 近 N 周专注时长、互动与正确率趋势
+- `GET /api/student-portal/interactions` - 本人互动记录与累计互动分
+
 ### 人脸管理
 
 - `POST /api/face/register` - 注册人脸
@@ -282,7 +290,13 @@ python scripts/download_models.py --yolo11 # 可选：预下载 YOLO11n 到 mode
 
 ### 学生端
 
-1. **首页说明** - 登录后展示系统说明；课堂专注度由教师端采集与分析，学生端不提供答题或报表功能
+1. **今日** - 今日专注分钟、互动次数、连续记录天数；最近一节课的专注曲线、识别覆盖率与一条小建议；下一节课提醒
+2. **我的课堂** - 本人课堂记录列表，点开可看该节课的专注曲线、状态构成、班级均值对比与课堂互动
+3. **成长** - 近 12 周专注时长趋势、本周与上周对比、连续记录
+4. **互动** - 累计互动分、答题数、正确率与最近互动记录
+5. **我的** - 个人信息、数据与隐私说明（不存原图、同学不可见）、班级均值对比开关
+
+> 学生端只返回当前登录学生本人的数据，不包含其他同学明细，也不提供排名。
 
 ## 注意事项
 

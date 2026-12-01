@@ -21,7 +21,7 @@ import CourseData from './pages/teacher/CourseData';
 import StudentDetail from './pages/teacher/StudentDetail';
 import InteractionList from './pages/teacher/InteractionList';
 import InteractionRun from './pages/teacher/InteractionRun';
-import StudentHome from './pages/student/StudentHome';
+import StudentPortal from './pages/student/StudentPortal';
 
 function App() {
   const [user, setUser] = useState<User | null>(null);
@@ -143,7 +143,7 @@ function App() {
         {/* 学生端路由 */}
         {user.role === 'student' && (
           <Route path="/" element={<StudentLayout user={user} onLogout={handleLogout} />}>
-            <Route index element={<StudentHome />} />
+            <Route index element={<StudentPortal />} />
           </Route>
         )}
 

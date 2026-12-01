@@ -1,0 +1,643 @@
+﻿/* eslint-disable @typescript-eslint/no-explicit-any */
+import { useCallback, useEffect, useState } from 'react';
+import {
+  Alert,
+  Button,
+  Card,
+  Col,
+  Empty,
+  List,
+  Modal,
+  Progress,
+  Row,
+  Space,
+  Spin,
+  Statistic,
+  Switch,
+  Tabs,
+  Tag,
+  Typography,
+  message,
+} from 'antd';
+import {
+  BarChartOutlined,
+  ClockCircleOutlined,
+  FireOutlined,
+  LikeOutlined,
+  SafetyCertificateOutlined,
+  TeamOutlined,
+} from '@ant-design/icons';
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Cell,
+  Line,
+  LineChart,
+  ReferenceLine,
+  ResponsiveContainer,
+  Tooltip as RechartsTooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import { useAttentionScoring } from '../../hooks/useAttentionScoring';
+import {
+  getMyGrowth,
+  getMyInteractions,
+  getMyOverview,
+  getMySessionDetail,
+  getMySessions,
+  type StudentGrowth,
+  type StudentInteractionSummary,
+  type StudentOverview,
+  type StudentSessionDetail,
+  type StudentSessionSummary,
+} from '../../services/studentPortal';
+
+const { Title, Text, Paragraph } = Typography;
+
+const LEVEL_META: Record<string, { label: string; color: string }> = {
+  high: { label: '状态好', color: 'green' },
+  medium: { label: '有起伏', color: 'gold' },
+  low: { label: '需调整', color: 'volcano' },
+  none: { label: '暂无数据', color: 'default' },
+};
+
+const levelColor = (level: string): string => {
+  if (level === 'high') return '#52c41a';
+  if (level === 'medium') return '#faad14';
+  if (level === 'low') return '#fa8c16';
+  return '#d9d9d9';
+};
+
+const stateColor = (state: string): string => {
+  if (!state) return '#bfbfbf';
+  if (/(看黑板|抬头)/.test(state)) return '#52c41a';
+  if (/(侧看|转头)/.test(state)) return '#faad14';
+  if (/(低头|闭眼)/.test(state)) return '#fa8c16';
+  return '#bfbfbf';
+};
+
+const StudentPortal = () => {
+  const { highMin, mediumMin } = useAttentionScoring();
+
+  const [overview, setOverview] = useState<StudentOverview | null>(null);
+  const [overviewLoading, setOverviewLoading] = useState(true);
+  const [sessions, setSessions] = useState<StudentSessionSummary[] | null>(null);
+  const [sessionsLoading, setSessionsLoading] = useState(false);
+  const [growth, setGrowth] = useState<StudentGrowth | null>(null);
+  const [growthLoading, setGrowthLoading] = useState(false);
+  const [interactions, setInteractions] = useState<StudentInteractionSummary | null>(null);
+  const [interactionsLoading, setInteractionsLoading] = useState(false);
+
+  const [detail, setDetail] = useState<StudentSessionDetail | null>(null);
+  const [detailOpen, setDetailOpen] = useState(false);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [activeTab, setActiveTab] = useState('today');
+  const [compareWithClass, setCompareWithClass] = useState(
+    () => localStorage.getItem('studentCompareClass') !== 'off',
+  );
+
+  const loadOverview = useCallback(async () => {
+    setOverviewLoading(true);
+    try {
+      setOverview(await getMyOverview());
+    } catch (err: any) {
+      message.error(err?.error || '加载学习数据失败');
+    } finally {
+      setOverviewLoading(false);
+    }
+  }, []);
+
+  const loadSessions = useCallback(async () => {
+    setSessionsLoading(true);
+    try {
+      setSessions(await getMySessions(365, 30));
+    } catch (err: any) {
+      message.error(err?.error || '加载课堂记录失败');
+    } finally {
+      setSessionsLoading(false);
+    }
+  }, []);
+
+  const loadGrowth = useCallback(async () => {
+    setGrowthLoading(true);
+    try {
+      setGrowth(await getMyGrowth(12));
+    } catch (err: any) {
+      message.error(err?.error || '加载成长数据失败');
+    } finally {
+      setGrowthLoading(false);
+    }
+  }, []);
+
+  const loadInteractions = useCallback(async () => {
+    setInteractionsLoading(true);
+    try {
+      setInteractions(await getMyInteractions(30));
+    } catch (err: any) {
+      message.error(err?.error || '加载互动记录失败');
+    } finally {
+      setInteractionsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadOverview();
+  }, [loadOverview]);
+
+  useEffect(() => {
+    if (activeTab === 'sessions' && sessions === null) void loadSessions();
+    if (activeTab === 'growth' && growth === null) void loadGrowth();
+    if (activeTab === 'interactions' && interactions === null) void loadInteractions();
+  }, [activeTab, sessions, growth, interactions, loadSessions, loadGrowth, loadInteractions]);
+
+  const openSession = async (sessionId: string) => {
+    setDetailOpen(true);
+    setDetailLoading(true);
+    setDetail(null);
+    try {
+      setDetail(await getMySessionDetail(sessionId));
+    } catch (err: any) {
+      message.error(err?.error || '加载课堂详情失败');
+      setDetailOpen(false);
+    } finally {
+      setDetailLoading(false);
+    }
+  };
+
+  const renderMiniChart = (
+    data: { label: string; score: number | null; level: string }[],
+    height = 160,
+  ) => (
+    <div style={{ width: '100%', height }}>
+      <ResponsiveContainer>
+        <BarChart data={data} margin={{ top: 8, right: 8, left: -18, bottom: 0 }}>
+          <CartesianGrid strokeDasharray="3 3" vertical={false} />
+          <XAxis dataKey="label" interval="preserveStartEnd" fontSize={11} />
+          <YAxis domain={[0, 10]} fontSize={11} />
+          <RechartsTooltip
+            formatter={(value) => [value == null ? '未采集' : `${Number(value).toFixed(1)} 分`, '专注度']}
+          />
+          <ReferenceLine y={highMin} stroke="#52c41a" strokeDasharray="3 3" />
+          <ReferenceLine y={mediumMin} stroke="#faad14" strokeDasharray="3 3" />
+          <Bar dataKey="score" radius={[3, 3, 0, 0]}>
+            {data.map((item, index) => (
+              <Cell key={`${item.label}-${index}`} fill={levelColor(item.level)} />
+            ))}
+          </Bar>
+        </BarChart>
+      </ResponsiveContainer>
+    </div>
+  );
+
+  const todayContent = (
+    <Spin spinning={overviewLoading}>
+      {!overview ? (
+        <Empty description="还没有你的学习数据" />
+      ) : (
+        <Space direction="vertical" size={16} style={{ width: '100%' }}>
+          <Card>
+            <Title level={4} style={{ marginTop: 0 }}>
+              你好，{overview.student.name}
+            </Title>
+            <Text type="secondary">{overview.student.classroomName}</Text>
+            <Row gutter={16} style={{ marginTop: 16 }}>
+              <Col xs={8}>
+                <Statistic
+                  title="今日专注"
+                  value={overview.today.focusMinutes}
+                  suffix="分钟"
+                  prefix={<ClockCircleOutlined />}
+                />
+              </Col>
+              <Col xs={8}>
+                <Statistic
+                  title="今日互动"
+                  value={overview.today.interactions}
+                  suffix="次"
+                  prefix={<LikeOutlined />}
+                />
+              </Col>
+              <Col xs={8}>
+                <Statistic
+                  title="连续记录"
+                  value={overview.streakDays}
+                  suffix="天"
+                  prefix={<FireOutlined />}
+                />
+              </Col>
+            </Row>
+          </Card>
+
+          <Card
+            title={
+              <Space>
+                最近一节课
+                {overview.latestSession && (
+                  <Tag color={LEVEL_META[overview.latestSession.level]?.color}>
+                    {LEVEL_META[overview.latestSession.level]?.label}
+                  </Tag>
+                )}
+              </Space>
+            }
+            extra={
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                {overview.latestSession?.date}
+              </Text>
+            }
+          >
+            {overview.latestSession ? (
+              <Space direction="vertical" size={12} style={{ width: '100%' }}>
+                <Row gutter={16}>
+                  <Col xs={8}>
+                    <Statistic
+                      title="平均专注"
+                      value={overview.latestSession.avgScore ?? '—'}
+                      precision={overview.latestSession.avgScore != null ? 2 : undefined}
+                      suffix="/10"
+                    />
+                  </Col>
+                  <Col xs={8}>
+                    <Statistic
+                      title="专注时长"
+                      value={overview.latestSession.focusMinutes}
+                      suffix="分钟"
+                    />
+                  </Col>
+                  <Col xs={8}>
+                    <Statistic
+                      title="识别覆盖"
+                      value={Math.round(overview.latestSession.coverageRate * 100)}
+                      suffix="%"
+                    />
+                  </Col>
+                </Row>
+                {renderMiniChart(overview.timeline)}
+                <Alert
+                  type="info"
+                  showIcon
+                  message="给你的小建议"
+                  description={overview.suggestion}
+                />
+                <Button
+                  type="link"
+                  icon={<BarChartOutlined />}
+                  onClick={() => void openSession(overview.latestSession!.sessionId)}
+                >
+                  查看这节课的详情
+                </Button>
+              </Space>
+            ) : (
+              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="还没有课堂记录" />
+            )}
+          </Card>
+
+          {overview.nextCourse && (
+            <Card title="下一节课">
+              <Space direction="vertical" size={2}>
+                <Text strong>{overview.nextCourse.courseName}</Text>
+                <Text type="secondary">
+                  {overview.nextCourse.weekdayLabel} 第 {overview.nextCourse.sectionStart}
+                  {overview.nextCourse.sectionEnd > overview.nextCourse.sectionStart
+                    ? `–${overview.nextCourse.sectionEnd}`
+                    : ''}{' '}
+                  节 · {overview.nextCourse.startAt}
+                  {overview.nextCourse.location ? ` · ${overview.nextCourse.location}` : ''}
+                </Text>
+              </Space>
+            </Card>
+          )}
+        </Space>
+      )}
+    </Spin>
+  );
+
+  const sessionsContent = (
+    <Spin spinning={sessionsLoading}>
+      {(sessions ?? []).length === 0 ? (
+        <Empty description="还没有课堂记录" />
+      ) : (
+        <List
+          dataSource={sessions ?? []}
+          renderItem={(item) => (
+            <List.Item>
+              <Card
+                hoverable
+                style={{ width: '100%' }}
+                onClick={() => void openSession(item.sessionId)}
+              >
+                <Row gutter={16} align="middle">
+                  <Col xs={24} sm={8}>
+                    <Text strong>{item.date}</Text>
+                    <div>
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        {item.startTime?.slice(11, 16)} 开始 · 共 {item.durationMinutes} 分钟
+                      </Text>
+                    </div>
+                  </Col>
+                  <Col xs={8} sm={5}>
+                    <Statistic
+                      title="平均"
+                      value={item.avgScore ?? '—'}
+                      precision={item.avgScore != null ? 2 : undefined}
+                    />
+                  </Col>
+                  <Col xs={8} sm={5}>
+                    <Statistic title="专注" value={item.focusMinutes} suffix="分钟" />
+                  </Col>
+                  <Col xs={8} sm={6}>
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      识别覆盖 {Math.round(item.coverageRate * 100)}%
+                    </Text>
+                    <Progress
+                      percent={Math.round(item.coverageRate * 100)}
+                      showInfo={false}
+                      size="small"
+                      strokeColor="#52c41a"
+                    />
+                  </Col>
+                </Row>
+              </Card>
+            </List.Item>
+          )}
+        />
+      )}
+    </Spin>
+  );
+
+  const growthContent = (
+    <Spin spinning={growthLoading}>
+      {!growth ? (
+        <Empty description="暂无成长数据" />
+      ) : (
+        <Space direction="vertical" size={16} style={{ width: '100%' }}>
+          <Row gutter={16}>
+            <Col xs={8}>
+              <Card>
+                <Statistic title="本周专注" value={growth.current.focusMinutes ?? 0} suffix="分钟" />
+              </Card>
+            </Col>
+            <Col xs={8}>
+              <Card>
+                <Statistic
+                  title="比上周"
+                  value={growth.deltaMinutes}
+                  suffix="分钟"
+                  valueStyle={{ color: growth.deltaMinutes >= 0 ? '#52c41a' : '#fa8c16' }}
+                />
+              </Card>
+            </Col>
+            <Col xs={8}>
+              <Card>
+                <Statistic title="连续记录" value={growth.streakDays} suffix="天" />
+              </Card>
+            </Col>
+          </Row>
+          <Card title="近 12 周专注时长">
+            <div style={{ width: '100%', height: 220 }}>
+              <ResponsiveContainer>
+                <LineChart data={growth.weeks} margin={{ top: 8, right: 12, left: -12, bottom: 0 }}>
+                  <CartesianGrid strokeDasharray="3 3" />
+                  <XAxis dataKey="label" fontSize={11} />
+                  <YAxis fontSize={11} />
+                  <RechartsTooltip
+                    formatter={(value) => [`${Number(value)} 分钟`, '专注时长']}
+                  />
+                  <Line
+                    type="monotone"
+                    dataKey="focusMinutes"
+                    stroke="#52c41a"
+                    strokeWidth={2}
+                    dot={{ r: 3 }}
+                    connectNulls
+                  />
+                </LineChart>
+              </ResponsiveContainer>
+            </div>
+          </Card>
+          <Alert
+            type="info"
+            showIcon
+            message="怎么看这份成长数据"
+            description="专注时长来自课堂采集，识别不到你的时段不会计入。看趋势比看单次分数更有意义。"
+          />
+        </Space>
+      )}
+    </Spin>
+  );
+
+  const interactionsContent = (
+    <Spin spinning={interactionsLoading}>
+      {!interactions ? (
+        <Empty description="暂无互动数据" />
+      ) : (
+        <Space direction="vertical" size={16} style={{ width: '100%' }}>
+          <Row gutter={16}>
+            <Col xs={8}>
+              <Card>
+                <Statistic title="累计互动分" value={interactions.totalScore} />
+              </Card>
+            </Col>
+            <Col xs={8}>
+              <Card>
+                <Statistic title="答题数" value={interactions.answered} suffix="题" />
+              </Card>
+            </Col>
+            <Col xs={8}>
+              <Card>
+                <Statistic title="正确率" value={interactions.accuracy} suffix="%" />
+              </Card>
+            </Col>
+          </Row>
+          <Card title="最近互动">
+            {interactions.items.length === 0 ? (
+              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="还没有课堂互动记录" />
+            ) : (
+              <List
+                dataSource={interactions.items}
+                renderItem={(item) => (
+                  <List.Item>
+                    <Space direction="vertical" size={2} style={{ width: '100%' }}>
+                      <Space style={{ width: '100%', justifyContent: 'space-between' }}>
+                        <Text>{item.stem}</Text>
+                        {item.type === 'poll' ? (
+                          <Tag>投票</Tag>
+                        ) : item.isCorrect ? (
+                          <Tag color="green">+{item.score}</Tag>
+                        ) : (
+                          <Tag color="default">已作答</Tag>
+                        )}
+                      </Space>
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        {item.title} · {item.date}
+                      </Text>
+                    </Space>
+                  </List.Item>
+                )}
+              />
+            )}
+          </Card>
+        </Space>
+      )}
+    </Spin>
+  );
+
+  const profileContent = overview ? (
+    <Space direction="vertical" size={16} style={{ width: '100%' }}>
+      <Card title="我的信息">
+        <Space size={24} wrap>
+          <Text>姓名：{overview.student.name}</Text>
+          <Text>学号：{overview.student.number}</Text>
+          <Text>班级：{overview.student.classroomName}</Text>
+        </Space>
+      </Card>
+      <Card title={<Space><SafetyCertificateOutlined />数据与隐私</Space>}>
+        <Paragraph>
+          <Text strong>采集了什么：</Text>课堂上的专注状态、头部姿态与课堂互动记录。
+        </Paragraph>
+        <Paragraph>
+          <Text strong>没有采集什么：</Text>不保存原始人脸图像，只保存特征值与统计结果。
+        </Paragraph>
+        <Paragraph>
+          <Text strong>谁能看到：</Text>教师可以看到班级汇总与你本人的统计；其他同学看不到你的数据。
+        </Paragraph>
+        <Space align="center">
+          <Switch
+            checked={compareWithClass}
+            onChange={(checked) => {
+              setCompareWithClass(checked);
+              localStorage.setItem('studentCompareClass', checked ? 'on' : 'off');
+            }}
+          />
+          <Text>在课堂详情中显示班级平均分作参考</Text>
+        </Space>
+      </Card>
+      <Card title={<Space><TeamOutlined />说明</Space>}>
+        <Text type="secondary">
+          专注数据仅用于帮助你了解自己的课堂状态，不作为任何评价依据。如果发现识别覆盖偏低，可以联系老师调整座位或重新录入人脸。
+        </Text>
+      </Card>
+    </Space>
+  ) : (
+    <Empty description="暂无个人信息" />
+  );
+
+  return (
+    <div style={{ maxWidth: 1080, margin: '0 auto' }}>
+      <Tabs
+        activeKey={activeTab}
+        onChange={setActiveTab}
+        items={[
+          { key: 'today', label: '今日', children: todayContent },
+          { key: 'sessions', label: '我的课堂', children: sessionsContent },
+          { key: 'growth', label: '成长', children: growthContent },
+          { key: 'interactions', label: '互动', children: interactionsContent },
+          { key: 'profile', label: '我的', children: profileContent },
+        ]}
+      />
+
+      <Modal
+        open={detailOpen}
+        onCancel={() => setDetailOpen(false)}
+        footer={null}
+        width={860}
+        title={detail ? `${detail.session.date} 课堂详情` : '课堂详情'}
+      >
+        <Spin spinning={detailLoading}>
+          {detail && (
+            <Space direction="vertical" size={14} style={{ width: '100%' }}>
+              <Row gutter={16}>
+                <Col xs={8}>
+                  <Statistic
+                    title="平均专注"
+                    value={detail.session.avgScore ?? '—'}
+                    precision={detail.session.avgScore != null ? 2 : undefined}
+                    suffix="/10"
+                  />
+                </Col>
+                <Col xs={8}>
+                  <Statistic
+                    title="专注时长"
+                    value={detail.session.focusMinutes}
+                    suffix={`/ ${detail.session.durationMinutes} 分钟`}
+                  />
+                </Col>
+                <Col xs={8}>
+                  <Statistic
+                    title="识别覆盖"
+                    value={Math.round(detail.session.coverageRate * 100)}
+                    suffix="%"
+                  />
+                </Col>
+              </Row>
+
+              {compareWithClass && detail.classAvg != null && (
+                <Alert
+                  type="info"
+                  showIcon
+                  message={`这节课班级平均 ${detail.classAvg} 分，你 ${detail.session.avgScore ?? '—'} 分`}
+                />
+              )}
+
+              {renderMiniChart(detail.series, 200)}
+
+              <Card size="small" title="状态构成">
+                <Space direction="vertical" size={8} style={{ width: '100%' }}>
+                  {detail.composition.length === 0 && <Text type="secondary">暂无状态数据</Text>}
+                  {detail.composition.map((item) => (
+                    <div key={item.state}>
+                      <Space style={{ width: '100%', justifyContent: 'space-between' }}>
+                        <Text style={{ fontSize: 13 }}>{item.state}</Text>
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          {item.minutes} 分钟
+                        </Text>
+                      </Space>
+                      <Progress
+                        percent={Math.round(item.ratio * 100)}
+                        showInfo={false}
+                        size="small"
+                        strokeColor={stateColor(item.state)}
+                      />
+                    </div>
+                  ))}
+                </Space>
+              </Card>
+
+              <Card size="small" title="这节课的互动">
+                {detail.interactions.length === 0 ? (
+                  <Text type="secondary">这节课没有互动记录</Text>
+                ) : (
+                  <List
+                    size="small"
+                    dataSource={detail.interactions}
+                    renderItem={(item) => (
+                      <List.Item>
+                        <Space style={{ width: '100%', justifyContent: 'space-between' }}>
+                          <Text style={{ fontSize: 13 }}>{item.stem}</Text>
+                          {item.type === 'poll' ? (
+                            <Tag>投票</Tag>
+                          ) : item.isCorrect ? (
+                            <Tag color="green">答对 +{item.score}</Tag>
+                          ) : (
+                            <Tag>已作答</Tag>
+                          )}
+                        </Space>
+                      </List.Item>
+                    )}
+                  />
+                )}
+              </Card>
+
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                未识别到你的时段不计入专注统计；数据仅用于自我了解。
+              </Text>
+            </Space>
+          )}
+        </Spin>
+      </Modal>
+    </div>
+  );
+};
+
+export default StudentPortal;
