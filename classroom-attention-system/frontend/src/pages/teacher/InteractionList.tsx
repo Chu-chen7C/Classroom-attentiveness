@@ -17,6 +17,7 @@ import {
   Space,
   Table,
   Tag,
+  Tooltip,
   Typography,
   message,
 } from 'antd';
@@ -273,7 +274,9 @@ const InteractionList = () => {
             cancelText="取消"
             onConfirm={() => handleDelete(row.id)}
           >
-            <Button danger size="small" icon={<DeleteOutlined />} />
+            <Tooltip title="删除互动">
+              <Button danger size="small" icon={<DeleteOutlined />} />
+            </Tooltip>
           </Popconfirm>
         </Space>
       ),
@@ -326,7 +329,7 @@ const InteractionList = () => {
       >
         <Form form={form} layout="vertical" preserve={false}>
           <Row gutter={12}>
-            <Col span={12}>
+            <Col xs={24} md={12}>
               <Form.Item name="scheduleId" label="关联课表课程" rules={[{ required: true }]}>
                 <Select
                   options={schedules.map((item) => ({
@@ -342,12 +345,12 @@ const InteractionList = () => {
                 />
               </Form.Item>
             </Col>
-            <Col span={7}>
+            <Col xs={24} sm={7}>
               <Form.Item name="title" label="互动标题" rules={[{ required: true, message: '请填写标题' }]}>
                 <Input maxLength={100} />
               </Form.Item>
             </Col>
-            <Col span={5}>
+            <Col xs={12} sm={5}>
               <Form.Item name="date" label="日期" rules={[{ required: true }]}>
                 <DatePicker style={{ width: '100%' }} />
               </Form.Item>
@@ -375,7 +378,7 @@ const InteractionList = () => {
                     }
                   >
                     <Row gutter={12}>
-                      <Col span={6}>
+                      <Col xs={12} md={6}>
                         <Form.Item
                           name={[field.name, 'type']}
                           label="题型"
@@ -391,7 +394,7 @@ const InteractionList = () => {
                           />
                         </Form.Item>
                       </Col>
-                      <Col span={10}>
+                      <Col xs={24} md={10}>
                         <Form.Item
                           name={[field.name, 'stem']}
                           label="题干"
@@ -400,12 +403,12 @@ const InteractionList = () => {
                           <Input placeholder="如：下列哪个是操作系统？" maxLength={500} />
                         </Form.Item>
                       </Col>
-                      <Col span={4}>
+                      <Col xs={12} sm={6} md={4}>
                         <Form.Item name={[field.name, 'points']} label="分值" initialValue={2}>
                           <InputNumber min={0.5} max={20} step={0.5} style={{ width: '100%' }} />
                         </Form.Item>
                       </Col>
-                      <Col span={4}>
+                      <Col xs={12} sm={6} md={4}>
                         <Form.Item name={[field.name, 'weight']} label="权重" initialValue={1}>
                           <InputNumber min={0.1} max={5} step={0.1} style={{ width: '100%' }} />
                         </Form.Item>
@@ -430,7 +433,7 @@ const InteractionList = () => {
                         const optionInputs = (
                           <Row gutter={8}>
                             {OPTION_KEYS.map((key, optionIndex) => (
-                              <Col span={6} key={key}>
+                              <Col xs={12} md={6} key={key}>
                                 <Form.Item
                                   name={[field.name, `option${key}`]}
                                   label={`选项 ${key}`}

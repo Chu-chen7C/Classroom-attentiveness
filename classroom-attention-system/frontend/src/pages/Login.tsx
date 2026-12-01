@@ -7,10 +7,9 @@ import BlurText from '../components/BlurText';
 
 interface LoginProps {
   onLogin: (user: any) => void
-  onRegister: () => void
 }
 
-const Login = ({ onLogin, onRegister }: LoginProps) => {
+const Login = ({ onLogin }: LoginProps) => {
   const [activeTab, setActiveTab] = useState<'teacher' | 'student'>('teacher');
   const [loading, setLoading] = useState(false);
 
@@ -156,10 +155,6 @@ const Login = ({ onLogin, onRegister }: LoginProps) => {
             >
               {loading ? '登录中...' : '登 录'}
             </button>
-
-            <div className="register-link">
-            还没有账号？<span onClick={onRegister}>立即注册</span>
-            </div>
           </Form>
         </div>
       </div>

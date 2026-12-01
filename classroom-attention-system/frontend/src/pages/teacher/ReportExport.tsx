@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+﻿import { useEffect, useMemo, useState } from 'react';
 import {
   Card,
   Button,
@@ -297,14 +297,14 @@ const ReportExport = () => {
                   </Text>
                 </div>
                 <Row gutter={16}>
-                  <Col span={12}>
+                  <Col xs={24} md={12}>
                     <Card size="small" title="导出维度">
                       <Tag color="blue">
                         {reportType === 'single' ? '单课堂报告' : reportType === 'weekly' ? '周度报告' : '月度报告'}
                       </Tag>
                     </Card>
                   </Col>
-                  <Col span={12}>
+                  <Col xs={24} md={12}>
                     <Card size="small" title="时间范围">
                       <Text>
                         {effectiveDateRange

@@ -45,64 +45,83 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
 
   const menuItems = [
     {
-      key: '/dashboard',
-      icon: <DashboardOutlined style={{ fontSize: 32 }} />,
-      label: '首页概览',
+      type: 'group' as const,
+      label: '教学',
+      children: [
+        {
+          key: '/dashboard',
+          icon: <DashboardOutlined style={{ fontSize: 28 }} />,
+          label: '首页概览',
+        },
+        {
+          key: '/assistant',
+          icon: <RobotOutlined style={{ fontSize: 28 }} />,
+          label: 'AI 助教',
+        },
+        {
+          key: '/classes',
+          icon: <TeamOutlined style={{ fontSize: 28 }} />,
+          label: '班级管理',
+        },
+        {
+          key: '/schedule',
+          icon: <CalendarOutlined style={{ fontSize: 28 }} />,
+          label: '我的课表',
+        },
+        {
+          key: '/interactions',
+          icon: <QuestionCircleOutlined style={{ fontSize: 28 }} />,
+          label: '课堂互动',
+        },
+        {
+          key: '/face-register',
+          icon: <img src={FaceIcon} style={{ width: 28, height: 28, filter: 'brightness(0) invert(1)' }} />,
+          label: '人脸录入',
+        },
+      ],
     },
     {
-      key: '/assistant',
-      icon: <RobotOutlined style={{ fontSize: 32 }} />,
-      label: 'AI 助教',
+      type: 'group' as const,
+      label: '课堂数据',
+      children: [
+        {
+          key: '/monitor',
+          icon: <img src={MonitorIcon} style={{ width: 28, height: 28, filter: 'brightness(0) invert(1)' }} />,
+          label: '摄像头监控',
+        },
+        {
+          key: '/realtime',
+          icon: <img src={MonitorDataIcon} style={{ width: 28, height: 28, filter: 'brightness(0) invert(1)' }} />,
+          label: '实时监控数据',
+        },
+        {
+          key: '/history',
+          icon: <img src={HistoryIcon} style={{ width: 28, height: 28, filter: 'brightness(0) invert(1)' }} />,
+          label: '历史复盘',
+        },
+        {
+          key: '/report',
+          icon: <img src={ReportIcon} style={{ width: 28, height: 28, filter: 'brightness(0) invert(1)' }} />,
+          label: '报告导出',
+        },
+      ],
     },
     {
-      key: '/classes',
-      icon: <TeamOutlined style={{ fontSize: 32 }} />,
-      label: '班级管理',
-    },
-    {
-      key: '/schedule',
-      icon: <CalendarOutlined style={{ fontSize: 32 }} />,
-      label: '我的课表',
-    },
-    {
-      key: '/interactions',
-      icon: <QuestionCircleOutlined style={{ fontSize: 32 }} />,
-      label: '课堂互动',
-    },
-    {
-      key: '/face-register',
-      icon: <img src={FaceIcon} style={{ width: 32, height: 32, filter: 'brightness(0) invert(1)' }} />,
-      label: '人脸录入',
-    },
-    {
-      key: '/monitor',
-      icon: <img src={MonitorIcon} style={{ width: 32, height: 32, filter: 'brightness(0) invert(1)' }} />,
-      label: '摄像头监控',
-    },
-    {
-      key: '/realtime',
-      icon: <img src={MonitorDataIcon} style={{ width: 32, height: 32, filter: 'brightness(0) invert(1)' }} />,
-      label: '实时监控数据',
-    },
-    {
-      key: '/history',
-      icon: <img src={HistoryIcon} style={{ width: 32, height: 32, filter: 'brightness(0) invert(1)' }} />,
-      label: '历史复盘',
-    },
-    {
-      key: '/report',
-      icon: <img src={ReportIcon} style={{ width: 32, height: 32, filter: 'brightness(0) invert(1)' }} />,
-      label: '报告导出',
-    },
-    {
-      key: '/audit',
-      icon: <SafetyCertificateOutlined style={{ fontSize: 32 }} />,
-      label: '安全审计',
-    },
-    {
-      key: '/system',
-      icon: <CloudServerOutlined style={{ fontSize: 32 }} />,
-      label: '系统状态',
+      key: 'system-group',
+      icon: <SettingOutlined style={{ fontSize: 26 }} />,
+      label: '系统',
+      children: [
+        {
+          key: '/audit',
+          icon: <SafetyCertificateOutlined style={{ fontSize: 22 }} />,
+          label: '安全审计',
+        },
+        {
+          key: '/system',
+          icon: <CloudServerOutlined style={{ fontSize: 22 }} />,
+          label: '系统状态',
+        },
+      ],
     },
   ];
 
@@ -255,6 +274,12 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
               background-position: -14975px -2978px, 31112px 11187px, -20081px 8981px, 11609px -3952px, -12760px 12492px, -9354px 2946px, 9553px 21574px, 946px 9057px;
             }
           }
+          .blob-sider .ant-menu-item-group-title {
+            color: rgba(255, 255, 255, 0.45) !important;
+            font-size: 12px;
+            letter-spacing: 1px;
+            padding: 14px 20px 4px !important;
+          }
         `}
       </style>
       {/* 侧边栏 */}
@@ -308,6 +333,7 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
         <Menu
           mode="inline"
           selectedKeys={[menuKey]}
+          defaultOpenKeys={menuKey.startsWith('/audit') || menuKey.startsWith('/system') ? ['system-group'] : []}
           items={menuItems}
           onClick={handleMenuClick}
           style={{

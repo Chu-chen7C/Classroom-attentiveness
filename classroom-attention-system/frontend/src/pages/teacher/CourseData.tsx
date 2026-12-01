@@ -6,7 +6,6 @@ import {
   Card,
   Col,
   DatePicker,
-  Empty,
   Row,
   Space,
   Statistic,
@@ -45,6 +44,7 @@ import dayjs from 'dayjs';
 import type { Dayjs } from 'dayjs';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { getCourseData, downloadCourseReport, getCourseQuality, getCourseEngagement, type CourseDataResponse, type CourseStudentRow, type CourseQuality, type CourseEngagement } from '../../services/schedule';
+import EmptyState from '../../components/EmptyState';
 import { useAttentionScoring } from '../../hooks/useAttentionScoring';
 
 const { Title, Text } = Typography;
@@ -608,7 +608,12 @@ const CourseData = () => {
         }
       >
         {students.length === 0 && !loading ? (
-          <Empty description="该班级暂无学生，请先在班级管理中添加学生" />
+          <EmptyState
+            title="该班级暂无学生"
+            description="可以先去「班级管理」添加学生，再回到这里查看课程数据。"
+            actionText="去班级管理"
+            onAction={() => navigate('/classes')}
+          />
         ) : (
           <Table<CourseStudentRow>
             rowKey="id"

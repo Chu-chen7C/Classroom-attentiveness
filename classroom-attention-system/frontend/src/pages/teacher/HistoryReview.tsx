@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/no-explicit-any */
+﻿/* eslint-disable @typescript-eslint/no-explicit-any */
 import React, { useState, useEffect, useMemo } from 'react';
 import {
   Card,
@@ -319,7 +319,7 @@ const HistoryReview = () => {
     }
     return (
       <Row gutter={16}>
-        <Col span={16}>
+        <Col xs={24} md={16}>
           <Card
             title={`${selectedSession.classroomName} - 状态时间线`}
             extra={
@@ -380,7 +380,7 @@ const HistoryReview = () => {
             )}
           </Card>
         </Col>
-        <Col span={8}>
+        <Col xs={12} sm={8}>
           <Card title="学生排名">
             {selectedSession.students && selectedSession.students.length > 0 ? (
               <List
@@ -517,7 +517,7 @@ const HistoryReview = () => {
             children: (
               <React.Fragment>
                 <Row gutter={16} style={{ marginBottom: 24 }}>
-                  <Col span={6}>
+                  <Col xs={12} md={6}>
                     <Card>
                       <Statistic
                         title="总监控次数"
@@ -526,7 +526,7 @@ const HistoryReview = () => {
                       />
                     </Card>
                   </Col>
-                  <Col span={6}>
+                  <Col xs={12} md={6}>
                     <Card>
                       <Statistic
                         title="平均专注度"
@@ -538,7 +538,7 @@ const HistoryReview = () => {
                       />
                     </Card>
                   </Col>
-                  <Col span={6}>
+                  <Col xs={12} md={6}>
                     <Card>
                       <Statistic
                         title="检测记录总数"
@@ -548,7 +548,7 @@ const HistoryReview = () => {
                       />
                     </Card>
                   </Col>
-                  <Col span={6}>
+                  <Col xs={12} md={6}>
                     <Card>
                       <Statistic
                         title="参与学生数"
@@ -597,7 +597,7 @@ const HistoryReview = () => {
 
                 {viewMode === 'student' && currentStudentSummary && (
                   <Row gutter={16} style={{ marginBottom: 16 }}>
-                    <Col span={6}>
+                    <Col xs={12} md={6}>
                       <Card>
                         <Statistic
                           title="平均专注度"
@@ -608,7 +608,7 @@ const HistoryReview = () => {
                         />
                       </Card>
                     </Col>
-                    <Col span={6}>
+                    <Col xs={12} md={6}>
                       <Card>
                         <Statistic
                           title="高专注次数"
@@ -617,7 +617,7 @@ const HistoryReview = () => {
                         />
                       </Card>
                     </Col>
-                    <Col span={6}>
+                    <Col xs={12} md={6}>
                       <Card>
                         <Statistic
                           title="中专注次数"
@@ -626,7 +626,7 @@ const HistoryReview = () => {
                         />
                       </Card>
                     </Col>
-                    <Col span={6}>
+                    <Col xs={12} md={6}>
                       <Card>
                         <Statistic
                           title="低专注次数"
@@ -639,7 +639,7 @@ const HistoryReview = () => {
                 )}
 
                 <Row gutter={16} style={{ marginBottom: 24 }}>
-                  <Col span={16}>
+                  <Col xs={24} md={16}>
                     <Card
                       title={
                         viewMode === 'student'
@@ -697,7 +697,7 @@ const HistoryReview = () => {
                       </div>
                     </Card>
                   </Col>
-                  <Col span={8}>
+                  <Col xs={12} sm={8}>
                     <Card
                       title={
                         viewMode === 'student'

@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/no-explicit-any */
+﻿/* eslint-disable @typescript-eslint/no-explicit-any */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Alert,
@@ -299,13 +299,13 @@ const StudentDetail = () => {
         <Col xs={24} md={14}>
           <Card title="专注时长构成">
             <Row gutter={16}>
-              <Col span={8}>
+              <Col xs={12} sm={8}>
                 <Statistic title="高专注" value={summary?.highMinutes ?? 0} suffix="分钟" valueStyle={{ color: '#52c41a' }} />
               </Col>
-              <Col span={8}>
+              <Col xs={12} sm={8}>
                 <Statistic title="中等" value={summary?.mediumMinutes ?? 0} suffix="分钟" valueStyle={{ color: '#faad14' }} />
               </Col>
-              <Col span={8}>
+              <Col xs={12} sm={8}>
                 <Statistic title="偏低" value={summary?.lowMinutes ?? 0} suffix="分钟" valueStyle={{ color: '#f5222d' }} />
               </Col>
             </Row>
@@ -326,16 +326,16 @@ const StudentDetail = () => {
         <Col xs={24} md={10}>
           <Card title="稳定性">
             <Row gutter={[8, 12]}>
-              <Col span={12}>
+              <Col xs={24} md={12}>
                 <Statistic title="走神次数" value={summary?.distractCount ?? 0} suffix="次" />
               </Col>
-              <Col span={12}>
+              <Col xs={24} md={12}>
                 <Statistic title="走神时长" value={summary?.distractMinutes ?? 0} suffix="分钟" />
               </Col>
-              <Col span={12}>
+              <Col xs={24} md={12}>
                 <Statistic title="最长连续专注" value={summary?.longestFocusMinutes ?? 0} suffix="分钟" />
               </Col>
-              <Col span={12}>
+              <Col xs={24} md={12}>
                 <Statistic
                   title="专注波动"
                   value={summary?.volatility ?? 0}
@@ -378,14 +378,14 @@ const StudentDetail = () => {
         <Col xs={24} md={12}>
           <Card title="与班级对比 / 近 5 周趋势">
             <Row gutter={16}>
-              <Col span={12}>
+              <Col xs={24} md={12}>
                 <Statistic
                   title="本生"
                   value={summary?.avgScore ?? '—'}
                   precision={summary?.avgScore != null ? 2 : undefined}
                 />
               </Col>
-              <Col span={12}>
+              <Col xs={24} md={12}>
                 <Statistic
                   title="班级均值"
                   value={comparison?.classAvg ?? '—'}
@@ -424,13 +424,13 @@ const StudentDetail = () => {
         extra={<Text type="secondary" style={{ fontSize: 12 }}>互动分不计入专注度</Text>}
       >
         <Row gutter={16}>
-          <Col span={8}>
+          <Col xs={12} sm={8}>
             <Statistic title="累计互动分" value={interactions?.totalScore ?? 0} />
           </Col>
-          <Col span={8}>
+          <Col xs={12} sm={8}>
             <Statistic title="答题数" value={interactions?.totalAnswered ?? 0} />
           </Col>
-          <Col span={8}>
+          <Col xs={12} sm={8}>
             <Statistic title="正确率" value={interactions?.accuracy ?? 0} suffix="%" />
           </Col>
         </Row>

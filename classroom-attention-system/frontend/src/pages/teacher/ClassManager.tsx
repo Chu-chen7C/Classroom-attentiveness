@@ -18,6 +18,8 @@ import {
   Typography,
   Dropdown,
   Alert,
+  Select,
+  Tooltip,
 } from 'antd';
 import type { MenuProps } from 'antd';
 import {
@@ -88,6 +90,7 @@ const ClassManager = () => {
   const [batchOpen, setBatchOpen] = useState(false);
   const [batchLoading, setBatchLoading] = useState(false);
   const [batchResult, setBatchResult] = useState<BatchAccountResult | null>(null);
+  const [accountFilter, setAccountFilter] = useState<'all' | 'bound' | 'unbound' | 'disabled'>('all');
   const [selectedClassId, setSelectedClassId] = useState<string>('');
   const [searchText, setSearchText] = useState('');
   const [importing, setImporting] = useState(false);
@@ -322,7 +325,9 @@ const ClassManager = () => {
             okText="确认"
             cancelText="取消"
           >
-            <Button size="small" danger icon={<DeleteOutlined />} />
+            <Tooltip title="删除学生">
+              <Button size="small" danger icon={<DeleteOutlined />} />
+            </Tooltip>
           </Popconfirm>
         </Space>
       ),
@@ -714,10 +719,15 @@ const ClassManager = () => {
   };
 
   // 筛选当前班级的学生
-  const currentClassStudents = students.filter(
-    (s) => s.classId === selectedClassId &&
-    (s.name.includes(searchText) || s.studentId.includes(searchText))
-  );
+  const currentClassStudents = students.filter((s) => {
+    if (s.classId !== selectedClassId) return false;
+    if (!(s.name.includes(searchText) || s.studentId.includes(searchText))) return false;
+    const account = accountMap[s.id];
+    if (accountFilter === 'unbound') return !account?.bound;
+    if (accountFilter === 'bound') return Boolean(account?.bound);
+    if (accountFilter === 'disabled') return Boolean(account?.bound) && account?.active === false;
+    return true;
+  });
 
   // 统计信息
   const stats = {
@@ -731,7 +741,7 @@ const ClassManager = () => {
     <div>
       {/* 统计卡片 */}
       <Row gutter={16} style={{ marginBottom: 24 }}>
-        <Col span={6}>
+        <Col xs={12} md={6}>
           <Card>
             <Statistic
               title="班级总数"
@@ -740,7 +750,7 @@ const ClassManager = () => {
             />
           </Card>
         </Col>
-        <Col span={6}>
+        <Col xs={12} md={6}>
           <Card>
             <Statistic
               title="学生总数"
@@ -749,7 +759,7 @@ const ClassManager = () => {
             />
           </Card>
         </Col>
-        <Col span={6}>
+        <Col xs={12} md={6}>
           <Card>
             <Statistic
               title="已录人脸"
@@ -759,7 +769,7 @@ const ClassManager = () => {
             />
           </Card>
         </Col>
-        <Col span={6}>
+        <Col xs={12} md={6}>
           <Card>
             <Statistic
               title="未录人脸"
@@ -839,6 +849,17 @@ const ClassManager = () => {
                 value={searchText}
                 onChange={(e) => setSearchText(e.target.value)}
                 style={{ width: 200 }}
+              />
+              <Select
+                value={accountFilter}
+                onChange={setAccountFilter}
+                style={{ width: 140 }}
+                options={[
+                  { value: 'all', label: '全部账号' },
+                  { value: 'bound', label: '已开通' },
+                  { value: 'unbound', label: '未开通' },
+                  { value: 'disabled', label: '已停用' },
+                ]}
               />
               <Button type="primary" icon={<PlusOutlined />} onClick={handleAddStudent}>
                 添加学生

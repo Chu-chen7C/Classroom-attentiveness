@@ -59,6 +59,8 @@ import {
   type StudentSessionDetail,
   type StudentSessionSummary,
 } from '../../services/studentPortal';
+import PageSkeleton from '../../components/PageSkeleton';
+import EmptyState from '../../components/EmptyState';
 
 const { Title, Text, Paragraph } = Typography;
 
@@ -251,7 +253,12 @@ const StudentPortal = () => {
   const todayContent = (
     <Spin spinning={overviewLoading}>
       {!overview ? (
-        <Empty description="还没有你的学习数据" />
+        <EmptyState
+          title="还没有你的学习数据"
+          description="先在「我的课堂」看看最近的课程记录；没有记录时请联系老师确认监控是否开启。"
+          actionText="查看我的课堂"
+          onAction={() => setActiveTab('sessions')}
+        />
       ) : (
         <Space direction="vertical" size={16} style={{ width: '100%' }}>
           <Card>
@@ -626,6 +633,10 @@ const StudentPortal = () => {
   ) : (
     <Empty description="暂无个人信息" />
   );
+
+  if (overviewLoading && !overview) {
+    return <PageSkeleton rows={5} cards={2} />;
+  }
 
   return (
     <div style={{ maxWidth: 1080, margin: '0 auto' }}>

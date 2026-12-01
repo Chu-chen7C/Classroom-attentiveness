@@ -6,7 +6,6 @@ import type { User } from './types';
 import TeacherLayout from './layouts/TeacherLayout';
 import StudentLayout from './layouts/StudentLayout';
 import Login from './pages/Login';
-import Register from './pages/Register';
 import { getCurrentUser, logout as logoutApi } from './services/auth';
 import { loadAttentionScoringConfig } from './services/attention';
 import TeacherDashboard from './pages/teacher/Dashboard';
@@ -27,7 +26,6 @@ import StudentPortal from './pages/student/StudentPortal';
 
 function App() {
   const [user, setUser] = useState<User | null>(null);
-  const [showRegister, setShowRegister] = useState(false);
   const [bootstrapping, setBootstrapping] = useState(true);
 
   const handleLogin = (userData: User) => {
@@ -43,10 +41,6 @@ function App() {
     setUser(null);
   };
 
-  const handleRegister = (userData: User) => {
-    setUser(userData);
-    setShowRegister(false);
-  };
 
   useEffect(() => {
     let cancelled = false;
@@ -110,12 +104,9 @@ function App() {
     );
   }
 
-  // 未登录时显示登录或注册页面
+  // 未登录时显示登录页面（公开注册已关闭，学生账号由教师开通）
   if (!user) {
-    if (showRegister) {
-      return <Register onRegister={handleRegister} onBackToLogin={() => setShowRegister(false)} />;
-    }
-    return <Login onLogin={handleLogin} onRegister={() => setShowRegister(true)} />;
+    return <Login onLogin={handleLogin} />;
   }
 
   return (

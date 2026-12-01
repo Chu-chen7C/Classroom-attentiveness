@@ -22,6 +22,7 @@ import {
   type FocusStatDailyRow,
 } from '../../services/attention';
 import { useAttentionScoring } from '../../hooks/useAttentionScoring';
+import PageSkeleton from '../../components/PageSkeleton';
 
 const Dashboard = () => {
   const navigate = useNavigate();
@@ -136,12 +137,7 @@ const Dashboard = () => {
 
 
   if (loading) {
-    return (
-      <div style={{ textAlign: 'center', padding: 120 }}>
-        <Spin size="large" />
-        <div style={{ marginTop: 16, color: '#999' }}>加载仪表盘数据中...</div>
-      </div>
-    );
+    return <PageSkeleton rows={6} cards={2} />;
   }
 
   if (loadError) {

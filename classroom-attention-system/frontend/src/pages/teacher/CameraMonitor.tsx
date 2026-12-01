@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/no-explicit-any */
+﻿/* eslint-disable @typescript-eslint/no-explicit-any */
 import { useState, useEffect, useRef, useCallback, type CSSProperties } from 'react';
 import { useSearchParams } from 'react-router-dom';
 
@@ -2557,7 +2557,7 @@ const CameraMonitor = () => {
       </Card>
 
       <Row gutter={16}>
-        <Col span={16}>
+        <Col xs={24} md={16}>
           <Card
             style={glassCardStyle}
             styles={{ body: glassBodyStyle }}
@@ -2889,12 +2889,12 @@ const CameraMonitor = () => {
             {isMonitoring && (
               <div style={{ marginTop: 16 }}>
                 <Row gutter={16}>
-                  <Col span={6}>
+                  <Col xs={12} md={6}>
                     <Card size="small" style={glassCardStyle} styles={{ body: glassBodyStyle }}>
                       <Statistic title="检测人数" value={stats.totalFaces} prefix={<TeamOutlined />} />
                     </Card>
                   </Col>
-                  <Col span={6}>
+                  <Col xs={12} md={6}>
                     <Card size="small" style={glassCardStyle} styles={{ body: glassBodyStyle }}>
                       <Statistic
                         title="高专注"
@@ -2904,7 +2904,7 @@ const CameraMonitor = () => {
                       />
                     </Card>
                   </Col>
-                  <Col span={6}>
+                  <Col xs={12} md={6}>
                     <Card size="small" style={glassCardStyle} styles={{ body: glassBodyStyle }}>
                       <Statistic
                         title="中专注"
@@ -2914,7 +2914,7 @@ const CameraMonitor = () => {
                       />
                     </Card>
                   </Col>
-                  <Col span={6}>
+                  <Col xs={12} md={6}>
                     <Card size="small" style={glassCardStyle} styles={{ body: glassBodyStyle }}>
                       <Statistic
                         title="低专注"
@@ -2944,7 +2944,7 @@ const CameraMonitor = () => {
           </Card>
         </Col>
 
-        <Col span={8}>
+        <Col xs={12} sm={8}>
           <Card title="专注度趋势" size="small" style={{ marginBottom: 16, ...glassCardStyle }} styles={{ body: glassBodyStyle }}>
             <div style={{ height: 180 }}>
               <ResponsiveContainer width="100%" height="100%" minWidth={200} minHeight={180}>
