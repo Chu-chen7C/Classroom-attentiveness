@@ -10,6 +10,7 @@ from app.services.face_service import (
 )
 from app.database import execute_query, execute_one
 from app.services.monitor_persist import persist_monitoring_frame
+from app.services.runtime_metrics import record_frame, record_persist
 from app.services.monitor.analyze_lock import monitor_analyze_lock
 from app.services.monitor.students_cache import (
     get_cached_students_for_classroom,
@@ -150,7 +151,10 @@ def recognize():
 def monitoring_analyze():
     if not monitor_analyze_lock.acquire(blocking=False):
         logger.debug('监控分析跳过：上一帧仍在处理')
+        record_frame(busy=True)
         return _monitoring_busy_response()
+
+    started_at = time.perf_counter()
 
     # binary-only: accept multipart/form-data (file field "image")
     # or raw bytes with Content-Type: image/*.
@@ -213,14 +217,17 @@ def monitoring_analyze():
                     apply_throttle=not persist_no_throttle,
                 )
                 logger.info(f"监控数据持久化成功，班级ID: {classroom_id}")
+                record_persist(result.get('persistStats'))
             except Exception as e:
                 logger.error(f"监控数据持久化失败: {e}")
                 result['persistStats'] = {'errors': [str(e)[:200]], 'behaviorRows': 0, 'attentionRows': 0}
 
+        record_frame((time.perf_counter() - started_at) * 1000)
         logger.info("监控分析处理成功")
         return jsonify(result)
 
     except Exception as e:
+        record_frame((time.perf_counter() - started_at) * 1000, error=str(e))
         logger.error(f"监控分析处理异常: {e}")
         return jsonify({'error': f'监控分析处理失败: {str(e)}', 'code': 500}), 500
     finally:

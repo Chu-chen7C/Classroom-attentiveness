@@ -1,4 +1,4 @@
-from flask import Blueprint, request, jsonify, g, send_file
+﻿from flask import Blueprint, request, jsonify, g, send_file
 from io import BytesIO
 from app.database import execute_query, execute_one, execute_insert, execute_update
 from app.utils.auth import token_required, teacher_required
@@ -131,7 +131,7 @@ def delete_classroom(classroom_id):
     )
     # 3. 删除专注度数据
     execute_update(
-        "DELETE FROM AttentionData WHERE classroom_id = ?",
+        "DELETE FROM AttentionDataArchive WHERE classroom_id = ?",
         (classroom_id,)
     )
     # 4. 删除课堂会话数据

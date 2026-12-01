@@ -1,5 +1,5 @@
 """
-Persist monitoring frame results to SQL Server (BehaviorDetail + AttentionData).
+Persist monitoring frame results to SQL Server (BehaviorDetail is the only write target).
 Uses pyodbc via app.database — no other database engines.
 """
 from __future__ import annotations
@@ -10,29 +10,13 @@ import time
 from typing import Any, Dict, List, Optional
 
 from app.config import Config
-from app.database import execute_insert, execute_one, execute_update, execute_query
+from app.database import execute_insert, execute_one
 
 logger = logging.getLogger(__name__)
 
 _persist_lock = threading.Lock()
 _last_emit: Dict[str, float] = {}
-_valid_student_cache: Dict[int, float] = {}
 _CACHE_TTL = 60.0
-
-_EXPR_SCORES = {
-    'forward': 9,
-    'smile': 8.5,
-    'mouth_open': 6,
-    'frown': 3,
-    'eyes_closed': 2,
-    'head_down': 1,
-}
-_POST_SCORES = {
-    'forward_sitting': 9,
-    'turn_side': 6,
-    'obvious_side': 3,
-    'lie_on_desk': 1,
-}
 
 
 def _map_expression_to_db(ui: Optional[str]) -> str:
@@ -90,27 +74,6 @@ def verify_active_session(session_id: str, classroom_id: int) -> bool:
     return bool(row)
 
 
-def _verify_student_exists(student_id: int, classroom_id: int) -> bool:
-    now = time.perf_counter()
-    cache_key = (student_id, classroom_id)
-    if cache_key in _valid_student_cache:
-        if now - _valid_student_cache[cache_key] < _CACHE_TTL:
-            return True
-    row = execute_one(
-        "SELECT 1 AS ok FROM Students WHERE id = ? AND classroom_id = ?",
-        (int(student_id), int(classroom_id)),
-    )
-    if row:
-        _valid_student_cache[cache_key] = now
-        if len(_valid_student_cache) > 500:
-            cutoff = now - _CACHE_TTL * 2
-            for k in list(_valid_student_cache.keys()):
-                if _valid_student_cache[k] < cutoff:
-                    del _valid_student_cache[k]
-        return True
-    return False
-
-
 def persist_monitoring_frame(
     classroom_id: int,
     session_id: Optional[str],
@@ -120,7 +83,7 @@ def persist_monitoring_frame(
 ) -> Dict[str, Any]:
     """
     Insert BehaviorDetail for each face (unknown students allowed with NULL student_id).
-    Insert AttentionData only for matched enrolled students (schema requires student_id).
+    AttentionData 是兼容视图，不再写入。
     """
     stats = {
         'behaviorRows': 0,
@@ -145,7 +108,6 @@ def persist_monitoring_frame(
             stats['errors'].append('session_cleared_invalid')
 
     now = time.perf_counter()
-    attention_added = 0
 
     with _persist_lock:
         for face in faces:
@@ -226,52 +188,5 @@ def persist_monitoring_frame(
             except Exception as e:
                 logger.warning('[monitor_persist] BehaviorDetail insert failed: %s', e)
                 stats['errors'].append(f'behavior_detail:{str(e)[:180]}')
-
-            if student_id is None:
-                continue
-
-            if not _verify_student_exists(student_id, classroom_id):
-                logger.debug('[monitor_persist] student_id %s not found in classroom %s, skip AttentionData', student_id, classroom_id)
-                continue
-
-            expr_s = float(_EXPR_SCORES.get(expr_db, 5))
-            post_s = float(_POST_SCORES.get(post_db, 5))
-            try:
-                execute_insert(
-                    """INSERT INTO AttentionData
-                       (session_id, classroom_id, student_id,
-                        expression_type, expression_score,
-                        posture_type, posture_score,
-                        attention_score, attention_level, confidence, timestamp)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, GETDATE())""",
-                    (
-                        session_id,
-                        int(classroom_id),
-                        student_id,
-                        expr_db,
-                        expr_s,
-                        post_db,
-                        post_s,
-                        round(att, 2),
-                        level,
-                        conf_f if conf_f is not None else 0.85,
-                    ),
-                )
-                stats['attentionRows'] += 1
-                attention_added += 1
-            except Exception as e:
-                logger.warning('[monitor_persist] AttentionData insert failed: %s', e)
-                stats['errors'].append(f'attention_data:{str(e)[:180]}')
-
-        if session_id and attention_added > 0:
-            try:
-                execute_update(
-                    """UPDATE ClassSessions
-                       SET total_records = total_records + ?
-                       WHERE session_id = ? AND classroom_id = ?""",
-                    (attention_added, session_id, int(classroom_id)),
-                )
-            except Exception as e:
-                logger.debug('[monitor_persist] session counter update skipped: %s', e)
 
     return stats

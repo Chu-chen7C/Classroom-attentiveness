@@ -80,6 +80,7 @@ def create_app(config_name: str = 'development') -> Flask:
     from app.routes.interaction import interaction_bp
     from app.routes.student_portal import student_portal_bp
     from app.routes.audit import audit_bp
+    from app.routes.system import system_bp
 
     app.register_blueprint(auth_bp, url_prefix='/api/auth')
     app.register_blueprint(classroom_bp, url_prefix='/api/classrooms')
@@ -92,10 +93,25 @@ def create_app(config_name: str = 'development') -> Flask:
     app.register_blueprint(interaction_bp, url_prefix='/api/interactions')
     app.register_blueprint(student_portal_bp, url_prefix='/api/student-portal')
     app.register_blueprint(audit_bp, url_prefix='/api/audit')
+    app.register_blueprint(system_bp, url_prefix='/api/system')
 
     @app.route('/api/health')
     def health_check():
-        return jsonify({'status': 'ok', 'message': '课堂专注度分析系统后端运行中'})
+        from app.services.runtime_metrics import snapshot as runtime_snapshot
+
+        db_ok = True
+        db_error = None
+        try:
+            execute_one('SELECT 1 AS ok')
+        except Exception as exc:
+            db_ok = False
+            db_error = str(exc)[:160]
+        return jsonify({
+            'status': 'ok' if db_ok else 'degraded',
+            'message': '课堂专注度分析系统后端运行中',
+            'database': {'ok': db_ok, 'error': db_error},
+            'runtime': runtime_snapshot(),
+        }), (200 if db_ok else 503)
 
     @app.route('/api/health/db')
     def health_db():

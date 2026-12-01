@@ -1,4 +1,4 @@
-from flask import Blueprint, request, jsonify, g, send_file
+﻿from flask import Blueprint, request, jsonify, g, send_file
 from io import BytesIO
 import base64
 import os
@@ -792,7 +792,7 @@ def _delete_student_related_rows(cursor, student_id: int) -> dict:
     counts = {}
     tables = (
         ('BehaviorDetail', 'DELETE FROM BehaviorDetail WHERE student_id = ?'),
-        ('AttentionData', 'DELETE FROM AttentionData WHERE student_id = ?'),
+        ('AttentionDataArchive', 'DELETE FROM AttentionDataArchive WHERE student_id = ?'),
         ('FocusStatDaily', 'DELETE FROM FocusStatDaily WHERE student_id = ?'),
         ('AttentionStateTimeline', 'DELETE FROM AttentionStateTimeline WHERE student_id = ?'),
     )

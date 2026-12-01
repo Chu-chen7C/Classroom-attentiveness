@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import logging.handlers
 import os
 import sys
 import uuid
@@ -49,6 +50,22 @@ def setup_logging(app_name: str = 'classroom-attention') -> None:
 
     root.setLevel(level)
     root.addHandler(handler)
+
+    # 文件日志按天轮转，保留 14 天（可用 LOG_FILE=false 关闭）
+    log_file = os.getenv('LOG_FILE', 'logs/app.log')
+    if log_file and log_file.lower() not in ('0', 'false', 'off'):
+        try:
+            log_dir = os.path.dirname(os.path.abspath(log_file))
+            if log_dir:
+                os.makedirs(log_dir, exist_ok=True)
+            file_handler = logging.handlers.TimedRotatingFileHandler(
+                log_file, when='midnight', backupCount=14, encoding='utf-8'
+            )
+            file_handler.setFormatter(logging.Formatter(fmt))
+            file_handler.addFilter(RequestIdFilter())
+            root.addHandler(file_handler)
+        except OSError as exc:
+            root.warning('文件日志初始化失败，仅使用控制台输出: %s', exc)
 
     logging.getLogger('werkzeug').setLevel(logging.WARNING)
     logging.getLogger('engineio').setLevel(logging.WARNING)

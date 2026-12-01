@@ -240,6 +240,12 @@ def stop_session(session_id):
 @attention_bp.route('/record', methods=['POST'])
 @token_required
 def record_attention():
+    """已停用：课堂数据统一由监控持久化写入 BehaviorDetail。"""
+    return jsonify({
+        'error': '该接口已停用：课堂数据统一由监控写入 BehaviorDetail',
+        'code': 410,
+        'deprecated': True,
+    }), 410
     data = request.get_json()
     session_id = data.get('sessionId')
     student_id = data.get('studentId')
@@ -748,10 +754,12 @@ def get_attention_timeline():
 @attention_bp.route('/save-record', methods=['POST'])
 @teacher_required
 def save_detection_record():
-    """
-    Legacy endpoint — monitoring now persists via /face/monitoring/analyze?persist=true.
-    Re-inserts into AttentionData (same source as history review).
-    """
+    """已停用：AttentionData 现在是只读兼容视图，请使用监控持久化。"""
+    return jsonify({
+        'error': '该接口已停用：请使用 /api/face/monitoring/analyze?persist=true',
+        'code': 410,
+        'deprecated': True,
+    }), 410
     data = request.get_json()
     classroom_id = data.get('classroomId')
     session_id = data.get('sessionId')

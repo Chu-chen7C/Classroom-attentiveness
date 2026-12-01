@@ -258,6 +258,8 @@ python scripts/download_models.py --yolo11 # 可选：预下载 YOLO11n 到 mode
 - `POST /api/attention/session/start` - 启动监控会话；可选 `scheduleId` + `courseDate` 绑定课表
 - `POST /api/attention/session/:id/stop` - 结束会话并按 BehaviorDetail 写入统计
 - `GET /api/schedules/:id/data?date=` - 课程检测数据，含 `boundSessions`（该课该日已绑定的监控会话）
+- `GET /api/health` - 健康检查（数据库 + 运行时指标）
+- `GET /api/system/metrics` - 运行时指标与连接池（教师）
 
 ### 实时警报
 
@@ -314,6 +316,13 @@ python scripts/download_models.py --yolo11 # 可选：预下载 YOLO11n 到 mode
 - 回答要求引用时间窗口、样本量与分数；数据不足时明确说明，不编造统计值
 - 学生端「成长」页可生成周报图片（后端 Pillow 渲染 PNG），全程只使用本人数据
 
+## 可观测性与运行
+
+- `GET /api/health`：返回 `database.ok` 与 `runtime` 指标（FPS、帧数、耗时、错误、持久化行数）
+- `GET /api/system/metrics`（教师）：运行时指标 + 连接池 + 进程信息；教师端「系统状态」页每 10 秒刷新
+- **日志轮转**：默认写入 `backend/logs/app.log`，按天切分保留 14 天；`LOG_FILE=false` 可关闭
+- **生产启动**：`backend/start.ps1` 或 `python run_production.py`（waitress 多线程、关闭 debug 与 reloader）
+
 ## 安全与合规
 
 - **公开注册默认关闭**（`ALLOW_PUBLIC_REGISTER=false`）：账号由管理员或任课教师创建，避免任何人自助注册为教师
@@ -327,9 +336,10 @@ python scripts/download_models.py --yolo11 # 可选：预下载 YOLO11n 到 mode
 ## 数据口径
 
 - **BehaviorDetail 是唯一事实源**：课堂监控通过 `/api/face/monitoring/analyze?persist=true` 写入，包含逐帧状态、姿态与专注度；会话汇总、课程分析、AI 工具均以它为准。
-- **AttentionData 为历史兼容表**：保留用于旧数据查询；`POST /api/attention/record` 与 `POST /api/attention/save-record` 已弃用，响应带 `Deprecation: true` 和 `Warning` 头，不应在新功能中使用。
-- **课堂会话绑定课表**：在「我的课表」点某门课 →「开始上课」，会话会写入 `ClassSessions.schedule_id / course_date`；课程数据、数据质量、专注×互动和 AI 课程对比优先使用绑定关系，未绑定的旧会话才走时间兜底匹配。
-- **时区**：`BehaviorDetail.recorded_at` 为 UTC，展示与按天聚合时统一换算为本地时间。
+- **AttentionData 已改为只读兼容视图**（迁移 010）：由 BehaviorDetail（换算为本地时间）+ 归档表 `AttentionDataArchive`（仅未被 BehaviorDetail 覆盖的旧行）组成，历史接口无需改 SQL 即可读到统一数据。
+- **监控只写 BehaviorDetail**（不再双写）；`POST /api/attention/record`、`POST /api/attention/save-record` 已停用，返回 410。
+- **课堂会话绑定课表**：在「我的课表」点某门课 →「开始上课」，会话会写入 `ClassSessions.schedule_id / course_date`；课程数据、数据质量、专注×互动和 AI 课程对比优先使用绑定关系。
+- **时区**：`BehaviorDetail.recorded_at` 为 UTC，视图按 +08:00 换算为本地时间（当前部署时区）。
 
 ## 注意事项
 

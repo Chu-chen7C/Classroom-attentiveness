@@ -10,6 +10,7 @@ import {
   CalendarOutlined,
   QuestionCircleOutlined,
   SafetyCertificateOutlined,
+  CloudServerOutlined,
 } from '@ant-design/icons';
 import HistoryIcon from '../assets/历史数据.svg';
 import MonitorIcon from '../assets/监控.svg';
@@ -97,6 +98,11 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
       key: '/audit',
       icon: <SafetyCertificateOutlined style={{ fontSize: 32 }} />,
       label: '安全审计',
+    },
+    {
+      key: '/system',
+      icon: <CloudServerOutlined style={{ fontSize: 32 }} />,
+      label: '系统状态',
     },
   ];
 
