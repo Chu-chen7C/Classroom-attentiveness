@@ -157,9 +157,7 @@ function filenameFromDisposition(header: string | null, fallback: string): strin
   return plain?.[1] || fallback;
 }
 
-/** 下载某门课某次课的课后报告（xlsx） */
-export async function downloadCourseReport(scheduleId: string, date: string): Promise<void> {
-  const response = await fetch(
+/** 下载某门课某次课的课后报告（xlsx） */export async function downloadCourseReport(scheduleId: string, date: string): Promise<void> {  const response = await fetch(
     apiUrl(`/schedules/${scheduleId}/report?date=${encodeURIComponent(date)}`),
     { credentials: 'include' },
   );
@@ -187,3 +185,48 @@ export async function downloadCourseReport(scheduleId: string, date: string): Pr
   anchor.remove();
   URL.revokeObjectURL(url);
 }
+
+export interface CourseQuality {
+  window: {
+    date: string;
+    startTime: string;
+    endTime: string;
+    totalMinutes: number;
+  };
+  summary: {
+    frames: number;
+    identifiedFrames: number;
+    coverageRate: number;
+    avgConfidence: number | null;
+    coveredMinutes: number;
+    totalMinutes: number;
+    studentCount: number;
+  };
+  students: {
+    id: string;
+    studentNumber: string;
+    name: string;
+    minutes: number;
+    samples: number;
+    coverageRate: number;
+  }[];
+  lowCoverageStudents: {
+    id: string;
+    studentNumber: string;
+    name: string;
+    minutes: number;
+    coverageRate: number;
+  }[];
+  regions: {
+    band: number;
+    label: string;
+    frames: number;
+    avgScore: number | null;
+    students: number;
+  }[];
+  notes: string[];
+}
+
+/** 某门课某次课的数据可靠性 / 公平性指标 */
+export const getCourseQuality = (scheduleId: string, date: string) =>
+  api.get<CourseQuality>(`/schedules/${scheduleId}/quality?date=${encodeURIComponent(date)}`);

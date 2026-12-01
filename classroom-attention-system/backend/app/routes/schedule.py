@@ -1168,3 +1168,149 @@ def schedule_course_report(schedule_id: int):
         download_name=filename,
         mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     )
+
+
+# ---------------------------------------------------------------------------
+# 数据可靠性 / 公平性
+# ---------------------------------------------------------------------------
+
+@schedule_bp.route('/<int:schedule_id>/quality', methods=['GET'])
+@teacher_required
+def schedule_course_quality(schedule_id: int):
+    """某次课的数据质量：识别覆盖率、学生覆盖分布、画面区域差异、置信度。"""
+    teacher_id = g.current_user['user_id']
+    schedule = _fetch_one(schedule_id, teacher_id)
+    if not schedule:
+        return jsonify({'error': '课程不存在或无权访问', 'code': 404}), 404
+
+    date_text = request.args.get('date')
+    if date_text:
+        try:
+            day = datetime.strptime(str(date_text)[:10], '%Y-%m-%d').date()
+        except ValueError:
+            return jsonify({'error': 'date 格式应为 YYYY-MM-DD', 'code': 400}), 400
+    else:
+        today = date.today()
+        day = today + timedelta(days=int(schedule['weekday']) - today.isoweekday())
+
+    window = _window(schedule, day)
+    classroom_id = int(schedule['classroom_id'])
+    offset = _utc_offset()
+    total_minutes = int((window['endAt'] - window['startAt']).total_seconds() // 60) + 1
+
+    frame_row = execute_one(
+        """SELECT COUNT(*) AS frames,
+                  SUM(CASE WHEN student_id IS NOT NULL THEN 1 ELSE 0 END) AS identified,
+                  AVG(CAST(confidence AS FLOAT)) AS avg_confidence,
+                  COUNT(DISTINCT DATEADD(minute, DATEDIFF(minute, 0, recorded_at), 0)) AS covered_minutes
+           FROM BehaviorDetail
+           WHERE classroom_id = ? AND recorded_at >= ? AND recorded_at <= ?""",
+        (classroom_id, window['utcStart'], window['utcEnd']),
+    ) or {}
+
+    frames = int(frame_row.get('frames') or 0)
+    identified = int(frame_row.get('identified') or 0)
+    avg_confidence = (
+        round(float(frame_row['avg_confidence']), 3)
+        if frame_row.get('avg_confidence') is not None else None
+    )
+    covered_minutes = int(frame_row.get('covered_minutes') or 0)
+    coverage_rate = round(identified / frames, 3) if frames else 0.0
+
+    student_rows = execute_query(
+        """SELECT s.id, s.student_number, s.real_name,
+                  COUNT(DISTINCT DATEADD(minute, DATEDIFF(minute, 0, b.recorded_at), 0)) AS minutes,
+                  COUNT(b.id) AS samples
+           FROM Students s
+           LEFT JOIN BehaviorDetail b
+                  ON b.student_id = s.id
+                 AND b.classroom_id = ?
+                 AND b.recorded_at >= ? AND b.recorded_at <= ?
+           WHERE s.classroom_id = ?
+           GROUP BY s.id, s.student_number, s.real_name
+           ORDER BY minutes ASC""",
+        (classroom_id, window['utcStart'], window['utcEnd'], classroom_id),
+    ) or []
+
+    students = []
+    low_coverage = []
+    for row in student_rows:
+        minutes = int(row['minutes'] or 0)
+        rate = round(min(minutes, total_minutes) / total_minutes, 3) if total_minutes else 0.0
+        item = {
+            'id': str(row['id']),
+            'studentNumber': row['student_number'],
+            'name': row['real_name'],
+            'minutes': minutes,
+            'samples': int(row['samples'] or 0),
+            'coverageRate': rate,
+        }
+        students.append(item)
+        if rate < 0.5:
+            low_coverage.append(item)
+
+    region_rows = execute_query(
+        """WITH frames AS (
+               SELECT attention_score, face_y, student_id,
+                      NTILE(3) OVER (ORDER BY face_y) AS band
+               FROM BehaviorDetail
+               WHERE classroom_id = ? AND recorded_at >= ? AND recorded_at <= ?
+                 AND student_id IS NOT NULL AND face_y IS NOT NULL
+           )
+           SELECT band, COUNT(*) AS frames,
+                  AVG(CAST(attention_score AS FLOAT)) AS avg_score,
+                  COUNT(DISTINCT student_id) AS students
+           FROM frames GROUP BY band ORDER BY band""",
+        (classroom_id, window['utcStart'], window['utcEnd']),
+    ) or []
+    band_labels = {1: '画面上部', 2: '画面中部', 3: '画面下部'}
+    regions = [{
+        'band': int(row['band']),
+        'label': band_labels.get(int(row['band']), f"区域 {row['band']}"),
+        'frames': int(row['frames'] or 0),
+        'avgScore': round(float(row['avg_score']), 2) if row['avg_score'] is not None else None,
+        'students': int(row['students'] or 0),
+    } for row in region_rows]
+
+    notes = []
+    if frames == 0:
+        notes.append('该时间段没有采集数据，无法评估数据质量。')
+    else:
+        if coverage_rate < 0.6:
+            notes.append(f'整体识别覆盖率仅 {round(coverage_rate * 100)}%，结论仅供参考。')
+        if len(low_coverage) > 0:
+            notes.append(f'{len(low_coverage)} 名学生覆盖不足 50%，建议检查座位、遮挡与人脸录入。')
+        if avg_confidence is not None and avg_confidence < 0.8:
+            notes.append(f'平均识别置信度 {round(avg_confidence * 100)}%，画面质量可能偏低。')
+        scored = [item for item in regions if item['avgScore'] is not None]
+        if len(scored) >= 2:
+            top = max(scored, key=lambda item: item['avgScore'])
+            low = min(scored, key=lambda item: item['avgScore'])
+            gap = round((top['avgScore'] or 0) - (low['avgScore'] or 0), 2)
+            if gap >= 0.8:
+                notes.append(
+                    f'{low["label"]}平均 {low["avgScore"]} 分，比{top["label"]}低 {gap} 分，'
+                    '可能存在视角或座位差异，建议调整摄像头俯仰角。'
+                )
+
+    return jsonify({
+        'window': {
+            'date': window['date'],
+            'startTime': window['startTime'],
+            'endTime': window['endTime'],
+            'totalMinutes': total_minutes,
+        },
+        'summary': {
+            'frames': frames,
+            'identifiedFrames': identified,
+            'coverageRate': coverage_rate,
+            'avgConfidence': avg_confidence,
+            'coveredMinutes': covered_minutes,
+            'totalMinutes': total_minutes,
+            'studentCount': len(students),
+        },
+        'students': students,
+        'lowCoverageStudents': low_coverage[:8],
+        'regions': regions,
+        'notes': notes,
+    })

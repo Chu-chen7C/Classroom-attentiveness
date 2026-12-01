@@ -42,7 +42,7 @@ import {
 import dayjs from 'dayjs';
 import type { Dayjs } from 'dayjs';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { getCourseData, downloadCourseReport, type CourseDataResponse, type CourseStudentRow } from '../../services/schedule';
+import { getCourseData, downloadCourseReport, getCourseQuality, type CourseDataResponse, type CourseStudentRow, type CourseQuality } from '../../services/schedule';
 import { useAttentionScoring } from '../../hooks/useAttentionScoring';
 
 const { Title, Text } = Typography;
@@ -67,14 +67,19 @@ const CourseData = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
+  const [quality, setQuality] = useState<CourseQuality | null>(null);
 
   const loadData = useCallback(async () => {
     if (!scheduleId) return;
     setLoading(true);
     setError(null);
     try {
-      const result = await getCourseData(scheduleId, date);
+      const [result, qualityResult] = await Promise.all([
+        getCourseData(scheduleId, date),
+        getCourseQuality(scheduleId, date).catch(() => null),
+      ]);
       setData(result);
+      setQuality(qualityResult);
     } catch (err: any) {
       const text = err?.error || '加载课程数据失败';
       setError(text);
@@ -324,6 +329,123 @@ const CourseData = () => {
           </Card>
         </Col>
       </Row>
+
+      {quality && quality.summary.frames > 0 && (
+        <Card
+          title={
+            <Space>
+              数据可靠性
+              <Tag color="blue">负责任 AI</Tag>
+            </Space>
+          }
+          size="small"
+          style={{ marginBottom: 16 }}
+        >
+          <Row gutter={16}>
+            <Col xs={12} md={6}>
+              <Statistic
+                title="识别覆盖率"
+                value={Math.round(quality.summary.coverageRate * 100)}
+                suffix="%"
+              />
+            </Col>
+            <Col xs={12} md={6}>
+              <Statistic
+                title="采样覆盖"
+                value={`${quality.summary.coveredMinutes}/${quality.summary.totalMinutes}`}
+                suffix="分钟"
+              />
+            </Col>
+            <Col xs={12} md={6}>
+              <Statistic
+                title="平均置信度"
+                value={
+                  quality.summary.avgConfidence != null
+                    ? Math.round(quality.summary.avgConfidence * 100)
+                    : '—'
+                }
+                suffix="%"
+              />
+            </Col>
+            <Col xs={12} md={6}>
+              <Statistic title="已采集学生" value={quality.summary.studentCount} suffix="人" />
+            </Col>
+          </Row>
+
+          {quality.notes.length > 0 && (
+            <Alert
+              type="warning"
+              showIcon
+              style={{ marginTop: 12 }}
+              message="数据提示"
+              description={
+                <ul style={{ margin: 0, paddingLeft: 18 }}>
+                  {quality.notes.map((note) => (
+                    <li key={note}>{note}</li>
+                  ))}
+                </ul>
+              }
+            />
+          )}
+
+          {quality.lowCoverageStudents.length > 0 && (
+            <div style={{ marginTop: 12 }}>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                覆盖不足 50% 的学生（可能座位偏后、遮挡或未录入人脸）：
+              </Text>
+              <div style={{ marginTop: 6 }}>
+                <Space wrap size={6}>
+                  {quality.lowCoverageStudents.map((student) => (
+                    <Tag key={student.id} color="default">
+                      {student.name} {Math.round(student.coverageRate * 100)}%
+                    </Tag>
+                  ))}
+                </Space>
+              </div>
+            </div>
+          )}
+
+          {quality.regions.some((region) => region.avgScore != null) && (
+            <div style={{ marginTop: 12 }}>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                画面区域对比（按人脸纵向位置，用于发现视角偏差）
+              </Text>
+              <div style={{ width: '100%', height: 170 }}>
+                <ResponsiveContainer>
+                  <BarChart
+                    data={quality.regions.map((region) => ({
+                      label: region.label,
+                      score: region.avgScore ?? 0,
+                    }))}
+                    margin={{ top: 8, right: 12, left: -16, bottom: 0 }}
+                  >
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} />
+                    <XAxis dataKey="label" fontSize={11} />
+                    <YAxis domain={[0, 10]} fontSize={11} />
+                    <RechartsTooltip
+                      formatter={(value) => [`${Number(value).toFixed(2)} 分`, '平均专注度']}
+                    />
+                    <Bar dataKey="score" radius={[3, 3, 0, 0]}>
+                      {quality.regions.map((region) => (
+                        <Cell
+                          key={region.band}
+                          fill={
+                            (region.avgScore ?? 0) >= highMin
+                              ? '#52c41a'
+                              : (region.avgScore ?? 0) >= mediumMin
+                                ? '#faad14'
+                                : '#fa8c16'
+                          }
+                        />
+                      ))}
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+          )}
+        </Card>
+      )}
 
       {chartData.length > 0 && (
         <Card title="各学生平均专注度">
