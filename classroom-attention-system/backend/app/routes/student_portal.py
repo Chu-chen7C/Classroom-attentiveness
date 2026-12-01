@@ -4,9 +4,11 @@ from io import BytesIO
 
 from flask import Blueprint, g, jsonify, request, send_file
 
+from app.database import execute_one, execute_update
 from app.services import student_portal as portal
+from app.services.audit import log_action
 from app.services.weekly_card import build_weekly_card_png
-from app.utils.auth import token_required
+from app.utils.auth import hash_password, token_required, verify_password
 
 student_portal_bp = Blueprint('student_portal', __name__)
 
@@ -61,6 +63,69 @@ def growth():
         return error
     weeks = request.args.get('weeks', 12, type=int)
     return jsonify(portal.weekly_growth(student, weeks=weeks or 12))
+
+
+@student_portal_bp.route('/consent', methods=['GET'])
+@token_required
+def get_consent():
+    student, error = _require_student()
+    if error:
+        return error
+    return jsonify({
+        'granted': student.get('consent_at') is not None,
+        'grantedAt': student['consent_at'].isoformat(timespec='seconds') if student.get('consent_at') else None,
+        'version': student.get('consent_version'),
+        'notice': '课堂摄像头仅用于生成专注度统计，不保存原始图像；数据仅本人与任课教师可见。',
+    })
+
+
+@student_portal_bp.route('/consent', methods=['POST'])
+@token_required
+def grant_consent():
+    student, error = _require_student()
+    if error:
+        return error
+    data = request.get_json(silent=True) or {}
+    if not data.get('agreed'):
+        return jsonify({'error': '需要确认同意后才能记录', 'code': 400}), 400
+
+    execute_update(
+        "UPDATE Students SET consent_at = GETDATE(), consent_version = 'v1' WHERE id = ?",
+        (int(student['id']),),
+    )
+    classroom = execute_one('SELECT teacher_id FROM Classrooms WHERE id = ?', (int(student['classroom_id']),))
+    log_action(
+        'consent.grant',
+        teacher_id=int(classroom['teacher_id']) if classroom and classroom.get('teacher_id') else None,
+        actor_role='student',
+        target_type='student',
+        target_id=student['id'],
+        detail='version=v1',
+    )
+    return jsonify({'message': '已记录你的同意', 'version': 'v1'})
+
+
+@student_portal_bp.route('/password', methods=['POST'])
+@token_required
+def change_password():
+    data = request.get_json(silent=True) or {}
+    old_password = data.get('oldPassword') or ''
+    new_password = data.get('newPassword') or ''
+    if len(new_password) < 8:
+        return jsonify({'error': '新密码长度至少 8 位', 'code': 400}), 400
+    if len(new_password) > 64:
+        return jsonify({'error': '密码过长', 'code': 400}), 400
+
+    user = execute_one(
+        'SELECT id, username, password_hash FROM Users WHERE id = ?',
+        (int(g.current_user['user_id']),),
+    )
+    if not user or not verify_password(old_password, user['password_hash']):
+        return jsonify({'error': '旧密码不正确', 'code': 401}), 401
+
+    execute_update('UPDATE Users SET password_hash = ? WHERE id = ?', (hash_password(new_password), int(user['id'])))
+    log_action('password.change', actor_role='student', target_type='user', target_id=user['username'])
+    return jsonify({'message': '密码已更新'})
 
 
 @student_portal_bp.route('/interactions', methods=['GET'])

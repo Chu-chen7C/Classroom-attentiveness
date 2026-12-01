@@ -15,6 +15,7 @@ import FaceRegister from './pages/teacher/FaceRegister';
 import RealtimeMonitor from './pages/teacher/RealtimeMonitor';
 import HistoryReview from './pages/teacher/HistoryReview';
 import ReportExport from './pages/teacher/ReportExport';
+import AuditLogs from './pages/teacher/AuditLogs';
 import AgentAssistant from './pages/teacher/AgentAssistant';
 import ScheduleTimetable from './pages/teacher/ScheduleTimetable';
 import CourseData from './pages/teacher/CourseData';
@@ -136,6 +137,7 @@ function App() {
             <Route path="realtime" element={<RealtimeMonitor />} />
             <Route path="history" element={<HistoryReview />} />
             <Route path="report" element={<ReportExport />} />
+            <Route path="audit" element={<AuditLogs />} />
             <Route path="assistant" element={<AgentAssistant />} />
           </Route>
         )}

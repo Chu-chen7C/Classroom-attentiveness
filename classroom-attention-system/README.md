@@ -314,6 +314,15 @@ python scripts/download_models.py --yolo11 # 可选：预下载 YOLO11n 到 mode
 - 回答要求引用时间窗口、样本量与分数；数据不足时明确说明，不编造统计值
 - 学生端「成长」页可生成周报图片（后端 Pillow 渲染 PNG），全程只使用本人数据
 
+## 安全与合规
+
+- **公开注册默认关闭**（`ALLOW_PUBLIC_REGISTER=false`）：账号由管理员或任课教师创建，避免任何人自助注册为教师
+- **登录限流**：同一 IP + 用户名连续失败 5 次锁定 5 分钟（单实例内存实现）
+- **Cookie**：会话 Cookie 为 `HttpOnly`，`SameSite` 默认 `Lax`；HTTPS 部署可开启 `COOKIE_SECURE`
+- **学生账号管理**：班级管理 → 学生 →「账号」，可开通 / 重置密码 / 解绑，用户名默认使用学号
+- **摄像头告知与同意**：监控页展示隐私提示；学生端「我的」可确认同意，记录同意时间与版本（`Students.consent_at / consent_version`）
+- **审计日志**：账号开通/重置/解绑、学生同意、报告导出、密码修改写入 `AuditLogs`；教师端「安全审计」页面可查
+
 ## 数据口径
 
 - **BehaviorDetail 是唯一事实源**：课堂监控通过 `/api/face/monitoring/analyze?persist=true` 写入，包含逐帧状态、姿态与专注度；会话汇总、课程分析、AI 工具均以它为准。

@@ -1,6 +1,8 @@
 from flask import Blueprint, request, jsonify, make_response, g
 from app.database import execute_query, execute_one, execute_insert, execute_update
 from app.utils.auth import hash_password, verify_password, generate_token, token_required, issue_csrf_token
+from app.utils.login_guard import check_login_allowed, clear_login_failures, record_login_failure
+from app.services.audit import log_action
 import hashlib
 from app.config import Config
 
@@ -32,18 +34,35 @@ def login():
     if not username or not password:
         return jsonify({'error': '用户名和密码不能为空', 'code': 400}), 400
 
+    guard_key = f"{(request.remote_addr or '-')}|{username.lower()}"
+    allowed, retry_after = check_login_allowed(guard_key)
+    if not allowed:
+        minutes = max(1, retry_after // 60)
+        return jsonify({
+            'error': f'尝试次数过多，请 {minutes} 分钟后再试',
+            'code': 429,
+            'retryAfter': retry_after,
+        }), 429
+
     user = execute_one(
-        "SELECT id, username, real_name, role, password_hash FROM Users WHERE username = ?",
+        "SELECT id, username, real_name, role, password_hash, is_active FROM Users WHERE username = ?",
         (username,)
     )
 
     if not user:
+        record_login_failure(guard_key)
         return jsonify({'error': '用户名或密码错误', 'code': 401}), 401
+
+    if user['is_active'] is not None and not bool(user['is_active']):
+        return jsonify({'error': '账号已停用，请联系管理员', 'code': 403}), 403
 
     password_matched, is_legacy_hash = _check_password(password, user['password_hash'])
 
     if not password_matched:
+        record_login_failure(guard_key)
         return jsonify({'error': '用户名或密码错误', 'code': 401}), 401
+
+    clear_login_failures(guard_key)
 
     if is_legacy_hash:
         # 旧式弱哈希：登录成功后透明升级为 bcrypt，消除弱哈希存储
@@ -134,11 +153,18 @@ def change_password():
         "UPDATE Users SET password_hash = ? WHERE id = ?",
         (hash_password(new_password), user['id'])
     )
+    log_action('password.change', actor_role='user', target_type='user', target_id=username)
     return jsonify({'message': '密码修改成功，请重新登录'})
 
 
 @auth_bp.route('/register', methods=['POST'])
 def register():
+    if not bool(getattr(Config, 'ALLOW_PUBLIC_REGISTER', False)):
+        return jsonify({
+            'error': '公开注册已关闭，请联系管理员或任课教师创建账号',
+            'code': 403,
+        }), 403
+
     data = request.get_json()
     required_fields = ['username', 'password', 'realName', 'role']
 

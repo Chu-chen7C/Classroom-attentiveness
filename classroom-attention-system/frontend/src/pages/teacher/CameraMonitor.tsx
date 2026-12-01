@@ -2432,6 +2432,13 @@ const CameraMonitor = () => {
           'radial-gradient(circle at 8% 12%, rgba(93,168,255,0.42), transparent 30%), radial-gradient(circle at 88% 20%, rgba(150,115,255,0.36), transparent 34%), radial-gradient(circle at 22% 85%, rgba(87,229,191,0.28), transparent 36%), linear-gradient(135deg, #eef5ff 0%, #f6f3ff 45%, #ecfff8 100%)',
       }}
     >
+      <Alert
+        type="info"
+        showIcon
+        style={{ marginBottom: 16 }}
+        message="隐私提示"
+        description="本课堂使用摄像头进行课堂专注度分析，仅保存特征值与统计结果，不保存原始图像；学生可在学生端「我的」查看说明并确认同意。"
+      />
       <Card style={{ marginBottom: 24, ...glassCardStyle }} styles={{ body: glassBodyStyle }}>
         <Row align="middle" justify="space-between">
           <Col>

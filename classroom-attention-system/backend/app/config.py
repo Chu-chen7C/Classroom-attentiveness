@@ -78,6 +78,9 @@ class Config:
     DB_TRUSTED_CONNECTION = os.getenv('DB_TRUSTED_CONNECTION', 'yes')
 
     # CORS settings - secure by default
+    # 安全：默认关闭公开注册，避免任何人自助注册为教师
+    ALLOW_PUBLIC_REGISTER = os.getenv('ALLOW_PUBLIC_REGISTER', 'false').lower() in ('1', 'true', 'yes')
+
     CORS_ORIGINS_DEFAULT = [
         'http://localhost:3000',
         'http://localhost:3001',

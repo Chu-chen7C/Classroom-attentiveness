@@ -84,6 +84,9 @@ BEGIN
         face_registered BIT DEFAULT 0,
         -- 学生面部数据仅保存特征值，不保存原始图像
         face_features VARBINARY(MAX),
+        -- 摄像头数据使用同意（合规）
+        consent_at DATETIME2,
+        consent_version NVARCHAR(20),
         join_time DATETIME2 DEFAULT GETDATE(),
         created_at DATETIME2 DEFAULT GETDATE(),
         updated_at DATETIME2 DEFAULT GETDATE(),
@@ -499,8 +502,28 @@ IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_responses_interaction
 GO
 
 -- ========================================
--- 初始数据: 默认管理员账号
--- 密码为 123456 的 SHA256 hash
+-- 14. 审计日志（安全与合规）
+-- ========================================
+IF OBJECT_ID('dbo.AuditLogs', 'U') IS NULL
+BEGIN
+    CREATE TABLE AuditLogs (
+        id BIGINT IDENTITY(1,1) PRIMARY KEY,
+        teacher_id INT NULL,
+        actor_role NVARCHAR(20) NULL,
+        action NVARCHAR(100) NOT NULL,
+        target_type NVARCHAR(50) NULL,
+        target_id NVARCHAR(100) NULL,
+        detail NVARCHAR(1000) NULL,
+        ip NVARCHAR(64) NULL,
+        created_at DATETIME2 DEFAULT GETDATE()
+    );
+    CREATE INDEX idx_audit_created ON AuditLogs(created_at DESC);
+    CREATE INDEX idx_audit_teacher ON AuditLogs(teacher_id, created_at DESC);
+END
+GO
+
+-- ========================================
+-- 初始数据: 默认管理员账号-- 密码为 123456 的 SHA256 hash
 -- SHA256('123456') = 8d969eef6ecad3c29a3a629280e686cf0c3f5d5a86aff3ca12020c923adc6c92
 -- ========================================
 IF NOT EXISTS (SELECT * FROM Users WHERE username = 'admin')

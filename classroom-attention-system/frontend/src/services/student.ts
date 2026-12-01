@@ -133,3 +133,24 @@ export async function registerFace(
 export async function deleteFace(studentId: string): Promise<{ message: string }> {
   return api.post('/students/face/delete', { studentId });
 }
+
+export interface StudentAccount {
+  bound: boolean;
+  username?: string;
+  studentNumber?: string;
+  suggestedUsername?: string;
+  lastLogin?: string | null;
+  active?: boolean;
+}
+
+export const getStudentAccount = (id: string) =>
+  api.get<StudentAccount>(`/students/${id}/account`);
+
+export const createStudentAccount = (id: string, password: string) =>
+  api.post<{ message: string; username: string }>(`/students/${id}/account`, { password });
+
+export const resetStudentAccountPassword = (id: string, password: string) =>
+  api.post<{ message: string }>(`/students/${id}/account/reset-password`, { password });
+
+export const unbindStudentAccount = (id: string) =>
+  api.delete<{ message: string }>(`/students/${id}/account`);

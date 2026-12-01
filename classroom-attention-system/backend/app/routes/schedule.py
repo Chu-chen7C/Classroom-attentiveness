@@ -11,6 +11,7 @@ from flask import Blueprint, g, jsonify, request
 
 from app.database import execute_insert, execute_one, execute_query, execute_update
 from app.services.attention_scoring import attention_level_from_score, attention_thresholds
+from app.services.audit import log_action
 from app.utils.auth import teacher_required
 
 schedule_bp = Blueprint('schedule', __name__)
@@ -1177,6 +1178,14 @@ def schedule_course_report(schedule_id: int):
     }
 
     content, filename = build_course_report_xlsx(payload)
+    log_action(
+        'report.export',
+        teacher_id=teacher_id,
+        actor_role='teacher',
+        target_type='schedule',
+        target_id=schedule_id,
+        detail=f"date={window['date']}",
+    )
     return send_file(
         BytesIO(content),
         as_attachment=True,

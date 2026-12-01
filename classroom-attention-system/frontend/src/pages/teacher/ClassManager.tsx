@@ -46,6 +46,11 @@ import {
   batchImportStudents as apiBatchImportStudents,
   batchImportStudentsFromImages as apiBatchImportImages,
   exportStudentsExcel as apiExportStudentsExcel,
+  getStudentAccount as apiGetStudentAccount,
+  createStudentAccount as apiCreateStudentAccount,
+  resetStudentAccountPassword as apiResetStudentPassword,
+  unbindStudentAccount as apiUnbindStudentAccount,
+  type StudentAccount,
 } from '../../services/student';
 import { partitionImportFiles } from '../../utils/importFiles';
 
@@ -68,6 +73,11 @@ const ClassManager = () => {
   const [isDetailModalOpen, setIsDetailModalOpen] = useState(false);
   const [currentClass, setCurrentClass] = useState<Classroom | null>(null);
   const [currentStudent, setCurrentStudent] = useState<Student | null>(null);
+  const [accountOpen, setAccountOpen] = useState(false);
+  const [accountStudent, setAccountStudent] = useState<Student | null>(null);
+  const [accountInfo, setAccountInfo] = useState<StudentAccount | null>(null);
+  const [accountPassword, setAccountPassword] = useState('');
+  const [accountLoading, setAccountLoading] = useState(false);
   const [selectedClassId, setSelectedClassId] = useState<string>('');
   const [searchText, setSearchText] = useState('');
   const [importing, setImporting] = useState(false);
@@ -260,7 +270,7 @@ const ClassManager = () => {
     {
       title: '操作',
       key: 'action',
-      width: 200,
+      width: 280,
       render: (_: any, record: Student) => (
         <Space>
           <Button
@@ -269,6 +279,9 @@ const ClassManager = () => {
             onClick={() => handleRegisterFace(record)}
           >
             {record.faceRegistered ? '重新录入' : '录入人脸'}
+          </Button>
+          <Button size="small" onClick={() => void openAccount(record)}>
+            账号
           </Button>
           <Button
             size="small"
@@ -543,6 +556,70 @@ const ClassManager = () => {
     await handleImportImages(images);
   };
 
+  // 学生登录账号
+  const openAccount = async (record: Student) => {
+    setAccountStudent(record);
+    setAccountOpen(true);
+    setAccountInfo(null);
+    setAccountPassword('');
+    try {
+      setAccountInfo(await apiGetStudentAccount(record.id));
+    } catch (err: any) {
+      message.error(err?.error || '获取账号状态失败');
+    }
+  };
+
+  const handleCreateAccount = async () => {
+    if (!accountStudent) return;
+    if (accountPassword.length < 8) {
+      message.warning('初始密码至少 8 位');
+      return;
+    }
+    setAccountLoading(true);
+    try {
+      const result = await apiCreateStudentAccount(accountStudent.id, accountPassword);
+      message.success(`账号已开通：${result.username}，请将密码告知学生`);
+      setAccountInfo(await apiGetStudentAccount(accountStudent.id));
+      setAccountPassword('');
+    } catch (err: any) {
+      message.error(err?.error || '开通账号失败');
+    } finally {
+      setAccountLoading(false);
+    }
+  };
+
+  const handleResetAccountPassword = async () => {
+    if (!accountStudent) return;
+    if (accountPassword.length < 8) {
+      message.warning('新密码至少 8 位');
+      return;
+    }
+    setAccountLoading(true);
+    try {
+      await apiResetStudentPassword(accountStudent.id, accountPassword);
+      message.success('密码已重置');
+      setAccountPassword('');
+    } catch (err: any) {
+      message.error(err?.error || '重置密码失败');
+    } finally {
+      setAccountLoading(false);
+    }
+  };
+
+  const handleUnbindAccount = async () => {
+    if (!accountStudent) return;
+    setAccountLoading(true);
+    try {
+      await apiUnbindStudentAccount(accountStudent.id);
+      message.success('账号已解绑');
+      setAccountInfo(await apiGetStudentAccount(accountStudent.id));
+    } catch (err: any) {
+      message.error(err?.error || '解绑失败');
+    } finally {
+      setAccountLoading(false);
+    }
+  };
+
   // 筛选当前班级的学生
   const currentClassStudents = students.filter(
     (s) => s.classId === selectedClassId &&
@@ -742,6 +819,69 @@ const ClassManager = () => {
             <Input placeholder="请输入姓名" />
           </Form.Item>
         </Form>
+      </Modal>
+
+      {/* 学生登录账号 */}
+      <Modal
+        title="学生登录账号"
+        open={accountOpen}
+        onCancel={() => setAccountOpen(false)}
+        footer={null}
+        width={480}
+      >
+        {accountStudent && (
+          <Space direction="vertical" size={12} style={{ width: '100%' }}>
+            <Typography.Text>
+              学生：{accountStudent.name}（{accountStudent.studentId}）
+            </Typography.Text>
+            {!accountInfo && <Typography.Text type="secondary">加载中…</Typography.Text>}
+            {accountInfo && accountInfo.bound && (
+              <>
+                <Typography.Text>
+                  登录账号：<Typography.Text strong>{accountInfo.username}</Typography.Text>
+                </Typography.Text>
+                <Typography.Text type="secondary">
+                  上次登录：{accountInfo.lastLogin || '从未登录'}
+                </Typography.Text>
+                <Input.Password
+                  placeholder="新密码（至少 8 位）"
+                  value={accountPassword}
+                  onChange={(e) => setAccountPassword(e.target.value)}
+                />
+                <Space>
+                  <Button type="primary" loading={accountLoading} onClick={() => void handleResetAccountPassword()}>
+                    重置密码
+                  </Button>
+                  <Popconfirm
+                    title="解绑后该学生将无法登录，确认？"
+                    okText="解绑"
+                    cancelText="取消"
+                    onConfirm={() => void handleUnbindAccount()}
+                  >
+                    <Button danger loading={accountLoading}>
+                      解绑账号
+                    </Button>
+                  </Popconfirm>
+                </Space>
+              </>
+            )}
+            {accountInfo && !accountInfo.bound && (
+              <>
+                <Typography.Text type="secondary">
+                  用户名将使用学号 {accountInfo.suggestedUsername}，初始密码至少 8 位，开通后请告知学生。
+                </Typography.Text>
+                <Input.Password
+                  placeholder="初始密码（至少 8 位）"
+                  value={accountPassword}
+                  onChange={(e) => setAccountPassword(e.target.value)}
+                />
+                <Button type="primary" loading={accountLoading} onClick={() => void handleCreateAccount()}>
+                  开通账号
+                </Button>
+              </>
+            )}
+          </Space>
+        )}
       </Modal>
     </div>
   );

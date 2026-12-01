@@ -29,6 +29,11 @@ export interface StudentOverview {
     interactions: number;
   };
   streakDays: number;
+  consent: {
+    granted: boolean;
+    grantedAt: string | null;
+    version: string | null;
+  };
   latestSession: StudentSessionSummary | null;
   timeline: { label: string; score: number | null; level: string; state: string }[];
   suggestion: string;
@@ -107,6 +112,21 @@ export const getMyGrowth = (weeks = 12) =>
 
 export const getMyInteractions = (limit = 30) =>
   api.get<StudentInteractionSummary>(`/student-portal/interactions?limit=${limit}`);
+
+export interface ConsentStatus {
+  granted: boolean;
+  grantedAt: string | null;
+  version: string | null;
+  notice: string;
+}
+
+export const getMyConsent = () => api.get<ConsentStatus>('/student-portal/consent');
+
+export const grantMyConsent = () =>
+  api.post<{ message: string; version: string }>('/student-portal/consent', { agreed: true });
+
+export const changeMyPassword = (oldPassword: string, newPassword: string) =>
+  api.post<{ message: string }>('/student-portal/password', { oldPassword, newPassword });
 
 /** 下载「我的课堂周报」PNG（可保存/分享） */
 export async function downloadWeeklyCard(): Promise<void> {

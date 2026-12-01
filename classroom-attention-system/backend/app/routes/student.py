@@ -3,10 +3,13 @@ from io import BytesIO
 import base64
 import os
 import json
+from typing import Optional
 import cv2
 import numpy as np
 from app.database import execute_query, execute_one, execute_insert, execute_update, transaction
 from app.utils.auth import token_required, teacher_required
+from app.utils.auth import hash_password
+from app.services.audit import log_action
 from app.utils.access import can_access_classroom, can_access_student, current_user_from_request
 
 student_bp = Blueprint('student', __name__)
@@ -819,6 +822,137 @@ def delete_student(student_id):
     except Exception as e:
         print(f"[DeleteStudent] 事务失败: {e}")
         return jsonify({'error': f'删除学生失败: {str(e)}', 'code': 500}), 500
+
+
+@student_bp.route('/<int:student_id>/account', methods=['GET'])
+@teacher_required
+def get_student_account(student_id):
+    """查询学生登录账号状态。"""
+    student = execute_one(
+        'SELECT id, student_number, real_name, user_id FROM Students WHERE id = ?',
+        (student_id,),
+    )
+    if not student:
+        return jsonify({'error': '学生不存在', 'code': 404}), 404
+    if not student['user_id']:
+        return jsonify({
+            'bound': False,
+            'studentNumber': student['student_number'],
+            'suggestedUsername': student['student_number'],
+        })
+    account = execute_one(
+        'SELECT id, username, last_login, is_active FROM Users WHERE id = ?',
+        (int(student['user_id']),),
+    )
+    return jsonify({
+        'bound': True,
+        'username': account['username'] if account else '',
+        'lastLogin': account['last_login'].isoformat(timespec='seconds') if account and account['last_login'] else None,
+        'active': bool(account['is_active']) if account else False,
+    })
+
+
+def _account_password_error(password) -> Optional[str]:
+    if not isinstance(password, str) or len(password) < 8:
+        return '密码长度至少 8 位'
+    if len(password) > 64:
+        return '密码过长'
+    return None
+
+
+@student_bp.route('/<int:student_id>/account', methods=['POST'])
+@teacher_required
+def create_student_account(student_id):
+    """为学生开通登录账号（用户名默认为学号）。"""
+    student = execute_one(
+        'SELECT id, student_number, real_name, user_id FROM Students WHERE id = ?',
+        (student_id,),
+    )
+    if not student:
+        return jsonify({'error': '学生不存在', 'code': 404}), 404
+    if student['user_id']:
+        return jsonify({'error': '该学生已开通账号', 'code': 409}), 409
+
+    data = request.get_json(silent=True) or {}
+    error = _account_password_error(data.get('password'))
+    if error:
+        return jsonify({'error': error, 'code': 400}), 400
+
+    username = str(student['student_number']).strip()
+    if not username:
+        return jsonify({'error': '学号为空，无法生成用户名', 'code': 400}), 400
+    existing = execute_one('SELECT id FROM Users WHERE username = ?', (username,))
+    if existing:
+        return jsonify({'error': '该学号已被其他账号占用', 'code': 409}), 409
+
+    user_id = execute_insert(
+        """INSERT INTO Users (username, password_hash, real_name, role, student_id)
+           VALUES (?, ?, ?, 'student', ?)""",
+        (username, hash_password(data['password']), student['real_name'], str(student['id'])),
+    )
+    execute_update('UPDATE Students SET user_id = ? WHERE id = ?', (user_id, student_id))
+    log_action(
+        'student.account.create',
+        teacher_id=g.current_user['user_id'],
+        actor_role='teacher',
+        target_type='student',
+        target_id=student_id,
+        detail=f'username={username}',
+    )
+    return jsonify({'message': '账号已开通', 'username': username}), 201
+
+
+@student_bp.route('/<int:student_id>/account/reset-password', methods=['POST'])
+@teacher_required
+def reset_student_account_password(student_id):
+    """重置学生登录密码。"""
+    student = execute_one('SELECT id, user_id FROM Students WHERE id = ?', (student_id,))
+    if not student:
+        return jsonify({'error': '学生不存在', 'code': 404}), 404
+    if not student['user_id']:
+        return jsonify({'error': '该学生还没有开通账号', 'code': 404}), 404
+
+    data = request.get_json(silent=True) or {}
+    error = _account_password_error(data.get('password'))
+    if error:
+        return jsonify({'error': error, 'code': 400}), 400
+
+    execute_update(
+        'UPDATE Users SET password_hash = ? WHERE id = ?',
+        (hash_password(data['password']), int(student['user_id'])),
+    )
+    log_action(
+        'student.account.reset_password',
+        teacher_id=g.current_user['user_id'],
+        actor_role='teacher',
+        target_type='student',
+        target_id=student_id,
+    )
+    return jsonify({'message': '密码已重置'})
+
+
+@student_bp.route('/<int:student_id>/account', methods=['DELETE'])
+@teacher_required
+def unbind_student_account(student_id):
+    """解绑学生登录账号（删除学生账号，保留学生档案）。"""
+    student = execute_one('SELECT id, user_id FROM Students WHERE id = ?', (student_id,))
+    if not student:
+        return jsonify({'error': '学生不存在', 'code': 404}), 404
+    if not student['user_id']:
+        return jsonify({'error': '该学生还没有开通账号', 'code': 404}), 404
+
+    user_id = int(student['user_id'])
+    execute_update('UPDATE Students SET user_id = NULL WHERE id = ?', (student_id,))
+    execute_update("DELETE FROM Users WHERE id = ? AND role = 'student'", (user_id,))
+    log_action(
+        'student.account.unbind',
+        teacher_id=g.current_user['user_id'],
+        actor_role='teacher',
+        target_type='student',
+        target_id=student_id,
+        detail=f'user_id={user_id}',
+    )
+    return jsonify({'message': '账号已解绑'})
 
 
 @student_bp.route('/face/register', methods=['POST'])

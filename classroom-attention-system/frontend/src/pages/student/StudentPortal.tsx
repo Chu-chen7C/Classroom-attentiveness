@@ -6,8 +6,10 @@ import {
   Card,
   Col,
   Empty,
+  Input,
   List,
   Modal,
+  Popconfirm,
   Progress,
   Row,
   Space,
@@ -43,12 +45,14 @@ import {
 } from 'recharts';
 import { useAttentionScoring } from '../../hooks/useAttentionScoring';
 import {
+  changeMyPassword,
   downloadWeeklyCard,
   getMyGrowth,
   getMyInteractions,
   getMyOverview,
   getMySessionDetail,
   getMySessions,
+  grantMyConsent,
   type StudentGrowth,
   type StudentInteractionSummary,
   type StudentOverview,
@@ -97,6 +101,11 @@ const StudentPortal = () => {
   const [detailLoading, setDetailLoading] = useState(false);
   const [activeTab, setActiveTab] = useState('today');
   const [cardLoading, setCardLoading] = useState(false);
+  const [consentLoading, setConsentLoading] = useState(false);
+  const [passwordOpen, setPasswordOpen] = useState(false);
+  const [oldPassword, setOldPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [passwordLoading, setPasswordLoading] = useState(false);
   const [compareWithClass, setCompareWithClass] = useState(
     () => localStorage.getItem('studentCompareClass') !== 'off',
   );
@@ -178,6 +187,38 @@ const StudentPortal = () => {
       message.error(err?.message || '生成周报失败');
     } finally {
       setCardLoading(false);
+    }
+  };
+
+  const handleGrantConsent = async () => {
+    setConsentLoading(true);
+    try {
+      await grantMyConsent();
+      message.success('已记录你的同意');
+      await loadOverview();
+    } catch (err: any) {
+      message.error(err?.error || '操作失败');
+    } finally {
+      setConsentLoading(false);
+    }
+  };
+
+  const handleChangePassword = async () => {
+    if (newPassword.length < 8) {
+      message.warning('新密码至少 8 位');
+      return;
+    }
+    setPasswordLoading(true);
+    try {
+      await changeMyPassword(oldPassword, newPassword);
+      message.success('密码已更新');
+      setPasswordOpen(false);
+      setOldPassword('');
+      setNewPassword('');
+    } catch (err: any) {
+      message.error(err?.error || '修改密码失败');
+    } finally {
+      setPasswordLoading(false);
     }
   };
 
@@ -518,6 +559,42 @@ const StudentPortal = () => {
           <Text>班级：{overview.student.classroomName}</Text>
         </Space>
       </Card>
+      <Card title={<Space><SafetyCertificateOutlined />摄像头与数据使用</Space>}>
+        <Space direction="vertical" size={8} style={{ width: '100%' }}>
+          <Space>
+            <Text>同意状态：</Text>
+            {overview.consent?.granted ? (
+              <Tag color="green">已同意</Tag>
+            ) : (
+              <Tag color="orange">待确认</Tag>
+            )}
+            {overview.consent?.grantedAt && (
+              <Text type="secondary">{overview.consent.grantedAt}</Text>
+            )}
+          </Space>
+          <Text type="secondary">
+            课堂摄像头仅用于生成专注度统计，不保存原始图像；数据仅本人与任课教师可见。
+          </Text>
+          {!overview.consent?.granted && (
+            <Popconfirm
+              title="确认已了解上述说明？"
+              okText="确认"
+              cancelText="取消"
+              onConfirm={() => void handleGrantConsent()}
+            >
+              <Button type="primary" loading={consentLoading}>
+                我已了解并同意
+              </Button>
+            </Popconfirm>
+          )}
+        </Space>
+      </Card>
+      <Card
+        title="账号安全"
+        extra={<Button onClick={() => setPasswordOpen(true)}>修改密码</Button>}
+      >
+        <Text type="secondary">建议定期修改密码，不要将账号借给他人使用。</Text>
+      </Card>
       <Card title={<Space><SafetyCertificateOutlined />数据与隐私</Space>}>
         <Paragraph>
           <Text strong>采集了什么：</Text>课堂上的专注状态、头部姿态与课堂互动记录。
@@ -661,6 +738,29 @@ const StudentPortal = () => {
             </Space>
           )}
         </Spin>
+      </Modal>
+
+      <Modal
+        title="修改密码"
+        open={passwordOpen}
+        onCancel={() => setPasswordOpen(false)}
+        onOk={() => void handleChangePassword()}
+        confirmLoading={passwordLoading}
+        okText="保存"
+        cancelText="取消"
+      >
+        <Space direction="vertical" size={12} style={{ width: '100%' }}>
+          <Input.Password
+            placeholder="当前密码"
+            value={oldPassword}
+            onChange={(e) => setOldPassword(e.target.value)}
+          />
+          <Input.Password
+            placeholder="新密码（至少 8 位）"
+            value={newPassword}
+            onChange={(e) => setNewPassword(e.target.value)}
+          />
+        </Space>
       </Modal>
     </div>
   );
