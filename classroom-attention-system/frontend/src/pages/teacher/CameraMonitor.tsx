@@ -1,4 +1,4 @@
-﻿/* eslint-disable @typescript-eslint/no-explicit-any */
+/* eslint-disable @typescript-eslint/no-explicit-any */
 import { useState, useEffect, useRef, useCallback, type CSSProperties } from 'react';
 import { useSearchParams } from 'react-router-dom';
 
@@ -33,6 +33,7 @@ import {
   Segmented,
   Input,
   Popover,
+  Tabs,
 } from 'antd';
 import {
   CameraOutlined,
@@ -326,6 +327,7 @@ const CameraMonitor = () => {
   const [detectedFaces, setDetectedFaces] = useState<DetectedFace[]>([]);
   const [attentionData, setAttentionData] = useState<any[]>([]);
   const [showSettings, setShowSettings] = useState(false);
+  const [sideTab, setSideTab] = useState<'results' | 'trend'>('results');
   const [detectionInterval, setDetectionInterval] = useState(800);
   const [autoRecord, setAutoRecord] = useState(true);
   const [detecting, setDetecting] = useState(false);
@@ -2944,7 +2946,18 @@ const CameraMonitor = () => {
           </Card>
         </Col>
 
-        <Col xs={12} sm={8}>
+        <Col xs={24} md={8}>
+          <Tabs
+            activeKey={sideTab}
+            onChange={(key) => setSideTab(key as 'results' | 'trend')}
+            items={[
+              { key: 'results', label: `检测结果 (${stats.totalFaces})` },
+              { key: 'trend', label: '专注度趋势' },
+            ]}
+            style={{ marginBottom: 8 }}
+          />
+
+          {sideTab === 'trend' && (
           <Card title="专注度趋势" size="small" style={{ marginBottom: 16, ...glassCardStyle }} styles={{ body: glassBodyStyle }}>
             <div style={{ height: 180 }}>
               <ResponsiveContainer width="100%" height="100%" minWidth={200} minHeight={180}>
@@ -2964,7 +2977,9 @@ const CameraMonitor = () => {
               </ResponsiveContainer>
             </div>
           </Card>
+          )}
 
+          {sideTab === 'results' && (
           <Card
             title={`检测结果 (${stats.totalFaces})`}
             size="small"
@@ -3106,6 +3121,7 @@ const CameraMonitor = () => {
               </div>
             )}
           </Card>
+          )}
         </Col>
       </Row>
 
