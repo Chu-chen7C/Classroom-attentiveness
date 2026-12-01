@@ -171,6 +171,10 @@ BEGIN
         medium_attention_rate DECIMAL(5,2),
         low_attention_rate DECIMAL(5,2),
 
+        -- 课表绑定（可选）：绑定后课程分析/AI 对比不再依赖时间猜测
+        schedule_id INT,
+        course_date DATE,
+
         created_at DATETIME2 DEFAULT GETDATE(),
         FOREIGN KEY (classroom_id) REFERENCES Classrooms(id),
         FOREIGN KEY (teacher_id) REFERENCES Users(id)
@@ -179,6 +183,7 @@ BEGIN
     CREATE INDEX idx_sessions_classroom ON ClassSessions(classroom_id);
     CREATE INDEX idx_sessions_teacher ON ClassSessions(teacher_id);
     CREATE INDEX idx_sessions_status ON ClassSessions(status);
+    CREATE INDEX idx_sessions_schedule ON ClassSessions(schedule_id, start_time);
 END
 GO
 

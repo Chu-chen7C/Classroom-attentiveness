@@ -1,4 +1,4 @@
-﻿import { api, apiUrl } from './api';
+import { api, apiUrl } from './api';
 
 export interface ScheduleItem {
   id: string;
@@ -66,6 +66,13 @@ export interface CourseDataResponse {
     endAt: string;
   };
   source: 'behavior' | 'attention';
+  boundSessions: {
+    sessionId: string;
+    startTime: string | null;
+    endTime: string | null;
+    avgScore: number | null;
+    status: string;
+  }[];
   summary: {
     students: number;
     recordedStudents: number;

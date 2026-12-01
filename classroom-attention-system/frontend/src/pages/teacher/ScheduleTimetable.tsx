@@ -22,6 +22,7 @@ import {
   DeleteOutlined,
   EditOutlined,
   LeftOutlined,
+  PlayCircleOutlined,
   PlusOutlined,
   QuestionCircleOutlined,
   RightOutlined,
@@ -267,6 +268,15 @@ const ScheduleTimetable = () => {
     const date = dateOfWeekday(item.weekday).format('YYYY-MM-DD');
     setDetail(null);
     navigate(`/schedule/${item.id}/data?date=${date}`);
+  };
+
+  const startClass = (item: ScheduleItem) => {
+    const date = dateOfWeekday(item.weekday).format('YYYY-MM-DD');
+    setDetail(null);
+    navigate(
+      `/monitor?scheduleId=${item.id}&classroomId=${item.classroomId}` +
+      `&courseDate=${date}&courseName=${encodeURIComponent(item.courseName)}`,
+    );
   };
 
   const entryStartingAt = (weekday: number, section: number) =>
@@ -571,8 +581,15 @@ const ScheduleTimetable = () => {
             </Button>
           </Popconfirm>,
           <Button
-            key="data"
+            key="start"
             type="primary"
+            icon={<PlayCircleOutlined />}
+            onClick={() => detail && startClass(detail)}
+          >
+            开始上课
+          </Button>,
+          <Button
+            key="data"
             icon={<BarChartOutlined />}
             onClick={() => detail && openDetection(detail)}
           >

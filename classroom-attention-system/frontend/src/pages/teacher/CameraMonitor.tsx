@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { useState, useEffect, useRef, useCallback, type CSSProperties } from 'react';
+import { useSearchParams } from 'react-router-dom';
 
 const debugLog = (
   _hypothesisId: string,
@@ -314,6 +315,11 @@ function mergeDuplicateFaces(faces: DetectedFace[]): DetectedFace[] {
 }
 
 const CameraMonitor = () => {
+  const [searchParams] = useSearchParams();
+  const boundScheduleId = Number(searchParams.get('scheduleId') || 0) || undefined;
+  const boundCourseDate = searchParams.get('courseDate') || undefined;
+  const boundCourseName = searchParams.get('courseName') || '';
+  const boundClassroomId = searchParams.get('classroomId') || '';
   const [isMonitoring, setIsMonitoring] = useState(false);
   const [selectedClassId, setSelectedClassId] = useState<string>('');
   const [classes, setClasses] = useState<{ id: string; name: string }[]>([]);
@@ -623,7 +629,10 @@ const CameraMonitor = () => {
     const syncSqlSession = async () => {
       if (autoRecord && selectedClassId && !attentionSessionIdRef.current) {
         try {
-          const r = await startAttentionSession(Number(selectedClassId));
+          const r = await startAttentionSession(Number(selectedClassId), {
+            scheduleId: boundScheduleId,
+            courseDate: boundCourseDate,
+          });
           if (cancelled) return;
           attentionSessionIdRef.current = r.sessionId;
         } catch (e: any) {
@@ -658,7 +667,15 @@ const CameraMonitor = () => {
     return () => {
       cancelled = true;
     };
-  }, [autoRecord, isMonitoring, selectedClassId]);
+  }, [autoRecord, isMonitoring, selectedClassId, boundScheduleId, boundCourseDate]);
+
+  // 从课表「开始上课」进入时，自动选中对应班级
+  useEffect(() => {
+    if (!boundClassroomId || selectedClassId) return;
+    if (classes.some((item) => item.id === boundClassroomId)) {
+      setSelectedClassId(boundClassroomId);
+    }
+  }, [boundClassroomId, classes, selectedClassId]);
 
   // MJPEG 流直通：监控中把 <img> 指向后端流式端点，一次连接持续收帧（约 8fps），
   // 取代旧的"快照轮询"——逐帧建连开销大且轮询过快会打断加载，帧率上不去。
@@ -2449,6 +2466,12 @@ const CameraMonitor = () => {
                 allowClear
                 options={classes.map((c) => ({ value: c.id, label: c.name }))}
               />
+              {boundCourseName && (
+                <Tag color="green">
+                  已绑定课表：{boundCourseName}
+                  {boundCourseDate ? `（${boundCourseDate}）` : ''}
+                </Tag>
+              )}
               {!isMonitoring ? (
                 <Button
                   type="primary"

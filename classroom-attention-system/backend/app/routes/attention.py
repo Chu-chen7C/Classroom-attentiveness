@@ -156,17 +156,42 @@ def scoring_config():
 @attention_bp.route('/session/start', methods=['POST'])
 @teacher_required
 def start_session():
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     classroom_id = data.get('classroomId')
     if not classroom_id:
         return jsonify({'error': '缺少 classroomId', 'code': 400}), 400
 
+    schedule_id = data.get('scheduleId') or data.get('schedule_id')
+    course_date = None
+    if schedule_id is not None:
+        schedule = execute_one(
+            'SELECT id, classroom_id, course_name FROM ClassSchedules WHERE id = ? AND teacher_id = ?',
+            (int(schedule_id), g.current_user['user_id']),
+        )
+        if not schedule:
+            return jsonify({'error': '课程不存在或无权访问', 'code': 404}), 404
+        if int(schedule['classroom_id']) != int(classroom_id):
+            return jsonify({'error': '课程与班级不匹配', 'code': 400}), 400
+        schedule_id = int(schedule['id'])
+        raw_date = data.get('courseDate') or data.get('date')
+        if raw_date:
+            try:
+                course_date = datetime.strptime(str(raw_date)[:10], '%Y-%m-%d').date()
+            except ValueError:
+                return jsonify({'error': 'courseDate 格式应为 YYYY-MM-DD', 'code': 400}), 400
+        else:
+            course_date = datetime.now().date()
+
     session_id = f"session_{uuid.uuid4().hex[:12]}_{datetime.now().strftime('%Y%m%d%H%M%S')}"
 
     execute_insert(
-        """INSERT INTO ClassSessions (session_id, classroom_id, teacher_id, start_time, status)
-           VALUES (?, ?, ?, ?, 'active')""",
-        (session_id, int(classroom_id), g.current_user['user_id'], datetime.now())
+        """INSERT INTO ClassSessions
+               (session_id, classroom_id, teacher_id, start_time, status, schedule_id, course_date)
+           VALUES (?, ?, ?, ?, 'active', ?, ?)""",
+        (
+            session_id, int(classroom_id), g.current_user['user_id'], datetime.now(),
+            schedule_id, course_date,
+        )
     )
 
     _active_sessions[session_id] = {
@@ -244,11 +269,18 @@ def record_attention():
     if session_id in _active_sessions:
         _active_sessions[session_id]['recordsCount'] += 1
 
-    return jsonify({
+    logger.warning('调用已弃用接口 /api/attention/record（旧 45/55 口径，请改用监控持久化 BehaviorDetail）')
+    response = jsonify({
         'recordId': record_id,
         'score': round(score, 2),
-        'level': level
+        'level': level,
+        'deprecated': True,
     })
+    response.headers['Deprecation'] = 'true'
+    response.headers['Warning'] = (
+        '299 - "Deprecated: use /api/face/monitoring/analyze?persist=true (BehaviorDetail is authoritative)"'
+    )
+    return response
 
 
 def _expression_display(expr: str) -> str:
@@ -776,11 +808,18 @@ def save_detection_record():
             logger.warning('保存记录失败 student_id=%s: %s', student_id, e)
             continue
 
-    return jsonify({
+    logger.warning('调用已弃用接口 /api/attention/save-record（请改用监控持久化 BehaviorDetail）')
+    response = jsonify({
         'message': f'成功保存 {saved_count} 条检测记录',
         'savedCount': saved_count,
         'totalCount': len(faces),
+        'deprecated': True,
     })
+    response.headers['Deprecation'] = 'true'
+    response.headers['Warning'] = (
+        '299 - "Deprecated: use /api/face/monitoring/analyze?persist=true (BehaviorDetail is authoritative)"'
+    )
+    return response
 
 
 @attention_bp.route('/review/<int:classroom_id>', methods=['GET'])
@@ -891,6 +930,7 @@ def review_history(classroom_id):
 
 
 def _calculate_session_stats(session_id):
+    # 统一口径：以 BehaviorDetail（监控持久化）为准，AttentionData 仅历史兼容
     stats = execute_one(
         """SELECT COUNT(*) as total_records,
                   AVG(attention_score) as avg_score,
@@ -900,9 +940,9 @@ def _calculate_session_stats(session_id):
                       NULLIF(COUNT(*), 0) as medium_rate,
                   SUM(CASE WHEN attention_level = 'low' THEN 1 ELSE 0 END) * 100.0 /
                       NULLIF(COUNT(*), 0) as low_rate
-           FROM AttentionData WHERE session_id = ?""",
+           FROM BehaviorDetail WHERE session_id = ?""",
         (session_id,)
-    )
+    ) or {}
     return {
         'totalRecords': stats['total_records'],
         'avgScore': round(float(stats['avg_score']), 2) if stats['avg_score'] else 0,

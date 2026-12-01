@@ -660,6 +660,40 @@ def _tool_course_insights(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[str
     by_classroom: Dict[int, List[Dict[str, Any]]] = {}
     for schedule in schedules:
         by_classroom.setdefault(int(schedule['classroom_id']), []).append(schedule)
+    by_schedule = {int(schedule['id']): schedule for schedule in schedules}
+
+    # 优先使用「课表绑定」的会话：教师从课表点「开始上课」后，会话带 schedule_id
+    bound_rows = execute_query(
+        f"""SELECT schedule_id, COUNT(*) AS sessions,
+                   AVG(avg_attention_score) AS avg_score,
+                   MIN(avg_attention_score) AS min_score
+            FROM ClassSessions
+            WHERE classroom_id IN ({placeholders})
+              AND schedule_id IS NOT NULL
+              AND start_time >= DATEADD(day, -?, GETDATE())
+              AND avg_attention_score > 0
+            GROUP BY schedule_id""",
+        (*ids, days),
+    ) or []
+
+    stats: Dict[int, Dict[str, Any]] = {}
+    matched_by = 'schedule_binding'
+    for row in bound_rows:
+        schedule = by_schedule.get(int(row['schedule_id']))
+        count = int(row['sessions'] or 0)
+        if not schedule or count <= 0:
+            continue
+        stats[int(schedule['id'])] = {
+            'scheduleId': int(schedule['id']),
+            'courseName': schedule['course_name'],
+            'classroomName': classroom_names.get(int(schedule['classroom_id']), ''),
+            'weekday': int(schedule['weekday']),
+            'sectionStart': int(schedule['section_start']),
+            'sectionEnd': int(schedule['section_end']),
+            'sessions': count,
+            'scoreSum': float(row['avg_score'] or 0) * count,
+            'minScore': float(row['min_score']) if row['min_score'] is not None else None,
+        }
 
     def _collect(require_window: bool) -> Dict[int, Dict[str, Any]]:
         stats: Dict[int, Dict[str, Any]] = {}
@@ -696,8 +730,9 @@ def _tool_course_insights(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[str
                 break
         return stats
 
-    stats = _collect(True)
-    matched_by = 'weekday_section'
+    if not stats:
+        stats = _collect(True)
+        matched_by = 'weekday_section'
     if not stats:
         # 历史数据的监控会话时间可能没对齐课表节次，退化为「按星期」匹配
         stats = _collect(False)
@@ -767,9 +802,11 @@ def _tool_course_insights(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[str
         {'days': days, 'courses': rows[:10], 'worst': worst, 'best': rows[-1], 'matchedBy': matched_by},
         [
             f'按课表匹配 ClassSessions 后聚合，共 {len(rows)} 门课、{len(sessions)} 个会话',
-            '匹配方式：星期+节次' if matched_by == 'weekday_section' else (
-                '匹配方式：按星期兜底（会话时间未对齐节次）' if matched_by == 'weekday'
-                else '匹配方式：按星期+时段兜底（课表与课堂数据未对齐）'
+            '匹配方式：课表绑定' if matched_by == 'schedule_binding' else (
+                '匹配方式：星期+节次' if matched_by == 'weekday_section' else (
+                    '匹配方式：按星期兜底（会话时间未对齐节次）' if matched_by == 'weekday'
+                    else '匹配方式：按星期+时段兜底（课表与课堂数据未对齐）'
+                )
             ),
             '平均分为会话均分的算术平均；样本少于 2 节的课程仅供参考',
         ],

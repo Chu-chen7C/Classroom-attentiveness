@@ -271,6 +271,13 @@ const CourseData = () => {
                   {schedule.location ? ` · ${schedule.location}` : ''}
                 </Text>
               )}
+              {schedule && data && data.boundSessions.length > 0 && (
+                <Text type="secondary" style={{ display: 'block', marginTop: 6 }}>
+                  <Tag color="green">已绑定 {data.boundSessions.length} 个监控会话</Tag>
+                  最近一次 {data.boundSessions[0].startTime?.slice(0, 16) || '—'} · 平均{' '}
+                  {data.boundSessions[0].avgScore ?? '—'} 分
+                </Text>
+              )}
             </Space>
           </Col>
         </Row>

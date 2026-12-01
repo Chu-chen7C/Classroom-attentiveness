@@ -442,6 +442,14 @@ def schedule_course_data(schedule_id: int):
         else None
     )
 
+    bound_sessions = execute_query(
+        """SELECT session_id, start_time, end_time, avg_attention_score, status
+           FROM ClassSessions
+           WHERE schedule_id = ? AND course_date = ?
+           ORDER BY start_time DESC""",
+        (schedule_id, window['date']),
+    ) or []
+
     return jsonify({
         'schedule': _serialize(schedule),
         'window': {
@@ -452,6 +460,13 @@ def schedule_course_data(schedule_id: int):
             'endAt': window['endAt'].isoformat(timespec='seconds'),
         },
         'source': source,
+        'boundSessions': [{
+            'sessionId': row['session_id'],
+            'startTime': row['start_time'].isoformat(timespec='seconds') if row['start_time'] else None,
+            'endTime': row['end_time'].isoformat(timespec='seconds') if row['end_time'] else None,
+            'avgScore': round(float(row['avg_attention_score']), 2) if row['avg_attention_score'] is not None else None,
+            'status': row['status'],
+        } for row in bound_sessions],
         'summary': {
             'students': len(students),
             'recordedStudents': len(recorded),

@@ -89,11 +89,18 @@ export async function getAttentionTimeline(
   return api.get(`/attention/timeline?classroomId=${classroomId}&${params.toString()}`);
 }
 
-export async function startAttentionSession(classroomId: number): Promise<{
+export async function startAttentionSession(
+  classroomId: number,
+  options?: { scheduleId?: number; courseDate?: string },
+): Promise<{
     sessionId: string
     message?: string
 }> {
-  return api.post('/attention/session/start', { classroomId });
+  return api.post('/attention/session/start', {
+    classroomId,
+    ...(options?.scheduleId ? { scheduleId: options.scheduleId } : {}),
+    ...(options?.courseDate ? { courseDate: options.courseDate } : {}),
+  });
 }
 
 export async function stopAttentionSession(sessionId: string): Promise<{
