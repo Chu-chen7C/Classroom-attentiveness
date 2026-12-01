@@ -323,6 +323,18 @@ python scripts/download_models.py --yolo11 # 可选：预下载 YOLO11n 到 mode
 - **日志轮转**：默认写入 `backend/logs/app.log`，按天切分保留 14 天；`LOG_FILE=false` 可关闭
 - **生产启动**：`backend/start.ps1` 或 `python run_production.py`（waitress 多线程、关闭 debug 与 reloader）
 
+## 工程化与备份
+
+- **GitHub Actions**：`.github/workflows/ci.yml`
+  - 前端 Job：`npm ci` → `tsc --noEmit` → `npm run build`
+  - 后端 Job：`compileall` + 不依赖数据库/视觉大模型的单测子集（`backend/requirements-ci.txt` 为最小依赖，不含 torch/ultralytics）
+- **本地完整检查**：`powershell -ExecutionPolicy Bypass -File scripts\ci.ps1`（后端全量 pytest + 前端类型检查/构建；可用 `DSH_PYTHON` 指向虚拟环境解释器）
+- **数据库备份**：`scripts\backup-db.ps1`
+  - 使用 `sqlcmd` 执行 `BACKUP DATABASE ... WITH INIT, CHECKSUM`
+  - 自动 `RESTORE VERIFYONLY` 校验
+  - 默认输出到 `backup\`，保留最近 7 份
+- **数据库恢复**：`scripts\restore-db.ps1 -BackupFile <路径>`（默认需输入 `YES` 确认，`-Force` 跳过；恢复前请先停止后端）
+
 ## 安全与合规
 
 - **公开注册默认关闭**（`ALLOW_PUBLIC_REGISTER=false`）：账号由管理员或任课教师创建，避免任何人自助注册为教师
