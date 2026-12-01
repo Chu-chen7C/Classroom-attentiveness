@@ -230,3 +230,30 @@ export interface CourseQuality {
 /** 某门课某次课的数据可靠性 / 公平性指标 */
 export const getCourseQuality = (scheduleId: string, date: string) =>
   api.get<CourseQuality>(`/schedules/${scheduleId}/quality?date=${encodeURIComponent(date)}`);
+
+export interface CourseEngagement {
+  window: { date: string; startTime: string; endTime: string };
+  source: string;
+  series: {
+    studentId: string;
+    name: string;
+    avgScore: number | null;
+    answered: number;
+    interactionScore: number;
+    correct: number;
+  }[];
+  summary: {
+    students: number;
+    participants: number;
+    nonParticipants: number;
+    avgScoreWithInteraction: number | null;
+    avgScoreWithoutInteraction: number | null;
+    correlationScore: number | null;
+    correlationAnswered: number | null;
+  };
+  insight: string;
+}
+
+/** 某门课某次课的「专注 × 互动」关联 */
+export const getCourseEngagement = (scheduleId: string, date: string) =>
+  api.get<CourseEngagement>(`/schedules/${scheduleId}/engagement?date=${encodeURIComponent(date)}`);

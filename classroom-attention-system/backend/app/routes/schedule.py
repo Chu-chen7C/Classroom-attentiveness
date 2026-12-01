@@ -1314,3 +1314,151 @@ def schedule_course_quality(schedule_id: int):
         'regions': regions,
         'notes': notes,
     })
+
+
+# ---------------------------------------------------------------------------
+# 专注 × 互动 关联
+# ---------------------------------------------------------------------------
+
+def _pearson(xs: List[float], ys: List[float]) -> Optional[float]:
+    count = len(xs)
+    if count < 3:
+        return None
+    mean_x = sum(xs) / count
+    mean_y = sum(ys) / count
+    numerator = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys))
+    denominator = (
+        sum((x - mean_x) ** 2 for x in xs) * sum((y - mean_y) ** 2 for y in ys)
+    ) ** 0.5
+    if not denominator:
+        return None
+    return round(numerator / denominator, 2)
+
+
+@schedule_bp.route('/<int:schedule_id>/engagement', methods=['GET'])
+@teacher_required
+def schedule_engagement(schedule_id: int):
+    """课堂互动参与度与专注度的关联（样本较小时仅作参考）。"""
+    teacher_id = g.current_user['user_id']
+    schedule = _fetch_one(schedule_id, teacher_id)
+    if not schedule:
+        return jsonify({'error': '课程不存在或无权访问', 'code': 404}), 404
+
+    date_text = request.args.get('date')
+    if date_text:
+        try:
+            day = datetime.strptime(str(date_text)[:10], '%Y-%m-%d').date()
+        except ValueError:
+            return jsonify({'error': 'date 格式应为 YYYY-MM-DD', 'code': 400}), 400
+    else:
+        today = date.today()
+        day = today + timedelta(days=int(schedule['weekday']) - today.isoweekday())
+
+    window = _window(schedule, day)
+    classroom_id = int(schedule['classroom_id'])
+
+    probe = execute_one(
+        """SELECT COUNT(*) AS c FROM BehaviorDetail
+           WHERE classroom_id = ? AND recorded_at >= ? AND recorded_at <= ?""",
+        (classroom_id, window['utcStart'], window['utcEnd']),
+    )
+    source = 'behavior' if int((probe or {}).get('c') or 0) > 0 else 'attention'
+    if source == 'behavior':
+        src_start, src_end = window['utcStart'], window['utcEnd']
+    else:
+        src_start, src_end = window['startAt'], window['endAt']
+
+    attention_rows = _student_rows(classroom_id, source, src_start, src_end)
+    attention_map = {}
+    for row in attention_rows:
+        samples = int(row['samples'] or 0)
+        if samples <= 0:
+            continue
+        attention_map[int(row['student_id'])] = {
+            'avgScore': round(float(row['avg_score']), 2) if row['avg_score'] is not None else None,
+            'samples': samples,
+        }
+
+    interaction_rows = execute_query(
+        """SELECT st.id AS student_id, st.real_name,
+                  COUNT(r.id) AS answered,
+                  ISNULL(SUM(r.score), 0) AS score,
+                  SUM(CASE WHEN r.is_correct = 1 THEN 1 ELSE 0 END) AS correct
+           FROM InteractionResponses r
+           JOIN InteractionQuestions q ON q.id = r.question_id
+           JOIN ClassInteractions i ON i.id = r.interaction_id
+           JOIN Students st ON st.id = r.student_id
+           WHERE i.teacher_id = ? AND i.schedule_id = ? AND i.interaction_date = ?
+             AND q.question_type <> 'poll'
+           GROUP BY st.id, st.real_name""",
+        (teacher_id, schedule_id, day),
+    ) or []
+    interaction_map = {
+        int(row['student_id']): {
+            'answered': int(row['answered'] or 0),
+            'score': round(float(row['score'] or 0), 2),
+            'correct': int(row['correct'] or 0),
+        }
+        for row in interaction_rows
+    }
+
+    names = {int(row['student_id']): row['real_name'] for row in attention_rows}
+    series = []
+    for student_id, metrics in attention_map.items():
+        interaction = interaction_map.get(student_id) or {'answered': 0, 'score': 0.0, 'correct': 0}
+        series.append({
+            'studentId': str(student_id),
+            'name': names.get(student_id, ''),
+            'avgScore': metrics['avgScore'],
+            'answered': interaction['answered'],
+            'interactionScore': interaction['score'],
+            'correct': interaction['correct'],
+        })
+    series.sort(key=lambda item: item['avgScore'] or 0, reverse=True)
+
+    with_attention = [item for item in series if item['avgScore'] is not None]
+    participants = [item for item in with_attention if item['answered'] > 0]
+    non_participants = [item for item in with_attention if item['answered'] == 0]
+
+    def _avg(items):
+        return round(sum(item['avgScore'] for item in items) / len(items), 2) if items else None
+
+    correlation_score = _pearson(
+        [float(item['interactionScore']) for item in with_attention],
+        [float(item['avgScore']) for item in with_attention],
+    )
+    correlation_answered = _pearson(
+        [float(item['answered']) for item in with_attention],
+        [float(item['avgScore']) for item in with_attention],
+    )
+
+    if not with_attention:
+        insight = '该时间段没有可用的专注度数据，无法分析互动关联。'
+    elif len(with_attention) < 3:
+        insight = '样本过少，暂不做相关性结论；可多积累几节课后再看。'
+    elif correlation_score is not None and correlation_score >= 0.3:
+        insight = f'互动参与和专注度呈正相关（r={correlation_score}），参与越多的学生专注度越高。'
+    elif correlation_score is not None and correlation_score <= -0.3:
+        insight = f'互动参与和专注度呈负相关（r={correlation_score}），需结合学情进一步判断。'
+    else:
+        insight = '互动参与和专注度暂未呈现明显相关性，建议积累更多课堂数据。'
+
+    return jsonify({
+        'window': {
+            'date': window['date'],
+            'startTime': window['startTime'],
+            'endTime': window['endTime'],
+        },
+        'source': source,
+        'series': series,
+        'summary': {
+            'students': len(with_attention),
+            'participants': len(participants),
+            'nonParticipants': len(non_participants),
+            'avgScoreWithInteraction': _avg(participants),
+            'avgScoreWithoutInteraction': _avg(non_participants),
+            'correlationScore': correlation_score,
+            'correlationAnswered': correlation_answered,
+        },
+        'insight': insight,
+    })

@@ -35,6 +35,8 @@ import {
   Cell,
   ReferenceLine,
   ResponsiveContainer,
+  Scatter,
+  ScatterChart,
   Tooltip as RechartsTooltip,
   XAxis,
   YAxis,
@@ -42,7 +44,7 @@ import {
 import dayjs from 'dayjs';
 import type { Dayjs } from 'dayjs';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { getCourseData, downloadCourseReport, getCourseQuality, type CourseDataResponse, type CourseStudentRow, type CourseQuality } from '../../services/schedule';
+import { getCourseData, downloadCourseReport, getCourseQuality, getCourseEngagement, type CourseDataResponse, type CourseStudentRow, type CourseQuality, type CourseEngagement } from '../../services/schedule';
 import { useAttentionScoring } from '../../hooks/useAttentionScoring';
 
 const { Title, Text } = Typography;
@@ -68,18 +70,21 @@ const CourseData = () => {
   const [error, setError] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
   const [quality, setQuality] = useState<CourseQuality | null>(null);
+  const [engagement, setEngagement] = useState<CourseEngagement | null>(null);
 
   const loadData = useCallback(async () => {
     if (!scheduleId) return;
     setLoading(true);
     setError(null);
     try {
-      const [result, qualityResult] = await Promise.all([
+      const [result, qualityResult, engagementResult] = await Promise.all([
         getCourseData(scheduleId, date),
         getCourseQuality(scheduleId, date).catch(() => null),
+        getCourseEngagement(scheduleId, date).catch(() => null),
       ]);
       setData(result);
       setQuality(qualityResult);
+      setEngagement(engagementResult);
     } catch (err: any) {
       const text = err?.error || '加载课程数据失败';
       setError(text);
@@ -444,6 +449,107 @@ const CourseData = () => {
               </div>
             </div>
           )}
+        </Card>
+      )}
+
+      {engagement && engagement.series.length > 0 && (
+        <Card
+          title={
+            <Space>
+              专注 × 互动
+              <Tag color="purple">关联分析</Tag>
+            </Space>
+          }
+          size="small"
+          style={{ marginBottom: 16 }}
+        >
+          <Row gutter={16}>
+            <Col xs={8}>
+              <Statistic title="参与互动" value={engagement.summary.participants} suffix="人" />
+            </Col>
+            <Col xs={8}>
+              <Statistic
+                title="参与学生平均专注"
+                value={engagement.summary.avgScoreWithInteraction ?? '—'}
+                precision={engagement.summary.avgScoreWithInteraction != null ? 2 : undefined}
+              />
+            </Col>
+            <Col xs={8}>
+              <Statistic
+                title="未参与平均专注"
+                value={engagement.summary.avgScoreWithoutInteraction ?? '—'}
+                precision={engagement.summary.avgScoreWithoutInteraction != null ? 2 : undefined}
+              />
+            </Col>
+          </Row>
+
+          <div style={{ width: '100%', height: 220, marginTop: 8 }}>
+            <ResponsiveContainer>
+              <ScatterChart margin={{ top: 8, right: 16, left: -12, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" />
+                <XAxis
+                  type="number"
+                  dataKey="answered"
+                  name="答题数"
+                  fontSize={11}
+                  allowDecimals={false}
+                  label={{ value: '答题数', position: 'insideBottom', offset: -2, fontSize: 11 }}
+                />
+                <YAxis
+                  type="number"
+                  dataKey="avgScore"
+                  name="平均专注度"
+                  domain={[0, 10]}
+                  fontSize={11}
+                />
+                <RechartsTooltip
+                  cursor={{ strokeDasharray: '3 3' }}
+                  content={({ active, payload }: any) => {
+                    if (!active || !payload?.length) return null;
+                    const point = payload[0].payload as CourseEngagement['series'][0];
+                    return (
+                      <div
+                        style={{
+                          background: '#fff',
+                          border: '1px solid #f0f0f0',
+                          borderRadius: 6,
+                          padding: '6px 8px',
+                          fontSize: 12,
+                        }}
+                      >
+                        <div>
+                          <strong>{point.name}</strong>
+                        </div>
+                        <div>
+                          答题 {point.answered} 次 · 互动分 {point.interactionScore}
+                        </div>
+                        <div>平均专注 {point.avgScore ?? '—'}</div>
+                      </div>
+                    );
+                  }}
+                />
+                <Scatter data={engagement.series} fill="#1890ff">
+                  {engagement.series.map((item) => (
+                    <Cell
+                      key={item.studentId}
+                      fill={
+                        (item.avgScore ?? 0) >= highMin
+                          ? '#52c41a'
+                          : (item.avgScore ?? 0) >= mediumMin
+                            ? '#faad14'
+                            : '#fa8c16'
+                      }
+                    />
+                  ))}
+                </Scatter>
+              </ScatterChart>
+            </ResponsiveContainer>
+          </div>
+
+          <Alert type="info" showIcon message={engagement.insight} style={{ marginTop: 8 }} />
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            样本较小时相关性仅作参考，不代表因果关系；横轴为答题次数，纵轴为该生本节平均专注度。
+          </Text>
         </Card>
       )}
 
