@@ -1,5 +1,4 @@
-import { Layout, Menu, Avatar, Dropdown, Badge, Space, Typography } from 'antd';
-import {
+import { Layout, Menu, Avatar, Dropdown, Badge, Space, Typography } from 'antd';import {
   DashboardOutlined,
   TeamOutlined,
   UserOutlined,
@@ -18,10 +17,13 @@ import MonitorDataIcon from '../assets/数据.svg';
 import MonitorServiceIcon from '../assets/监控服务.svg';
 import FaceIcon from '../assets/录入人脸.svg';
 import ReportIcon from '../assets/报告.svg';
+import { Suspense, lazy, useEffect, useState } from 'react';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 import type { User } from '../types';
 import Particles from '../components/Particles';
-import CameraMonitor from '../pages/teacher/CameraMonitor';
+import PageSkeleton from '../components/PageSkeleton';
+
+const CameraMonitor = lazy(() => import('../pages/teacher/CameraMonitor'));
 
 const { Header, Sider, Content } = Layout;
 const { Text } = Typography;
@@ -36,6 +38,11 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
   const navigate = useNavigate();
   const normalizedPath = location.pathname.replace(/\/+$/, '') || '/';
   const isMonitorRoute = normalizedPath === '/monitor';
+  // 首次进入监控页后再挂载，之后仅切换显示，避免重复挂载抢占/中断摄像头
+  const [monitorMounted, setMonitorMounted] = useState(() => isMonitorRoute);
+  useEffect(() => {
+    if (isMonitorRoute) setMonitorMounted(true);
+  }, [isMonitorRoute]);
   // 课表/课堂互动的子页面仍高亮各自一级菜单
   const menuKey = normalizedPath.startsWith('/schedule')
     ? '/schedule'
@@ -474,10 +481,14 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
             boxShadow: 'none',
           }}
         >
-          {/* 教师端登录后即挂载监控页，仅切换显示，避免进入 /monitor 时重新挂载抢占/中断摄像头 */}
-          <div style={{ display: isMonitorRoute ? 'block' : 'none' }}>
-            <CameraMonitor />
-          </div>
+          {/* 首次进入监控页后挂载，之后仅切换显示，避免重新挂载抢占/中断摄像头 */}
+          {monitorMounted && (
+            <div style={{ display: isMonitorRoute ? 'block' : 'none' }}>
+              <Suspense fallback={<PageSkeleton rows={4} cards={1} />}>
+                <CameraMonitor />
+              </Suspense>
+            </div>
+          )}
           <div style={{ display: isMonitorRoute ? 'none' : 'block' }}>
             <Outlet />
           </div>

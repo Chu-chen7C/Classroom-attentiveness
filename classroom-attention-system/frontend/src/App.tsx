@@ -1,6 +1,6 @@
 import './polyfills';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
-import { useEffect, useState } from 'react';
+import { Suspense, lazy, useEffect, useState } from 'react';
 import { Spin } from 'antd';
 import type { User } from './types';
 import TeacherLayout from './layouts/TeacherLayout';
@@ -8,21 +8,28 @@ import StudentLayout from './layouts/StudentLayout';
 import Login from './pages/Login';
 import { getCurrentUser, logout as logoutApi } from './services/auth';
 import { loadAttentionScoringConfig } from './services/attention';
-import TeacherDashboard from './pages/teacher/Dashboard';
-import ClassManager from './pages/teacher/ClassManager';
-import FaceRegister from './pages/teacher/FaceRegister';
-import RealtimeMonitor from './pages/teacher/RealtimeMonitor';
-import HistoryReview from './pages/teacher/HistoryReview';
-import ReportExport from './pages/teacher/ReportExport';
-import AuditLogs from './pages/teacher/AuditLogs';
-import SystemStatus from './pages/teacher/SystemStatus';
-import AgentAssistant from './pages/teacher/AgentAssistant';
-import ScheduleTimetable from './pages/teacher/ScheduleTimetable';
-import CourseData from './pages/teacher/CourseData';
-import StudentDetail from './pages/teacher/StudentDetail';
-import InteractionList from './pages/teacher/InteractionList';
-import InteractionRun from './pages/teacher/InteractionRun';
-import StudentPortal from './pages/student/StudentPortal';
+
+const TeacherDashboard = lazy(() => import('./pages/teacher/Dashboard'));
+const ClassManager = lazy(() => import('./pages/teacher/ClassManager'));
+const FaceRegister = lazy(() => import('./pages/teacher/FaceRegister'));
+const RealtimeMonitor = lazy(() => import('./pages/teacher/RealtimeMonitor'));
+const HistoryReview = lazy(() => import('./pages/teacher/HistoryReview'));
+const ReportExport = lazy(() => import('./pages/teacher/ReportExport'));
+const AuditLogs = lazy(() => import('./pages/teacher/AuditLogs'));
+const SystemStatus = lazy(() => import('./pages/teacher/SystemStatus'));
+const AgentAssistant = lazy(() => import('./pages/teacher/AgentAssistant'));
+const ScheduleTimetable = lazy(() => import('./pages/teacher/ScheduleTimetable'));
+const CourseData = lazy(() => import('./pages/teacher/CourseData'));
+const StudentDetail = lazy(() => import('./pages/teacher/StudentDetail'));
+const InteractionList = lazy(() => import('./pages/teacher/InteractionList'));
+const InteractionRun = lazy(() => import('./pages/teacher/InteractionRun'));
+const StudentPortal = lazy(() => import('./pages/student/StudentPortal'));
+
+const RouteFallback = () => (
+  <div style={{ padding: 48, textAlign: 'center' }}>
+    <Spin size="large" />
+  </div>
+);
 
 function App() {
   const [user, setUser] = useState<User | null>(null);
@@ -111,6 +118,7 @@ function App() {
 
   return (
     <BrowserRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+      <Suspense fallback={<RouteFallback />}>
       <Routes>
         {/* 教师端路由 */}
         {user.role === 'teacher' && (
@@ -145,6 +153,7 @@ function App() {
         {/* 默认重定向 */}
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
+      </Suspense>
     </BrowserRouter>
   );
 }
