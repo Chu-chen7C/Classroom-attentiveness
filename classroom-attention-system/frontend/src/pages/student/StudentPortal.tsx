@@ -215,6 +215,7 @@ const StudentPortal = () => {
       setPasswordOpen(false);
       setOldPassword('');
       setNewPassword('');
+      await loadOverview();
     } catch (err: any) {
       message.error(err?.error || '修改密码失败');
     } finally {
@@ -628,6 +629,20 @@ const StudentPortal = () => {
 
   return (
     <div style={{ maxWidth: 1080, margin: '0 auto' }}>
+      {overview?.mustChangePassword && (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message="请先修改初始密码"
+          description="你正在使用教师设置的初始密码，为了账号安全，请设置一个新密码。"
+          action={
+            <Button size="small" onClick={() => setPasswordOpen(true)}>
+              去修改
+            </Button>
+          }
+        />
+      )}
       <Tabs
         activeKey={activeTab}
         onChange={setActiveTab}

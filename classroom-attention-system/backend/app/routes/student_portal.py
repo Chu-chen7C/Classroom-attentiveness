@@ -123,7 +123,10 @@ def change_password():
     if not user or not verify_password(old_password, user['password_hash']):
         return jsonify({'error': '旧密码不正确', 'code': 401}), 401
 
-    execute_update('UPDATE Users SET password_hash = ? WHERE id = ?', (hash_password(new_password), int(user['id'])))
+    execute_update(
+        'UPDATE Users SET password_hash = ?, must_change_password = 0 WHERE id = ?',
+        (hash_password(new_password), int(user['id'])),
+    )
     log_action('password.change', actor_role='student', target_type='user', target_id=user['username'])
     return jsonify({'message': '密码已更新'})
 

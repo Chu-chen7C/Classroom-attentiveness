@@ -16,7 +16,10 @@ export const getAuditLogs = (limit = 100) =>
 
 export const ACTION_LABELS: Record<string, string> = {
   'student.account.create': '开通学生账号',
+  'student.account.batch_create': '批量开通学生账号',
   'student.account.reset_password': '重置学生密码',
+  'student.account.enable': '启用学生账号',
+  'student.account.disable': '停用学生账号',
   'student.account.unbind': '解绑学生账号',
   'consent.grant': '学生确认摄像头数据使用',
   'password.change': '修改密码',

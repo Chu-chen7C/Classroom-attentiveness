@@ -17,6 +17,7 @@ import {
   Badge,
   Typography,
   Dropdown,
+  Alert,
 } from 'antd';
 import type { MenuProps } from 'antd';
 import {
@@ -50,7 +51,12 @@ import {
   createStudentAccount as apiCreateStudentAccount,
   resetStudentAccountPassword as apiResetStudentPassword,
   unbindStudentAccount as apiUnbindStudentAccount,
+  getStudentAccounts as apiGetStudentAccounts,
+  batchCreateStudentAccounts as apiBatchCreateStudentAccounts,
+  setStudentAccountStatus as apiSetStudentAccountStatus,
   type StudentAccount,
+  type StudentAccountRow,
+  type BatchAccountResult,
 } from '../../services/student';
 import { partitionImportFiles } from '../../utils/importFiles';
 
@@ -78,6 +84,10 @@ const ClassManager = () => {
   const [accountInfo, setAccountInfo] = useState<StudentAccount | null>(null);
   const [accountPassword, setAccountPassword] = useState('');
   const [accountLoading, setAccountLoading] = useState(false);
+  const [accountMap, setAccountMap] = useState<Record<string, StudentAccountRow>>({});
+  const [batchOpen, setBatchOpen] = useState(false);
+  const [batchLoading, setBatchLoading] = useState(false);
+  const [batchResult, setBatchResult] = useState<BatchAccountResult | null>(null);
   const [selectedClassId, setSelectedClassId] = useState<string>('');
   const [searchText, setSearchText] = useState('');
   const [importing, setImporting] = useState(false);
@@ -260,6 +270,22 @@ const ClassManager = () => {
           {registered ? '已录入' : '未录入'}
         </Tag>
       ),
+    },
+    {
+      title: '登录账号',
+      key: 'account',
+      width: 150,
+      render: (_: any, record: Student) => {
+        const account = accountMap[record.id];
+        if (!account) return <Tag>—</Tag>;
+        if (!account.bound) return <Tag>未开通</Tag>;
+        return (
+          <Tag color={account.active ? 'green' : 'red'}>
+            {account.username}
+            {account.active ? '' : '（已停用）'}
+          </Tag>
+        );
+      },
     },
     {
       title: '加入时间',
@@ -620,6 +646,73 @@ const ClassManager = () => {
     }
   };
 
+  // 学生登录账号：列表状态与批量开通
+  const loadAccounts = async (classId: string) => {
+    try {
+      const rows = await apiGetStudentAccounts(classId);
+      const map: Record<string, StudentAccountRow> = {};
+      rows.forEach((row) => {
+        map[row.studentId] = row;
+      });
+      setAccountMap(map);
+    } catch {
+      // 账号状态加载失败不影响学生列表
+    }
+  };
+
+  useEffect(() => {
+    if (selectedClassId) void loadAccounts(selectedClassId);
+  }, [selectedClassId]);
+
+  const handleBatchCreate = async () => {
+    if (!selectedClassId) return;
+    setBatchLoading(true);
+    try {
+      const result = await apiBatchCreateStudentAccounts(selectedClassId);
+      setBatchResult(result);
+      setBatchOpen(true);
+      message.success(`已开通 ${result.created.length} 个账号`);
+      await loadAccounts(selectedClassId);
+    } catch (err: any) {
+      message.error(err?.error || '批量开通失败');
+    } finally {
+      setBatchLoading(false);
+    }
+  };
+
+  const downloadBatchCsv = () => {
+    if (!batchResult || batchResult.created.length === 0) return;
+    const header = '学号,姓名,登录名,初始密码\n';
+    const rows = batchResult.created
+      .map((row) => `${row.studentNumber},${row.name},${row.username},${row.password}`)
+      .join('\n');
+    const blob = new Blob(['\ufeff' + header + rows], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = '学生账号.csv';
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleToggleStatus = async () => {
+    if (!accountStudent || !accountInfo?.bound) return;
+    setAccountLoading(true);
+    try {
+      const next = !accountInfo.active;
+      await apiSetStudentAccountStatus(accountStudent.id, next);
+      message.success(next ? '账号已启用' : '账号已停用');
+      setAccountInfo(await apiGetStudentAccount(accountStudent.id));
+      await loadAccounts(selectedClassId);
+    } catch (err: any) {
+      message.error(err?.error || '操作失败');
+    } finally {
+      setAccountLoading(false);
+    }
+  };
+
   // 筛选当前班级的学生
   const currentClassStudents = students.filter(
     (s) => s.classId === selectedClassId &&
@@ -750,6 +843,9 @@ const ClassManager = () => {
               <Button type="primary" icon={<PlusOutlined />} onClick={handleAddStudent}>
                 添加学生
               </Button>
+              <Button loading={batchLoading} onClick={() => void handleBatchCreate()}>
+                批量开通账号
+              </Button>
               <Dropdown menu={batchImportMenu} disabled={importing}>
                 <Button icon={<ImportOutlined />} loading={importing}>
                   批量导入
@@ -821,6 +917,60 @@ const ClassManager = () => {
         </Form>
       </Modal>
 
+      {/* 批量开通账号结果 */}
+      <Modal
+        title="批量开通账号结果"
+        open={batchOpen}
+        onCancel={() => setBatchOpen(false)}
+        width={680}
+        footer={[
+          <Button
+            key="csv"
+            onClick={downloadBatchCsv}
+            disabled={!batchResult || batchResult.created.length === 0}
+          >
+            下载账号表（CSV）
+          </Button>,
+          <Button key="close" type="primary" onClick={() => setBatchOpen(false)}>
+            关闭
+          </Button>,
+        ]}
+      >
+        {batchResult && (
+          <Space direction="vertical" size={12} style={{ width: '100%' }}>
+            <Typography.Text type="warning">
+              初始密码只显示这一次，请下载后发给学生；学生首次登录会提示修改密码。
+            </Typography.Text>
+            {batchResult.created.length > 0 ? (
+              <Table
+                size="small"
+                rowKey="studentId"
+                pagination={false}
+                dataSource={batchResult.created}
+                columns={[
+                  { title: '学号', dataIndex: 'studentNumber', key: 'studentNumber' },
+                  { title: '姓名', dataIndex: 'name', key: 'name' },
+                  { title: '登录名', dataIndex: 'username', key: 'username' },
+                  { title: '初始密码', dataIndex: 'password', key: 'password' },
+                ]}
+              />
+            ) : (
+              <Typography.Text type="secondary">
+                没有需要开通的学生（可能都已开通）。
+              </Typography.Text>
+            )}
+            {batchResult.skipped.length > 0 && (
+              <Alert
+                type="warning"
+                showIcon
+                message="以下学生未开通"
+                description={batchResult.skipped.map((row) => `${row.name}：${row.reason}`).join('；')}
+              />
+            )}
+          </Space>
+        )}
+      </Modal>
+
       {/* 学生登录账号 */}
       <Modal
         title="学生登录账号"
@@ -851,6 +1001,9 @@ const ClassManager = () => {
                 <Space>
                   <Button type="primary" loading={accountLoading} onClick={() => void handleResetAccountPassword()}>
                     重置密码
+                  </Button>
+                  <Button loading={accountLoading} onClick={() => void handleToggleStatus()}>
+                    {accountInfo.active ? '停用账号' : '启用账号'}
                   </Button>
                   <Popconfirm
                     title="解绑后该学生将无法登录，确认？"

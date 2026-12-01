@@ -31,6 +31,7 @@ BEGIN
         student_id NVARCHAR(50),
         avatar_url NVARCHAR(500),
         is_active BIT DEFAULT 1,
+        must_change_password BIT NOT NULL DEFAULT 0,
         created_at DATETIME2 DEFAULT GETDATE(),
         updated_at DATETIME2 DEFAULT GETDATE(),
         last_login DATETIME2

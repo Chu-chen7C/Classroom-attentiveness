@@ -45,7 +45,7 @@ def login():
         }), 429
 
     user = execute_one(
-        "SELECT id, username, real_name, role, password_hash, is_active FROM Users WHERE username = ?",
+        "SELECT id, username, real_name, role, password_hash, is_active, must_change_password FROM Users WHERE username = ?",
         (username,)
     )
 
@@ -85,7 +85,8 @@ def login():
             'id': str(user['id']),
             'username': user['username'],
             'realName': user['real_name'],
-            'role': user['role']
+            'role': user['role'],
+            'mustChangePassword': bool(user.get('must_change_password')),
         }
     }))
 
@@ -150,7 +151,7 @@ def change_password():
         return jsonify({'error': '旧密码不正确', 'code': 401}), 401
 
     execute_update(
-        "UPDATE Users SET password_hash = ? WHERE id = ?",
+        "UPDATE Users SET password_hash = ?, must_change_password = 0 WHERE id = ?",
         (hash_password(new_password), user['id'])
     )
     log_action('password.change', actor_role='user', target_type='user', target_id=username)

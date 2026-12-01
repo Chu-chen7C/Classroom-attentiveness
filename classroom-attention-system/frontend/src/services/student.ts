@@ -154,3 +154,34 @@ export const resetStudentAccountPassword = (id: string, password: string) =>
 
 export const unbindStudentAccount = (id: string) =>
   api.delete<{ message: string }>(`/students/${id}/account`);
+
+export interface StudentAccountRow {
+  studentId: string;
+  studentNumber: string;
+  name: string;
+  bound: boolean;
+  username: string | null;
+  lastLogin: string | null;
+  active: boolean | null;
+  mustChangePassword: boolean | null;
+}
+
+export interface BatchAccountResult {
+  created: {
+    studentId: string;
+    studentNumber: string;
+    name: string;
+    username: string;
+    password: string;
+  }[];
+  skipped: { studentId: string; name: string; reason: string }[];
+}
+
+export const getStudentAccounts = (classroomId: string) =>
+  api.get<StudentAccountRow[]>(`/students/accounts?classroomId=${encodeURIComponent(classroomId)}`);
+
+export const batchCreateStudentAccounts = (classroomId: string, studentIds?: string[]) =>
+  api.post<BatchAccountResult>('/students/accounts/batch', { classroomId, studentIds });
+
+export const setStudentAccountStatus = (id: string, active: boolean) =>
+  api.post<{ message: string; active: boolean }>(`/students/${id}/account/status`, { active });

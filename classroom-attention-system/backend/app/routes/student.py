@@ -3,6 +3,8 @@ from io import BytesIO
 import base64
 import os
 import json
+import secrets
+import string
 from typing import Optional
 import cv2
 import numpy as np
@@ -860,6 +862,119 @@ def _account_password_error(password) -> Optional[str]:
     return None
 
 
+def _random_password(length: int = 10) -> str:
+    alphabet = string.ascii_letters + string.digits
+    return ''.join(secrets.choice(alphabet) for _ in range(length))
+
+
+@student_bp.route('/accounts', methods=['GET'])
+@teacher_required
+def list_student_accounts():
+    """班级学生账号状态列表。"""
+    classroom_id = request.args.get('classroomId', type=int)
+    if not classroom_id:
+        return jsonify({'error': '缺少 classroomId', 'code': 400}), 400
+    rows = execute_query(
+        """SELECT s.id, s.student_number, s.real_name, s.user_id,
+                  u.username, u.last_login, u.is_active, u.must_change_password
+           FROM Students s
+           LEFT JOIN Users u ON u.id = s.user_id
+           WHERE s.classroom_id = ?
+           ORDER BY s.student_number""",
+        (classroom_id,),
+    ) or []
+    return jsonify([{
+        'studentId': str(row['id']),
+        'studentNumber': row['student_number'],
+        'name': row['real_name'],
+        'bound': row['user_id'] is not None,
+        'username': row['username'],
+        'lastLogin': row['last_login'].isoformat(timespec='seconds') if row['last_login'] else None,
+        'active': bool(row['is_active']) if row['user_id'] is not None else None,
+        'mustChangePassword': bool(row['must_change_password']) if row['user_id'] is not None else None,
+    } for row in rows])
+
+
+@student_bp.route('/accounts/batch', methods=['POST'])
+@teacher_required
+def batch_create_student_accounts():
+    """批量为班级内未开通账号的学生开通，返回一次性初始密码。"""
+    data = request.get_json(silent=True) or {}
+    classroom_id = data.get('classroomId')
+    if not classroom_id:
+        return jsonify({'error': '缺少 classroomId', 'code': 400}), 400
+    requested_ids = data.get('studentIds') or []
+    requested = {int(value) for value in requested_ids if str(value).isdigit()}
+
+    students = execute_query(
+        """SELECT id, student_number, real_name FROM Students
+           WHERE classroom_id = ? AND user_id IS NULL
+           ORDER BY student_number""",
+        (int(classroom_id),),
+    ) or []
+    if requested:
+        students = [row for row in students if int(row['id']) in requested]
+
+    created = []
+    skipped = []
+    for student in students:
+        username = str(student['student_number'] or '').strip()
+        if not username:
+            skipped.append({'studentId': str(student['id']), 'name': student['real_name'], 'reason': '学号为空'})
+            continue
+        existing = execute_one('SELECT id FROM Users WHERE username = ?', (username,))
+        if existing:
+            skipped.append({'studentId': str(student['id']), 'name': student['real_name'], 'reason': '用户名已被占用'})
+            continue
+        password = _random_password()
+        user_id = execute_insert(
+            """INSERT INTO Users (username, password_hash, real_name, role, student_id, must_change_password)
+               VALUES (?, ?, ?, 'student', ?, 1)""",
+            (username, hash_password(password), student['real_name'], str(student['id'])),
+        )
+        execute_update('UPDATE Students SET user_id = ? WHERE id = ?', (user_id, student['id']))
+        created.append({
+            'studentId': str(student['id']),
+            'studentNumber': username,
+            'name': student['real_name'],
+            'username': username,
+            'password': password,
+        })
+
+    log_action(
+        'student.account.batch_create',
+        teacher_id=g.current_user['user_id'],
+        actor_role='teacher',
+        target_type='classroom',
+        target_id=classroom_id,
+        detail=f'created={len(created)}, skipped={len(skipped)}',
+    )
+    return jsonify({'created': created, 'skipped': skipped})
+
+
+@student_bp.route('/<int:student_id>/account/status', methods=['POST'])
+@teacher_required
+def set_student_account_status(student_id):
+    """启用 / 停用学生账号。"""
+    student = execute_one('SELECT id, user_id FROM Students WHERE id = ?', (student_id,))
+    if not student:
+        return jsonify({'error': '学生不存在', 'code': 404}), 404
+    if not student['user_id']:
+        return jsonify({'error': '该学生还没有开通账号', 'code': 404}), 404
+
+    data = request.get_json(silent=True) or {}
+    active = bool(data.get('active'))
+    execute_update('UPDATE Users SET is_active = ? WHERE id = ?', (1 if active else 0, int(student['user_id'])))
+    log_action(
+        'student.account.enable' if active else 'student.account.disable',
+        teacher_id=g.current_user['user_id'],
+        actor_role='teacher',
+        target_type='student',
+        target_id=student_id,
+    )
+    return jsonify({'message': '账号已启用' if active else '账号已停用', 'active': active})
+
+
 @student_bp.route('/<int:student_id>/account', methods=['POST'])
 @teacher_required
 def create_student_account(student_id):
@@ -886,8 +1001,8 @@ def create_student_account(student_id):
         return jsonify({'error': '该学号已被其他账号占用', 'code': 409}), 409
 
     user_id = execute_insert(
-        """INSERT INTO Users (username, password_hash, real_name, role, student_id)
-           VALUES (?, ?, ?, 'student', ?)""",
+        """INSERT INTO Users (username, password_hash, real_name, role, student_id, must_change_password)
+           VALUES (?, ?, ?, 'student', ?, 1)""",
         (username, hash_password(data['password']), student['real_name'], str(student['id'])),
     )
     execute_update('UPDATE Students SET user_id = ? WHERE id = ?', (user_id, student_id))
@@ -918,7 +1033,7 @@ def reset_student_account_password(student_id):
         return jsonify({'error': error, 'code': 400}), 400
 
     execute_update(
-        'UPDATE Users SET password_hash = ? WHERE id = ?',
+        'UPDATE Users SET password_hash = ?, must_change_password = 1 WHERE id = ?',
         (hash_password(data['password']), int(student['user_id'])),
     )
     log_action(

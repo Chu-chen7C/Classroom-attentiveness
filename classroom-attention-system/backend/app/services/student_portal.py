@@ -36,8 +36,10 @@ def _utc_offset() -> timedelta:
 def resolve_student(user_id: int) -> Optional[Dict[str, Any]]:
     return execute_one(
         """SELECT s.id, s.student_number, s.real_name, s.classroom_id, c.name AS classroom_name,
-                  s.consent_at, s.consent_version
-           FROM Students s JOIN Classrooms c ON c.id = s.classroom_id
+                  s.consent_at, s.consent_version, u.must_change_password
+           FROM Students s
+           JOIN Classrooms c ON c.id = s.classroom_id
+           LEFT JOIN Users u ON u.id = s.user_id
            WHERE s.user_id = ?""",
         (user_id,),
     )
@@ -454,6 +456,7 @@ def overview(student: Dict[str, Any]) -> Dict[str, Any]:
             'grantedAt': _fmt(student.get('consent_at')),
             'version': student.get('consent_version'),
         },
+        'mustChangePassword': bool(student.get('must_change_password')),
         'latestSession': latest,
         'timeline': timeline,
         'suggestion': suggestion,

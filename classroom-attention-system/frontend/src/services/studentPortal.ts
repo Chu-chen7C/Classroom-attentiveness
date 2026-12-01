@@ -34,6 +34,7 @@ export interface StudentOverview {
     grantedAt: string | null;
     version: string | null;
   };
+  mustChangePassword: boolean;
   latestSession: StudentSessionSummary | null;
   timeline: { label: string; score: number | null; level: string; state: string }[];
   suggestion: string;

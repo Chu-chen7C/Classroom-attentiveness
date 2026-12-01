@@ -5,7 +5,10 @@ import { ACTION_LABELS, getAuditLogs, type AuditLog } from '../../services/audit
 
 const ACTION_COLORS: Record<string, string> = {
   'student.account.create': 'blue',
+  'student.account.batch_create': 'blue',
   'student.account.reset_password': 'gold',
+  'student.account.enable': 'green',
+  'student.account.disable': 'orange',
   'student.account.unbind': 'red',
   'consent.grant': 'green',
   'password.change': 'purple',
