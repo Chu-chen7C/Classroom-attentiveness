@@ -180,6 +180,7 @@ npm run dev
 - [`deploy/nginx.conf`](deploy/nginx.conf)：HTTPS + 反向代理 + MJPEG 流配置
 - [`deploy/install-service.ps1`](deploy/install-service.ps1)：注册后端 Windows 服务
 - [`deploy/backup-task.ps1`](deploy/backup-task.ps1)：每日备份计划任务
+- [`deploy/CLOUD-SETUP-ALIYUN.md`](deploy/CLOUD-SETUP-ALIYUN.md)：云服务器采购/安全组/备案清单（含腾讯云对照）
 
 ## 配置说明
 

@@ -83,6 +83,8 @@ RTSP 摄像头在教室局域网内，**云服务器默认访问不到**。根�
 
 ## 4. 部署前准备
 
+> 云服务器怎么买、安全组怎么开、备案怎么走，见 [`CLOUD-SETUP-ALIYUN.md`](CLOUD-SETUP-ALIYUN.md)（含腾讯云对照）。
+
 1. 云服务器（Windows Server 2022，大陆地域）
 2. 域名 + ICP 备案
 3. SSL 证书（云厂商免费证书或 Let's Encrypt / win-acme）
