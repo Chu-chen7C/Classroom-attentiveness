@@ -671,13 +671,13 @@ const CameraMonitor = () => {
     };
   }, [autoRecord, isMonitoring, selectedClassId, boundScheduleId, boundCourseDate]);
 
-  // 从课表「开始上课」进入时，自动选中对应班级
+  // 从课表「开始上课」进入时，强制切换到对应班级（即使之前选过其他班）
   useEffect(() => {
-    if (!boundClassroomId || selectedClassId) return;
+    if (!boundClassroomId) return;
     if (classes.some((item) => item.id === boundClassroomId)) {
       setSelectedClassId(boundClassroomId);
     }
-  }, [boundClassroomId, classes, selectedClassId]);
+  }, [boundClassroomId, classes]);
 
   // MJPEG 流直通：监控中把 <img> 指向后端流式端点，一次连接持续收帧（约 8fps），
   // 取代旧的"快照轮询"——逐帧建连开销大且轮询过快会打断加载，帧率上不去。

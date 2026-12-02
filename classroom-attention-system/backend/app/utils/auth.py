@@ -3,6 +3,7 @@ import bcrypt
 import secrets
 from datetime import datetime, timedelta
 from functools import wraps
+from typing import Optional
 from flask import request, jsonify, g
 from app.config import Config
 
@@ -25,12 +26,13 @@ def verify_password(password: str, hashed: str) -> bool:
         return False
 
 
-def generate_token(user_id: int, username: str, role: str) -> str:
+def generate_token(user_id: int, username: str, role: str, expires_hours: Optional[int] = None) -> str:
+    hours = int(expires_hours) if expires_hours else int(Config.JWT_EXPIRATION_HOURS)
     payload = {
         'user_id': user_id,
         'username': username,
         'role': role,
-        'exp': datetime.utcnow() + timedelta(hours=Config.JWT_EXPIRATION_HOURS),
+        'exp': datetime.utcnow() + timedelta(hours=hours),
         'iat': datetime.utcnow()
     }
     return jwt.encode(payload, Config.JWT_SECRET_KEY, algorithm='HS256')

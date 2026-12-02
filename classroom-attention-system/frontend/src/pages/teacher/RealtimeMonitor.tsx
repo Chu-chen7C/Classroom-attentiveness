@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+﻿import { useState, useEffect, useRef, useCallback } from 'react';
 import {
   Row,
   Col,
@@ -359,7 +359,12 @@ const RealtimeMonitor = () => {
             <Button
               icon={<ReloadOutlined />}
               size="small"
-              onClick={() => selectedClassroomId && updateRealtimeData(selectedClassroomId)}
+              onClick={() => {
+                if (!selectedClassroomId) return;
+                void updateRealtimeData(selectedClassroomId);
+                void updateTrend(selectedClassroomId);
+                void loadAlerts(selectedClassroomId);
+              }}
             >
               刷新
             </Button>

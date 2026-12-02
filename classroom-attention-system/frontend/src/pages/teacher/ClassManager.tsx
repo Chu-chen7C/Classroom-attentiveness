@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+﻿import { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Card,
@@ -629,6 +629,7 @@ const ClassManager = () => {
     try {
       await apiResetStudentPassword(accountStudent.id, accountPassword);
       message.success('密码已重置');
+      await loadAccounts(selectedClassId);
       setAccountPassword('');
     } catch (err: any) {
       message.error(err?.error || '重置密码失败');
@@ -644,6 +645,7 @@ const ClassManager = () => {
       await apiUnbindStudentAccount(accountStudent.id);
       message.success('账号已解绑');
       setAccountInfo(await apiGetStudentAccount(accountStudent.id));
+      await loadAccounts(selectedClassId);
     } catch (err: any) {
       message.error(err?.error || '解绑失败');
     } finally {

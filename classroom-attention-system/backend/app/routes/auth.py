@@ -1,4 +1,4 @@
-﻿from flask import Blueprint, request, jsonify, make_response, g
+from flask import Blueprint, request, jsonify, make_response, g
 from app.database import execute_query, execute_one, execute_insert, execute_update
 from app.utils.auth import hash_password, verify_password, generate_token, token_required, issue_csrf_token
 from app.utils.login_guard import check_login_allowed, clear_login_failures, record_login_failure
@@ -72,7 +72,10 @@ def login():
             (hash_password(password), user['id'])
         )
 
-    token = generate_token(user['id'], user['username'], user['role'])
+    token = generate_token(
+        user['id'], user['username'], user['role'],
+        expires_hours=(7 * 24) if remember else None,
+    )
     csrf_token = issue_csrf_token()
 
     execute_update(
