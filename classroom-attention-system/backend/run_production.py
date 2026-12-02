@@ -16,9 +16,12 @@ def main() -> None:
     env = os.getenv('FLASK_ENV', 'production')
     try:
         app, _socketio = create_app(env)
-    except Exception as exc:  # 生产配置校验失败时回退到开发配置但保持 debug 关闭
-        print(f'[production] create_app({env}) 失败，回退 development: {exc}')
-        app, _socketio = create_app('development')
+    except Exception as exc:
+        # 生产环境配置错误必须直接失败，避免以开发配置静默启动
+        print(f'[production] 启动失败（{env}）：{exc}')
+        print('[production] 请检查 backend/.env：FLASK_ENV、DB_*、SECRET_KEY、'
+              'JWT_SECRET_KEY、COOKIE_SECURE、CORS_ORIGINS')
+        sys.exit(1)
 
     host = os.getenv('HOST', '0.0.0.0')
     port = int(os.getenv('PORT', '5000'))

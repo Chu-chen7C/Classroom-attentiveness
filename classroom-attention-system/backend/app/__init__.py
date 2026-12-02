@@ -15,9 +15,14 @@ logger = logging.getLogger(__name__)
 
 def create_app(config_name: str = 'development') -> Flask:
     app = Flask(__name__)
-    app.config.from_object(
-        __import__('app.config', fromlist=['config_map']).config_map.get(config_name, Config)
-    )
+    config_class = __import__('app.config', fromlist=['config_map']).config_map.get(config_name, Config)
+
+    # 真正执行配置校验（生产环境密钥、CORS、SQL 认证、Secure Cookie 等）
+    validator = getattr(config_class, 'validate_config', None)
+    if callable(validator):
+        validator()
+
+    app.config.from_object(config_class)
 
     cors_origins = app.config.get('CORS_ORIGINS', ['http://localhost:3000'])
     if isinstance(cors_origins, str):

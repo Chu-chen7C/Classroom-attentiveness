@@ -76,6 +76,10 @@ class Config:
     DB_DATABASE = os.getenv('DB_DATABASE', 'ClassroomAttention')
     DB_DRIVER = os.getenv('DB_DRIVER', 'ODBC Driver 17 for SQL Server')
     DB_TRUSTED_CONNECTION = os.getenv('DB_TRUSTED_CONNECTION', 'yes')
+    # SQL Server 账号认证（云服务器推荐）：设置 DB_USER 后优先使用 UID/PWD，
+    # 不再使用 Windows 集成认证。密码中的 ; { } 会自动转义。
+    DB_USER = (os.getenv('DB_USER') or '').strip()
+    DB_PASSWORD = os.getenv('DB_PASSWORD', '')
 
     # CORS settings - secure by default
     # 安全：默认关闭公开注册，避免任何人自助注册为教师
@@ -418,15 +422,29 @@ class Config:
             print(f"Configuration validation error: {e}")
             raise
 
+    @staticmethod
+    def _odbc_escape(value: str) -> str:
+        """转义 ODBC 连接串中的特殊字符（; { }），避免密码截断。"""
+        text = str(value)
+        if any(ch in text for ch in ';{}'):
+            return '{' + text.replace('}', '}}') + '}'
+        return text
+
     @classmethod
     def get_database_connection_string(cls) -> str:
         """Generate database connection string"""
-        return (
+        base = (
             f"DRIVER={{{cls.DB_DRIVER}}};"
             f"SERVER={cls.DB_SERVER};"
             f"DATABASE={cls.DB_DATABASE};"
-            f"Trusted_Connection={cls.DB_TRUSTED_CONNECTION};"
         )
+        if cls.DB_USER:
+            return (
+                base
+                + f"UID={cls._odbc_escape(cls.DB_USER)};"
+                + f"PWD={cls._odbc_escape(cls.DB_PASSWORD)};"
+            )
+        return base + f"Trusted_Connection={cls.DB_TRUSTED_CONNECTION};"
 
     @classmethod
     def get_config_summary(cls) -> Dict[str, Any]:
@@ -498,6 +516,20 @@ class ProductionConfig(Config):
         # Ensure CORS is properly configured
         if '*' in cls.CORS_ORIGINS:
             raise ConfigValidationError("Wildcard CORS origin '*' not allowed in production")
+
+        # 数据库认证方式校验：SQL 账号认证必须提供用户名和密码
+        if cls.DB_USER and not cls.DB_PASSWORD:
+            raise ConfigValidationError("DB_PASSWORD is required when DB_USER is set")
+        if str(cls.DB_TRUSTED_CONNECTION).lower() in ('no', 'false', '0') and not cls.DB_USER:
+            raise ConfigValidationError(
+                "DB_TRUSTED_CONNECTION=no requires DB_USER and DB_PASSWORD (SQL authentication)"
+            )
+
+        # 生产环境必须启用 Secure Cookie（HTTPS 部署）
+        if not cls.COOKIE_SECURE:
+            raise ConfigValidationError(
+                "COOKIE_SECURE must be true in production (HTTPS deployment)"
+            )
 
         return True
 

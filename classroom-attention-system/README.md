@@ -159,9 +159,27 @@ npm run dev
 
 ### 4. 访问系统
 
-1. 打开浏览器访问 `http://localhost:3000`
+1. 打开浏览器访问 `http://localhost:5188`
 2. 使用系统管理员账号登录（登录页选择「系统管理员」标签，默认 `admin / 123456`）
 3. 进入"摄像头监控"页面开始使用
+
+## 生产部署
+
+完整步骤见 [`deploy/DEPLOYMENT.md`](deploy/DEPLOYMENT.md)，包含：
+
+- 三种架构（云端全栈 / 云端 + 校园 VPN / 校内全栈 + 云端 frp）
+- Windows Server 服务器规格、大陆域名备案、HTTPS
+- SQL Server 账号认证（`DB_USER` / `DB_PASSWORD`）与迁移顺序
+- Nginx 配置、Windows 服务（NSSM）、每日自动备份
+- 老师电脑摄像头与教室 RTSP 摄像头两种接入方式
+- 上线检查清单与常见问题
+
+配套文件：
+
+- [`deploy/env.production.example`](deploy/env.production.example)：生产 `.env` 模板
+- [`deploy/nginx.conf`](deploy/nginx.conf)：HTTPS + 反向代理 + MJPEG 流配置
+- [`deploy/install-service.ps1`](deploy/install-service.ps1)：注册后端 Windows 服务
+- [`deploy/backup-task.ps1`](deploy/backup-task.ps1)：每日备份计划任务
 
 ## 配置说明
 
@@ -354,6 +372,7 @@ python scripts/download_models.py --yolo11 # 可选：预下载 YOLO11n 到 mode
   - 使用 `sqlcmd` 执行 `BACKUP DATABASE ... WITH INIT, CHECKSUM`
   - 自动 `RESTORE VERIFYONLY` 校验
   - 默认输出到 `backup\`，保留最近 7 份
+  - 云服务器使用 SQL 认证时传 `-SqlUser/-SqlPassword`
 - **数据库恢复**：`scripts\restore-db.ps1 -BackupFile <路径>`（默认需输入 `YES` 确认，`-Force` 跳过；恢复前请先停止后端）
 
 ## 安全与合规
