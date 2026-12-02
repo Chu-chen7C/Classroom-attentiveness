@@ -21,8 +21,8 @@ export interface UserInfo {
     avatarUrl: string | null
 }
 
-export async function login(username: string, password: string): Promise<AuthResponse> {
-  const res = await api.post<AuthResponse>('/auth/login', { username, password });
+export async function login(username: string, password: string, remember = false): Promise<AuthResponse> {
+  const res = await api.post<AuthResponse>('/auth/login', { username, password, remember });
   localStorage.setItem('user', JSON.stringify(res.user));
   return res;              
 }
@@ -50,4 +50,16 @@ export async function logout(): Promise<void> {
   } finally {
     clearAuth();
   }
+}
+
+export async function changePassword(
+  username: string,
+  oldPassword: string,
+  newPassword: string,
+): Promise<{ message: string }> {
+  return api.post<{ message: string }>('/auth/change-password', {
+    username,
+    old_password: oldPassword,
+    new_password: newPassword,
+  });
 }

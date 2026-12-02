@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { Form, Input, Tabs, message } from 'antd';
+﻿import { useState } from 'react';
+import { Form, Input, Tabs, Modal, Checkbox, message } from 'antd';
 // import type { User } from '../types';
 import { login as loginApi } from '../services/auth';
 import LightRays from '../components/LightRays';
@@ -12,11 +12,12 @@ interface LoginProps {
 const Login = ({ onLogin }: LoginProps) => {
   const [activeTab, setActiveTab] = useState<'teacher' | 'student'>('teacher');
   const [loading, setLoading] = useState(false);
+  const [forgotOpen, setForgotOpen] = useState(false);
 
-  const handleLogin = async (values: { username: string; password: string }) => {
+  const handleLogin = async (values: { username: string; password: string; remember?: boolean }) => {
     setLoading(true);
     try {
-      const res = await loginApi(values.username, values.password);
+      const res = await loginApi(values.username, values.password, Boolean(values.remember));
       if (res.user.role !== activeTab) {
         message.error(
           `该账号是${res.user.role === 'teacher' ? '教师' : '学生'}账号，请切换对应标签登录`,
@@ -141,11 +142,10 @@ const Login = ({ onLogin }: LoginProps) => {
             </div>
 
             <div className="login-options">
-              <label className="remember-me">
-                <input type="checkbox" />
-                <span>记住我</span>
-              </label>
-              <span className="forgot-password">忘记密码？</span>
+              <Form.Item name="remember" valuePropName="checked" noStyle>
+                <Checkbox className="remember-me">记住我（7 天）</Checkbox>
+              </Form.Item>
+              <span className="forgot-password" onClick={() => setForgotOpen(true)}>忘记密码？</span>
             </div>
 
             <button
@@ -376,6 +376,18 @@ const Login = ({ onLogin }: LoginProps) => {
           color: orange;
         }
       `}</style>
+      <Modal
+        title="忘记密码"
+        open={forgotOpen}
+        onCancel={() => setForgotOpen(false)}
+        footer={null}
+      >
+        <div style={{ color: '#475569', lineHeight: 1.9, fontSize: 14 }}>
+          <p>学生账号：请联系任课教师，在「班级管理 → 学生 → 账号」中重置密码。</p>
+          <p>教师账号：请联系系统管理员重置密码。</p>
+          <p>出于安全考虑，系统不提供自助找回密码。</p>
+        </div>
+      </Modal>
     </div>
   );
 };

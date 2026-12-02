@@ -55,6 +55,8 @@ const RealtimeMonitor = () => {
   const [classrooms, setClassrooms] = useState<Classroom[]>([]);
   const [selectedClassroomId, setSelectedClassroomId] = useState<string>('');
   const [alerts, setAlerts] = useState<AttentionAlert[]>([]);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const pageRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const loadClassrooms = async () => {
@@ -305,8 +307,27 @@ const RealtimeMonitor = () => {
     },
   ];
 
-  const onlineRows = attentionData.filter((s) => s.attentionLevel !== 'offline');
-  const enrolledCount = summary?.enrolledCount ?? summary?.totalStudents ?? attentionData.length;
+  useEffect(() => {
+    const handleFullscreen = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', handleFullscreen);
+    return () => document.removeEventListener('fullscreenchange', handleFullscreen);
+  }, []);
+
+  const toggleFullscreen = async () => {
+    const element = pageRef.current;
+    if (!element) return;
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else {
+        await element.requestFullscreen();
+      }
+    } catch {
+      message.warning('当前浏览器不支持全屏');
+    }
+  };
+
+  const onlineRows = attentionData.filter((s) => s.attentionLevel !== 'offline');  const enrolledCount = summary?.enrolledCount ?? summary?.totalStudents ?? attentionData.length;
   const onlineCount = summary?.onlineCount ?? onlineRows.length;
   const stats = {
     enrolledCount,
@@ -318,7 +339,7 @@ const RealtimeMonitor = () => {
   };
 
   return (
-    <div>
+    <div ref={pageRef} style={{ background: isFullscreen ? '#f5f7fa' : undefined, padding: isFullscreen ? 16 : 0 }}>
       {/* 实时状态栏 */}
       <Alert
         message={
@@ -342,8 +363,8 @@ const RealtimeMonitor = () => {
             >
               刷新
             </Button>
-            <Button icon={<FullscreenOutlined />} size="small">
-              全屏
+            <Button icon={<FullscreenOutlined />} size="small" onClick={() => void toggleFullscreen()}>
+              {isFullscreen ? '退出全屏' : '全屏'}
             </Button>
           </Space>
         }

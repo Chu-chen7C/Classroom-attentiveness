@@ -1,4 +1,5 @@
-import { Layout, Menu, Avatar, Dropdown, Badge, Space, Typography } from 'antd';import {
+import { Layout, Menu, Avatar, Dropdown, Space, Typography, Modal, Input, Button, message, Tooltip } from 'antd';
+import {
   DashboardOutlined,
   TeamOutlined,
   UserOutlined,
@@ -22,6 +23,7 @@ import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 import type { User } from '../types';
 import Particles from '../components/Particles';
 import PageSkeleton from '../components/PageSkeleton';
+import { changePassword } from '../services/auth';
 
 const CameraMonitor = lazy(() => import('../pages/teacher/CameraMonitor'));
 
@@ -40,6 +42,10 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
   const isMonitorRoute = normalizedPath === '/monitor';
   // 首次进入监控页后再挂载，之后仅切换显示，避免重复挂载抢占/中断摄像头
   const [monitorMounted, setMonitorMounted] = useState(() => isMonitorRoute);
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [pwdOld, setPwdOld] = useState('');
+  const [pwdNew, setPwdNew] = useState('');
+  const [pwdLoading, setPwdLoading] = useState(false);
   useEffect(() => {
     if (isMonitorRoute) setMonitorMounted(true);
   }, [isMonitorRoute]);
@@ -139,11 +145,6 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
       label: '个人中心',
     },
     {
-      key: 'settings',
-      icon: <SettingOutlined />,
-      label: '系统设置',
-    },
-    {
       type: 'divider' as const,
     },
     {
@@ -158,11 +159,29 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
     if (key === 'logout') {
       onLogout();
     } else if (key === 'profile') {
-      // 处理个人中心
-    } else if (key === 'settings') {
-      // 处理设置
+      setProfileOpen(true);
     } else {
       navigate(key);
+    }
+  };
+
+  const handleChangePassword = async () => {
+    if (pwdNew.length < 8) {
+      message.warning('新密码至少 8 位');
+      return;
+    }
+    setPwdLoading(true);
+    try {
+      await changePassword(user.username, pwdOld, pwdNew);
+      message.success('密码已修改，请重新登录');
+      setProfileOpen(false);
+      setPwdOld('');
+      setPwdNew('');
+      onLogout();
+    } catch (err: any) {
+      message.error(err?.error || '修改密码失败');
+    } finally {
+      setPwdLoading(false);
     }
   };
 
@@ -394,7 +413,7 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
                 color: '#1a1a2e',
               }}
             >
-              {menuItems.find((item) => item.key === location.pathname)?.label ||
+              {menuItems.find((item) => item.key === menuKey)?.label ||
                 '课堂专注度智能分析系统'}
             </Text>
           </div>
@@ -402,8 +421,9 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
           {/* 右侧操作区 */}
           <Space size={20}>
             {/* 通知 */}
-            <Badge count={3} size="small" style={{ backgroundColor: '#ff4d4f' }}>
+            <Tooltip title="查看实时警报">
               <div
+                onClick={() => navigate('/realtime')}
                 style={{
                   width: 40,
                   height: 40,
@@ -424,7 +444,7 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
               >
                 <BellOutlined style={{ fontSize: 18, color: '#666' }} />
               </div>
-            </Badge>
+            </Tooltip>
 
             {/* 用户下拉 */}
             <Dropdown
@@ -494,6 +514,38 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
           </div>
         </Content>
       </Layout>
+
+      <Modal
+        title="个人中心"
+        open={profileOpen}
+        onCancel={() => setProfileOpen(false)}
+        footer={null}
+        width={440}
+      >
+        <Space direction="vertical" size={12} style={{ width: '100%' }}>
+          <Text>姓名：{user.name}</Text>
+          <Text>账号：{user.username}</Text>
+          <Text>角色：教师</Text>
+          <div style={{ borderTop: '1px solid #f0f0f0', margin: '4px 0' }} />
+          <Text strong>修改密码</Text>
+          <Input.Password
+            placeholder="当前密码"
+            value={pwdOld}
+            onChange={(e) => setPwdOld(e.target.value)}
+          />
+          <Input.Password
+            placeholder="新密码（至少 8 位）"
+            value={pwdNew}
+            onChange={(e) => setPwdNew(e.target.value)}
+          />
+          <Button type="primary" loading={pwdLoading} onClick={() => void handleChangePassword()}>
+            保存新密码
+          </Button>
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            修改成功后需要重新登录。
+          </Text>
+        </Space>
+      </Modal>
     </Layout>
   );
 };

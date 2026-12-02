@@ -1,4 +1,4 @@
-from flask import Blueprint, request, jsonify, make_response, g
+﻿from flask import Blueprint, request, jsonify, make_response, g
 from app.database import execute_query, execute_one, execute_insert, execute_update
 from app.utils.auth import hash_password, verify_password, generate_token, token_required, issue_csrf_token
 from app.utils.login_guard import check_login_allowed, clear_login_failures, record_login_failure
@@ -30,6 +30,7 @@ def login():
 
     username = data.get('username', '').strip()
     password = data.get('password', '')
+    remember = bool(data.get('remember'))
 
     if not username or not password:
         return jsonify({'error': '用户名和密码不能为空', 'code': 400}), 400
@@ -94,7 +95,7 @@ def login():
     cookie_path = getattr(Config, 'COOKIE_PATH', '/') or '/'
     same_site = getattr(Config, 'COOKIE_SAMESITE', 'Lax') or 'Lax'
     secure = bool(getattr(Config, 'COOKIE_SECURE', False))
-    max_age = int(getattr(Config, 'JWT_EXPIRATION_HOURS', 24)) * 3600
+    max_age = (7 * 24 * 3600) if remember else int(getattr(Config, 'JWT_EXPIRATION_HOURS', 24)) * 3600
 
     resp.set_cookie(
         getattr(Config, 'AUTH_COOKIE_NAME', 'access_token'),
