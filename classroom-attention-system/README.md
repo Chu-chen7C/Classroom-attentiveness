@@ -321,6 +321,8 @@ python scripts/download_models.py --yolo11 # 可选：预下载 YOLO11n 到 mode
 - `schedule_overview`：列出班级课表（星期、节次、地点），回答「周三有什么课」
 - `student_interactions`：学生近期互动表现（答题数、正确率、互动分、最近作答）
 - `data_availability`：班级数据范围（首末日期、帧数、会话数），避免对空数据编造结论
+- `course_quality`：某节课的数据质量（识别覆盖率、置信度、低覆盖学生、画面区域差异）
+- `course_report`：某节课的班级报告摘要（平均分、高中低占比、突出/需关注学生、互动量）
 - 回答要求引用时间窗口、样本量与分数；数据不足时明确说明，不编造统计值
 - 学生端「成长」页可生成周报图片（后端 Pillow 渲染 PNG），全程只使用本人数据
 

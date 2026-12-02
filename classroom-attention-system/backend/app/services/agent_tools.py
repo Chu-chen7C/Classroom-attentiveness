@@ -7,7 +7,7 @@
 """
 import json
 import logging
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any, Dict, List, Optional
 
 from app.config import Config
@@ -1058,6 +1058,211 @@ def _tool_data_availability(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[s
     )
 
 
+def _resolve_schedule(ctx: Dict[str, Any], args: Dict[str, Any]):
+    """校验课程归属，返回 (schedule_row, error)。"""
+    schedule_id = _as_int(args.get('schedule_id'))
+    if schedule_id is None:
+        return None, _fail('缺少 schedule_id', '请先提供课表课程 ID')
+    row = execute_one(
+        """SELECT s.id, s.classroom_id, s.course_name, s.weekday,
+                  s.section_start, s.section_end, c.name AS classroom_name
+           FROM ClassSchedules s JOIN Classrooms c ON c.id = s.classroom_id
+           WHERE s.id = ? AND c.teacher_id = ?""",
+        (int(schedule_id), int(ctx['teacher_id'])),
+    )
+    if not row:
+        return None, _fail('课程不存在或无权访问', '只能查询本人班级的课表课程')
+    return row, None
+
+
+def _schedule_day(schedule: Dict[str, Any], args: Dict[str, Any]):
+    raw = str(args.get('date') or '').strip()
+    if raw:
+        try:
+            return datetime.strptime(raw[:10], '%Y-%m-%d').date(), None
+        except ValueError:
+            return None, _fail('date 格式应为 YYYY-MM-DD', '例如 2026-05-25')
+    today = date.today()
+    return today + timedelta(days=int(schedule['weekday']) - today.isoweekday()), None
+
+
+def _schedule_window(schedule: Dict[str, Any], day):
+    start_t = SECTION_TIMES.get(int(schedule['section_start']), (time(8, 0), None))[0]
+    end_t = SECTION_TIMES.get(int(schedule['section_end']), (None, time(8, 45)))[1]
+    start_local = datetime.combine(day, start_t)
+    end_local = datetime.combine(day, end_t)
+    offset = datetime.now() - datetime.utcnow()
+    return start_local, end_local, start_local - offset, end_local - offset
+
+
+def _tool_course_quality(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[str, Any]:
+    """某节课的数据质量：识别覆盖率、置信度、低覆盖学生与区域差异。"""
+    schedule, error = _resolve_schedule(ctx, args)
+    if error:
+        return error
+    day, date_error = _schedule_day(schedule, args)
+    if date_error:
+        return date_error
+    start_local, end_local, utc_start, utc_end = _schedule_window(schedule, day)
+    total_minutes = max(1, int((end_local - start_local).total_seconds() // 60) + 1)
+    classroom_id = int(schedule['classroom_id'])
+
+    frame_row = execute_one(
+        """SELECT COUNT(*) AS frames,
+                  SUM(CASE WHEN student_id IS NOT NULL THEN 1 ELSE 0 END) AS identified,
+                  AVG(CAST(confidence AS FLOAT)) AS avg_confidence
+           FROM BehaviorDetail
+           WHERE classroom_id = ? AND recorded_at >= ? AND recorded_at <= ?""",
+        (classroom_id, utc_start, utc_end),
+    ) or {}
+    frames = int(frame_row.get('frames') or 0)
+    identified = int(frame_row.get('identified') or 0)
+    coverage = round(identified / frames, 3) if frames else 0.0
+    confidence = round(float(frame_row['avg_confidence']), 3) if frame_row.get('avg_confidence') is not None else None
+
+    if frames == 0:
+        return _fail(
+            f'{day} 这节课没有采集数据',
+            '可先用 date 参数指定有数据的日期，或先开启课堂监控',
+        )
+
+    student_rows = execute_query(
+        """SELECT s.real_name,
+                  COUNT(DISTINCT DATEADD(minute, DATEDIFF(minute, 0, b.recorded_at), 0)) AS minutes
+           FROM Students s
+           LEFT JOIN BehaviorDetail b
+                  ON b.student_id = s.id AND b.classroom_id = ?
+                 AND b.recorded_at >= ? AND b.recorded_at <= ?
+           WHERE s.classroom_id = ?
+           GROUP BY s.real_name""",
+        (classroom_id, utc_start, utc_end, classroom_id),
+    ) or []
+    low_coverage = [
+        row['real_name'] for row in student_rows
+        if int(row['minutes'] or 0) < total_minutes * 0.5
+    ]
+
+    region_rows = execute_query(
+        """WITH frames AS (
+               SELECT attention_score, face_y, NTILE(3) OVER (ORDER BY face_y) AS band
+               FROM BehaviorDetail
+               WHERE classroom_id = ? AND recorded_at >= ? AND recorded_at <= ?
+                 AND student_id IS NOT NULL AND face_y IS NOT NULL
+           )
+           SELECT band, AVG(CAST(attention_score AS FLOAT)) AS avg_score
+           FROM frames GROUP BY band ORDER BY band""",
+        (classroom_id, utc_start, utc_end),
+    ) or []
+    scores = [float(row['avg_score']) for row in region_rows if row['avg_score'] is not None]
+    region_gap = round(max(scores) - min(scores), 2) if len(scores) >= 2 else None
+
+    notes = []
+    if coverage < 0.6:
+        notes.append(f'识别覆盖率仅 {round(coverage * 100)}%，结论需谨慎')
+    if low_coverage:
+        notes.append(f'{len(low_coverage)} 名学生覆盖不足 50%')
+    if confidence is not None and confidence < 0.8:
+        notes.append(f'平均置信度 {round(confidence * 100)}% 偏低')
+    if region_gap is not None and region_gap >= 0.8:
+        notes.append(f'画面上下区域平均专注度差 {region_gap} 分，可能存在视角差异')
+
+    summary = (
+        f"{schedule['course_name']}（{day}）识别覆盖率 {round(coverage * 100)}%，"
+        f"已采集 {len(student_rows) - len(low_coverage)}/{len(student_rows)} 名学生"
+        + (f"；{'；'.join(notes)}" if notes else '')
+    )
+    return _ok(
+        summary,
+        {
+            'scheduleId': int(schedule['id']),
+            'courseName': schedule['course_name'],
+            'date': day.isoformat(),
+            'frames': frames,
+            'identifiedFrames': identified,
+            'coverageRate': coverage,
+            'avgConfidence': confidence,
+            'studentCount': len(student_rows),
+            'lowCoverageStudents': low_coverage[:8],
+            'regionGap': region_gap,
+            'notes': notes,
+        },
+        [f'数据源 BehaviorDetail，窗口 {start_local:%H:%M}-{end_local:%H:%M}（本地时间）'],
+    )
+
+
+def _tool_course_report(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[str, Any]:
+    """某节课的班级报告摘要：平均分、高/中/低占比、突出学生、互动量。"""
+    schedule, error = _resolve_schedule(ctx, args)
+    if error:
+        return error
+    day, date_error = _schedule_day(schedule, args)
+    if date_error:
+        return date_error
+    start_local, end_local, utc_start, utc_end = _schedule_window(schedule, day)
+    classroom_id = int(schedule['classroom_id'])
+
+    rows = execute_query(
+        """SELECT s.real_name, COUNT(*) AS samples,
+                  AVG(b.attention_score) AS avg_score,
+                  SUM(CASE WHEN b.attention_level = 'high' THEN 1 ELSE 0 END) AS high_count,
+                  SUM(CASE WHEN b.attention_level = 'medium' THEN 1 ELSE 0 END) AS medium_count,
+                  SUM(CASE WHEN b.attention_level = 'low' THEN 1 ELSE 0 END) AS low_count
+           FROM BehaviorDetail b
+           JOIN Students s ON s.id = b.student_id
+           WHERE b.classroom_id = ? AND b.recorded_at >= ? AND b.recorded_at <= ?
+           GROUP BY s.real_name""",
+        (classroom_id, utc_start, utc_end),
+    ) or []
+    if not rows:
+        return _fail(f'{day} 这节课没有采集到学生数据', '可用 date 指定其他日期，或先开启监控')
+
+    total = sum(int(row['samples'] or 0) for row in rows)
+    weighted = sum(float(row['avg_score'] or 0) * int(row['samples'] or 0) for row in rows)
+    avg_score = round(weighted / total, 2) if total else None
+    high = sum(int(row['high_count'] or 0) for row in rows)
+    medium = sum(int(row['medium_count'] or 0) for row in rows)
+    low = sum(int(row['low_count'] or 0) for row in rows)
+    level_total = high + medium + low
+
+    ordered = sorted(rows, key=lambda row: float(row['avg_score'] or 0), reverse=True)
+    top = [{'name': row['real_name'], 'avgScore': round(float(row['avg_score']), 2)}
+           for row in ordered[:3]]
+    bottom = [{'name': row['real_name'], 'avgScore': round(float(row['avg_score']), 2)}
+              for row in ordered[-3:][::-1]]
+    interaction_row = execute_one(
+        """SELECT COUNT(r.id) AS answered
+           FROM ClassInteractions i
+           LEFT JOIN InteractionResponses r ON r.interaction_id = i.id
+           WHERE i.teacher_id = ? AND i.schedule_id = ? AND i.interaction_date = ?""",
+        (int(ctx['teacher_id']), int(schedule['id']), day),
+    ) or {}
+
+    summary = (
+        f"{schedule['course_name']}（{day}）班级平均 {avg_score} 分，"
+        f"采集 {len(rows)} 人；高专注 {round(high * 100 / level_total, 1) if level_total else 0}%，"
+        f"互动 {int(interaction_row.get('answered') or 0)} 次"
+    )
+    return _ok(
+        summary,
+        {
+            'scheduleId': int(schedule['id']),
+            'courseName': schedule['course_name'],
+            'classroomName': schedule['classroom_name'],
+            'date': day.isoformat(),
+            'students': len(rows),
+            'samples': total,
+            'avgScore': avg_score,
+            'highRate': round(high * 100.0 / level_total, 1) if level_total else 0.0,
+            'mediumRate': round(medium * 100.0 / level_total, 1) if level_total else 0.0,
+            'lowRate': round(low * 100.0 / level_total, 1) if level_total else 0.0,
+            'topStudents': top,
+            'lowStudents': bottom,
+            'interactions': int(interaction_row.get('answered') or 0),
+        },
+        [f'数据源 BehaviorDetail，窗口 {start_local:%H:%M}-{end_local:%H:%M}（本地时间）'],
+    )
+
+
 TOOL_SCHEMAS: List[Dict[str, Any]] = [    {
         'type': 'function',
         'function': {
@@ -1255,6 +1460,36 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [    {
             },
         },
     },
+    {
+        'type': 'function',
+        'function': {
+            'name': 'course_quality',
+            'description': '查询某节课的数据质量（识别覆盖率、平均置信度、覆盖不足学生、画面区域差异），回答「数据可信吗/识别率怎么样」时调用；date 可选，默认本周对应星期。',
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'schedule_id': {'type': 'integer', 'description': '课表课程 ID'},
+                    'date': {'type': 'string', 'description': '日期 YYYY-MM-DD，可选'},
+                },
+                'required': ['schedule_id'],
+            },
+        },
+    },
+    {
+        'type': 'function',
+        'function': {
+            'name': 'course_report',
+            'description': '生成某节课的班级报告摘要（平均分、高中低占比、突出学生、需关注学生、互动量），回答「这节课上得怎么样」时调用；date 可选。',
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'schedule_id': {'type': 'integer', 'description': '课表课程 ID'},
+                    'date': {'type': 'string', 'description': '日期 YYYY-MM-DD，可选'},
+                },
+                'required': ['schedule_id'],
+            },
+        },
+    },
 ]
 
 TOOL_HANDLERS = {
@@ -1271,6 +1506,8 @@ TOOL_HANDLERS = {
     'schedule_overview': _tool_schedule_overview,
     'student_interactions': _tool_student_interactions,
     'data_availability': _tool_data_availability,
+    'course_quality': _tool_course_quality,
+    'course_report': _tool_course_report,
 }
 
 

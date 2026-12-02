@@ -81,6 +81,7 @@ def _system_prompt(classroom_id: Optional[int]) -> str:
         '   - 问「某个学生这周怎么样」时调用 student_weekly（传姓名或学号）；\n'
         '   - 问课表时调用 schedule_overview；问数据范围/最近有没有数据时调用 data_availability；\n'
         '   - 问学生课堂互动表现时调用 student_interactions；\n'
+        '   - 问某节课数据可信度/识别率时调用 course_quality；问某节课班级表现/报告时调用 course_report；\n'
         '   - 需要定位具体学生时再结合 class_rankings 与 student_detail；\n'
         '   - 分析时给出数据依据：时间范围、样本量、环比变化、低专注时段。\n'
         '7. 只有教师明确要求“生成建议/保存建议/给个干预方案”时，才调用 create_intervention。\n'
