@@ -24,9 +24,12 @@ BEGIN
         username NVARCHAR(50) NOT NULL UNIQUE,
         password_hash NVARCHAR(255) NOT NULL,
         real_name NVARCHAR(50) NOT NULL,
-        role NVARCHAR(20) NOT NULL CHECK (role IN ('teacher', 'student')),
+        role NVARCHAR(20) NOT NULL CHECK (role IN ('admin', 'teacher', 'student')),
         email NVARCHAR(100),
         phone NVARCHAR(20),
+        employee_number NVARCHAR(50),
+        position NVARCHAR(50),
+        age INT,
         teacher_id NVARCHAR(50),
         student_id NVARCHAR(50),
         avatar_url NVARCHAR(500),
@@ -530,7 +533,7 @@ GO
 IF NOT EXISTS (SELECT * FROM Users WHERE username = 'admin')
 BEGIN
     INSERT INTO Users (username, password_hash, real_name, role, email)
-    VALUES ('admin', '8d969eef6ecad3c29a3a629280e686cf0c3f5d5a86aff3ca12020c923adc6c92', '管理员', 'teacher', 'admin@classroom.edu');
+    VALUES ('admin', '8d969eef6ecad3c29a3a629280e686cf0c3f5d5a86aff3ca12020c923adc6c92', '系统管理员', 'admin', 'admin@classroom.edu');
 END
 GO
 

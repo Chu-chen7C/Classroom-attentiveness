@@ -1,4 +1,4 @@
-﻿import { useState } from 'react';
+import { useState } from 'react';
 import { Form, Input, Tabs, Modal, Checkbox, message } from 'antd';
 // import type { User } from '../types';
 import { login as loginApi } from '../services/auth';
@@ -10,9 +10,14 @@ interface LoginProps {
 }
 
 const Login = ({ onLogin }: LoginProps) => {
-  const [activeTab, setActiveTab] = useState<'teacher' | 'student'>('teacher');
+  const [activeTab, setActiveTab] = useState<'teacher' | 'student' | 'admin'>('teacher');
   const [loading, setLoading] = useState(false);
   const [forgotOpen, setForgotOpen] = useState(false);
+  const roleLabels: Record<string, string> = { teacher: '教师', student: '学生', admin: '系统管理员' };
+  const accountLabel = activeTab === 'teacher' ? '教师工号' : activeTab === 'student' ? '学号' : '管理员账号';
+  const accountPlaceholder = activeTab === 'teacher'
+    ? '请输入教师工号'
+    : activeTab === 'student' ? '请输入学号' : '请输入管理员账号';
 
   const handleLogin = async (values: { username: string; password: string; remember?: boolean }) => {
     setLoading(true);
@@ -20,7 +25,7 @@ const Login = ({ onLogin }: LoginProps) => {
       const res = await loginApi(values.username, values.password, Boolean(values.remember));
       if (res.user.role !== activeTab) {
         message.error(
-          `该账号是${res.user.role === 'teacher' ? '教师' : '学生'}账号，请切换对应标签登录`,
+          `该账号是${roleLabels[res.user.role] || '未知'}账号，请切换对应标签登录`,
         );
         setLoading(false);
         return;
@@ -79,12 +84,13 @@ const Login = ({ onLogin }: LoginProps) => {
           <div className="login-tabs-container">
             <Tabs
               activeKey={activeTab}
-              onChange={(key) => setActiveTab(key as 'teacher' | 'student')}
+              onChange={(key) => setActiveTab(key as 'teacher' | 'student' | 'admin')}
               centered
               className="login-tabs"
               items={[
                 { key: 'teacher', label: '教师登录' },
                 { key: 'student', label: '学生登录' },
+                { key: 'admin', label: '系统管理员' },
               ]}
             />
           </div>
@@ -97,7 +103,7 @@ const Login = ({ onLogin }: LoginProps) => {
           >
             <div className="form-group">
               <label className="form-label">
-                {activeTab === 'teacher' ? '教师工号' : '学号'}
+                {accountLabel}
               </label>
               <div className="input-wrapper">
                 <span className="icon">
@@ -113,7 +119,7 @@ const Login = ({ onLogin }: LoginProps) => {
                 >
                   <Input
                     className="form-input"
-                    placeholder={activeTab === 'teacher' ? '请输入教师工号' : '请输入学号'}
+                    placeholder={accountPlaceholder}
                   />
                 </Form.Item>
               </div>

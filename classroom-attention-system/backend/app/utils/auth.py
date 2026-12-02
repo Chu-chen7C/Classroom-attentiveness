@@ -127,3 +127,21 @@ def teacher_required(f):
         g.current_user = decoded
         return f(*args, **kwargs)
     return decorated
+
+
+def admin_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        token = get_access_token_from_request()
+        if not token:
+            return jsonify({'error': '缺少认证Token', 'code': 401}), 401
+        decoded = decode_token(token)
+        if 'error' in decoded:
+            return jsonify(decoded), 401
+        if decoded.get('role') != 'admin':
+            return jsonify({'error': '需要系统管理员权限', 'code': 403}), 403
+        if not csrf_check():
+            return jsonify({'error': 'CSRF token missing or invalid', 'code': 403}), 403
+        g.current_user = decoded
+        return f(*args, **kwargs)
+    return decorated

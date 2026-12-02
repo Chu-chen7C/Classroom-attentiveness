@@ -24,6 +24,9 @@ const StudentDetail = lazy(() => import('./pages/teacher/StudentDetail'));
 const InteractionList = lazy(() => import('./pages/teacher/InteractionList'));
 const InteractionRun = lazy(() => import('./pages/teacher/InteractionRun'));
 const StudentPortal = lazy(() => import('./pages/student/StudentPortal'));
+const AdminLayout = lazy(() => import('./layouts/AdminLayout'));
+const AdminTeachers = lazy(() => import('./pages/admin/AdminTeachers'));
+const AdminClasses = lazy(() => import('./pages/admin/AdminClasses'));
 
 const RouteFallback = () => (
   <div style={{ padding: 48, textAlign: 'center' }}>
@@ -147,6 +150,18 @@ function App() {
         {user.role === 'student' && (
           <Route path="/" element={<StudentLayout user={user} onLogout={handleLogout} />}>
             <Route index element={<StudentPortal />} />
+          </Route>
+        )}
+
+        {/* 系统管理员路由 */}
+        {user.role === 'admin' && (
+          <Route path="/" element={<Navigate to="/admin" replace />} />
+        )}
+        {user.role === 'admin' && (
+          <Route path="/admin" element={<AdminLayout user={user} onLogout={handleLogout} />}>
+            <Route index element={<Navigate to="teachers" replace />} />
+            <Route path="teachers" element={<AdminTeachers />} />
+            <Route path="classes" element={<AdminClasses />} />
           </Route>
         )}
 

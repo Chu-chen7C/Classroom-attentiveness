@@ -7,7 +7,7 @@ export interface ApiResponse<T = any> {
 export interface User {
   id: string;
   username: string;
-  role: 'teacher' | 'student';
+  role: 'teacher' | 'student' | 'admin';
   real_name?: string;
   name?: string;
 }
