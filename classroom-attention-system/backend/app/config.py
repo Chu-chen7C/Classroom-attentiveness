@@ -69,6 +69,8 @@ class Config:
     COOKIE_SECURE = os.getenv('COOKIE_SECURE', 'false').lower() in ('1', 'true', 'yes')
     COOKIE_SAMESITE = os.getenv('COOKIE_SAMESITE', 'Lax')  # Lax|Strict|None
     COOKIE_DOMAIN = os.getenv('COOKIE_DOMAIN')  # optional
+    # 反向代理（Nginx/frp）场景信任 X-Forwarded-*；直连部署可设为 false
+    TRUST_PROXY_HEADERS = os.getenv('TRUST_PROXY_HEADERS', 'true').lower() in ('1', 'true', 'yes')
     COOKIE_PATH = os.getenv('COOKIE_PATH', '/')
 
     # Database settings

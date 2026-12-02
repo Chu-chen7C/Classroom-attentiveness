@@ -309,32 +309,16 @@ cd C:\classroom-attention-system\deploy
 > 每路 MJPEG 预览会占用 1 个 WSGI 线程，`WAITRESS_THREADS` 建议 ≥ 教室数 × 2 + 4（例如 4 个教室用 16）。
 > 查看当前在拉的流：`GET /api/face/monitoring/rtsp/workers`（教师仅返回自己班级）。
 
-### 13.3 方案 C（校内全栈 + frp）
+### 13.3 方案 C（校内全栈 + frp 云端入口）
 
-云端：
+完整步骤与配置见 [`frp/README.md`](frp/README.md)，包含：
 
-```ini
-# frps.ini
-[common]
-bind_port = 7000
-```
+- 云端轻量 2C2G：Nginx + frps + HTTPS + 前端静态文件
+- 校内 Windows 主机：后端服务 + SQL Server + frpc
+- `frps.toml` / `frpc.toml` / `nginx-classroom.conf` / `install-frpc-service.ps1`
+- 验证、排错、多老师并发与安全配置
 
-校内：
-
-```ini
-# frpc.ini
-[common]
-server_addr = your-cloud-ip
-server_port = 7000
-
-[web]
-type = tcp
-local_ip = 127.0.0.1
-local_port = 5000
-remote_port = 5000
-```
-
-云端 Nginx `proxy_pass http://127.0.0.1:5000;`，其余部署步骤同第 6~10 节（在校内机器执行）。
+> 该方案适合「学校有一台可长期开机的 Windows 主机」的场景，云端年费约 ¥68。
 
 ---
 

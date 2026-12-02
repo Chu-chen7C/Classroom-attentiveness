@@ -1,6 +1,7 @@
 from flask import Flask, request, jsonify, g
 from flask_cors import CORS
 from flask_socketio import SocketIO
+from werkzeug.middleware.proxy_fix import ProxyFix
 import os
 import traceback
 import logging
@@ -23,6 +24,11 @@ def create_app(config_name: str = 'development') -> Flask:
         validator()
 
     app.config.from_object(config_class)
+
+    # 反向代理（Nginx/frp）场景：信任 X-Forwarded-For/Proto/Host，
+    # 否则登录限流与审计日志会把所有用户都记录成本机 127.0.0.1
+    if app.config.get('TRUST_PROXY_HEADERS', True):
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
     cors_origins = app.config.get('CORS_ORIGINS', ['http://localhost:3000'])
     if isinstance(cors_origins, str):

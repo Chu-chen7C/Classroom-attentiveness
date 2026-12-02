@@ -1,0 +1,21 @@
+# frpc 配置（部署在校内常开 Windows 主机）
+# serverAddr 改成云服务器域名或公网 IP
+serverAddr = "your-domain.com"
+serverPort = 7000
+
+auth.method = "token"
+# 必须与云端 frps.toml 完全一致
+auth.token = "REPLACE_WITH_RANDOM_TOKEN"
+
+transport.tls.enable = true
+
+log.to = "console"
+log.level = "info"
+log.maxDays = 7
+
+[[proxies]]
+name = "classroom-api"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 5000
+remotePort = 7500

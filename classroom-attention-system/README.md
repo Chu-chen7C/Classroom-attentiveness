@@ -181,6 +181,7 @@ npm run dev
 - [`deploy/install-service.ps1`](deploy/install-service.ps1)：注册后端 Windows 服务
 - [`deploy/backup-task.ps1`](deploy/backup-task.ps1)：每日备份计划任务
 - [`deploy/CLOUD-SETUP-ALIYUN.md`](deploy/CLOUD-SETUP-ALIYUN.md)：云服务器采购/安全组/备案清单（含腾讯云对照）
+- [`deploy/frp/README.md`](deploy/frp/README.md)：校内主机 + ¥68 云端入口（frp）多老师部署方案
 
 ## 配置说明
 

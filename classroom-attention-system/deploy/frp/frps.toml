@@ -1,0 +1,19 @@
+# frps 配置（部署在云端 ¥68/年轻量服务器）
+# 修改 auth.token 为随机值（openssl rand -hex 32）
+bindPort = 7000
+
+# 只允许 frpc 把端口映射到云服务器本机回环，
+# 外网无法通过 7500 直接访问后端，只能走 Nginx
+proxyBindAddr = "127.0.0.1"
+
+# 只允许映射 7500 这一个端口
+allowPorts = [{ start = 7500, end = 7500 }]
+
+auth.method = "token"
+auth.token = "REPLACE_WITH_RANDOM_TOKEN"
+
+# 强制 frpc 使用 TLS 连接
+transport.tls.force = true
+
+log.to = "console"
+log.level = "info"
