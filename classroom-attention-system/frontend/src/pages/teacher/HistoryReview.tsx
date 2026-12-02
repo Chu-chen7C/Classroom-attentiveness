@@ -1,4 +1,4 @@
-﻿/* eslint-disable @typescript-eslint/no-explicit-any */
+/* eslint-disable @typescript-eslint/no-explicit-any */
 import React, { useState, useEffect, useMemo } from 'react';
 import {
   Card,
@@ -17,6 +17,7 @@ import {
   Spin,
   Empty,
   Segmented,
+  Switch,
   Typography,
   message,
 } from 'antd';
@@ -99,6 +100,8 @@ const HistoryReview = () => {
   const [selectedSession, setSelectedSession] = useState<SessionData | null>(null);
   const [viewMode, setViewMode] = useState<'overall' | 'student'>('overall');
   const [selectedStudent, setSelectedStudent] = useState<string>('');
+  const [days, setDays] = useState<number>(30);
+  const [onlyWithData, setOnlyWithData] = useState<boolean>(true);
 
   useEffect(() => {
     loadClasses();
@@ -108,7 +111,7 @@ const HistoryReview = () => {
     if (selectedClassId) {
       loadHistoryData();
     }
-  }, [selectedClassId]);
+  }, [selectedClassId, days, onlyWithData]);
 
   const loadClasses = async () => {
     try {
@@ -123,7 +126,11 @@ const HistoryReview = () => {
     if (!selectedClassId) return;
     setLoading(true);
     try {
-      const result = await getHistoryReview(Number(selectedClassId));
+      const result = await getHistoryReview(Number(selectedClassId), {
+        days,
+        limit: 30,
+        onlyWithData,
+      });
       const sessionList = result.sessions || [];
       setSessions(sessionList);
       setOverallStats(result.overallStats);
@@ -496,6 +503,20 @@ const HistoryReview = () => {
             onChange={setSelectedClassId}
             options={classes.map((c) => ({ value: c.id, label: c.name }))}
           />
+          <Select
+            value={days}
+            onChange={setDays}
+            style={{ width: 140 }}
+            options={[
+              { value: 7, label: '最近 7 天' },
+              { value: 30, label: '最近 30 天' },
+              { value: 90, label: '最近 90 天' },
+            ]}
+          />
+          <Space size={6}>
+            <Switch checked={onlyWithData} onChange={setOnlyWithData} />
+            <span>仅看有数据</span>
+          </Space>
           <Button type="primary" icon={<SearchOutlined />} onClick={loadHistoryData}>
             查询
           </Button>

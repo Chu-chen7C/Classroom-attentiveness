@@ -1,6 +1,6 @@
  
 import { useState, useEffect } from 'react';
-import { Row, Col, Card, Button, List, Space, Avatar, Badge, Empty, Spin, message, Alert } from 'antd';
+import { Row, Col, Card, Button, List, Space, Avatar, Badge, Empty, Spin, message, Alert, Select } from 'antd';
 import {
   PlayCircleOutlined,
   ArrowRightOutlined,
@@ -28,6 +28,8 @@ const Dashboard = () => {
   const navigate = useNavigate();
   const { scoreColor } = useAttentionScoring();
   const [currentClassroom, setCurrentClassroom] = useState<Classroom | null>(null);
+  const [classrooms, setClassrooms] = useState<Classroom[]>([]);
+  const [selectedClassroomId, setSelectedClassroomId] = useState<string>('');
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [rankLoading, setRankLoading] = useState(false);
@@ -47,45 +49,16 @@ const Dashboard = () => {
   useEffect(() => {
     let cancelled = false;
 
-    async function fetchDashboard() {
-      setLoading(true);
-      setLoadError(null);
+    async function fetchClassrooms() {
       try {
-        const classrooms = await getClassrooms();
+        const list = await getClassrooms();
         if (cancelled) return;
-        setClassroomCount(classrooms.length);
-
-        if (classrooms.length > 0) {
-          const latest = classrooms[0];
-          setCurrentClassroom({
-            ...latest,
-            teacherId: '',
-            teacherName: '',
-            startTime: latest.startTime || new Date().toLocaleString(),
-          });
-          setLoading(false);
-
-          setRankLoading(true);
-          void Promise.allSettled([
-            getHistoryReview(Number(latest.id), { days: 7 }),
-            getFocusStatDaily(Number(latest.id), 14),
-          ]).then(([historyResult, focusResult]) => {
-            if (cancelled) return;
-            if (historyResult.status === 'fulfilled') {
-              setOverallStats(historyResult.value.overallStats);
-              setTopStudents(historyResult.value.overallStats?.topStudents?.slice(0, 5) || []);
-            } else {
-              console.warn('[Dashboard] 无法获取排名数据', historyResult.reason);
-              setOverallStats(null);
-              setTopStudents([]);
-            }
-            if (focusResult.status === 'fulfilled') {
-              setFocusDailyRows(focusResult.value.records || []);
-            } else {
-              setFocusDailyRows([]);
-            }
-            setRankLoading(false);
-          });
+        setClassrooms(list);
+        setClassroomCount(list.length);
+        if (list.length > 0) {
+          const saved = localStorage.getItem('dashboardClassroomId') || '';
+          const preferred = list.find((c) => c.id === saved)?.id || list[0].id;
+          setSelectedClassroomId(preferred);
         } else {
           setCurrentClassroom(null);
           setOverallStats(null);
@@ -99,16 +72,58 @@ const Dashboard = () => {
         setLoadError('加载首页数据失败，请确认已登录且后端服务正常');
         message.error('加载首页概览失败');
         setLoading(false);
-        setRankLoading(false);
       }
     }
 
-    void fetchDashboard();
+    void fetchClassrooms();
 
     return () => {
       cancelled = true;
     };
   }, []);
+
+  useEffect(() => {
+    if (!selectedClassroomId) return;
+    const latest = classrooms.find((c) => c.id === selectedClassroomId);
+    if (!latest) return;
+    let cancelled = false;
+
+    setCurrentClassroom({
+      ...latest,
+      teacherId: '',
+      teacherName: '',
+      startTime: latest.startTime || new Date().toLocaleString(),
+    });
+    setLoading(false);
+    setLoadError(null);
+    setRankLoading(true);
+    localStorage.setItem('dashboardClassroomId', selectedClassroomId);
+
+    void Promise.allSettled([
+      getHistoryReview(Number(selectedClassroomId), { days: 7 }),
+      getFocusStatDaily(Number(selectedClassroomId), 14),
+    ]).then(([historyResult, focusResult]) => {
+      if (cancelled) return;
+      if (historyResult.status === 'fulfilled') {
+        setOverallStats(historyResult.value.overallStats);
+        setTopStudents(historyResult.value.overallStats?.topStudents?.slice(0, 5) || []);
+      } else {
+        console.warn('[Dashboard] 无法获取排名数据', historyResult.reason);
+        setOverallStats(null);
+        setTopStudents([]);
+      }
+      if (focusResult.status === 'fulfilled') {
+        setFocusDailyRows(focusResult.value.records || []);
+      } else {
+        setFocusDailyRows([]);
+      }
+      setRankLoading(false);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedClassroomId, classrooms]);
 
   const quickActions = [
     {
@@ -234,6 +249,15 @@ const Dashboard = () => {
               </Space>
             </Col>
             <Col>
+              {classrooms.length > 1 && (
+                <Select
+                  value={selectedClassroomId}
+                  onChange={setSelectedClassroomId}
+                  options={classrooms.map((item) => ({ value: item.id, label: item.name }))}
+                  style={{ width: 200, marginRight: 12 }}
+                  popupMatchSelectWidth={false}
+                />
+              )}
               <Button
                 type="primary"
                 size="large"

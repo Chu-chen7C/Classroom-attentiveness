@@ -164,6 +164,34 @@ def _validate(data: Any, teacher_id: int) -> Tuple[Optional[Dict[str, Any]], Opt
     }, None
 
 
+def _find_conflict(
+    teacher_id: int,
+    payload: Dict[str, Any],
+    exclude_id: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    """同一教师、同星期、节次与日期范围重叠的课程视为冲突。"""
+    sql = """SELECT TOP 1 id, course_name, weekday, section_start, section_end
+             FROM ClassSchedules
+             WHERE teacher_id = ?
+               AND weekday = ?
+               AND section_start <= ?
+               AND section_end >= ?
+               AND start_date <= COALESCE(?, '9999-12-31')
+               AND COALESCE(end_date, '9999-12-31') >= ?"""
+    params: List[Any] = [
+        teacher_id,
+        payload['weekday'],
+        payload['section_end'],
+        payload['section_start'],
+        payload['end_date'],
+        payload['start_date'],
+    ]
+    if exclude_id is not None:
+        sql += ' AND id <> ?'
+        params.append(exclude_id)
+    return execute_one(sql, tuple(params))
+
+
 @schedule_bp.route('', methods=['GET'])
 @teacher_required
 def list_schedules():
@@ -194,6 +222,18 @@ def create_schedule():
     payload, error = _validate(request.get_json(silent=True), teacher_id)
     if error:
         return jsonify({'error': error, 'code': 400}), 400
+
+    conflict = _find_conflict(teacher_id, payload)
+    if conflict:
+        weekday_labels = ['', '周一', '周二', '周三', '周四', '周五', '周六', '周日']
+        return jsonify({
+            'error': (
+                f"时间冲突：与「{conflict['course_name']}」"
+                f"（{weekday_labels[int(conflict['weekday'])]} 第 "
+                f"{conflict['section_start']}-{conflict['section_end']} 节）重叠"
+            ),
+            'code': 409,
+        }), 409
 
     schedule_id = execute_insert(
         """INSERT INTO ClassSchedules
@@ -230,6 +270,18 @@ def update_schedule(schedule_id: int):
     payload, error = _validate(request.get_json(silent=True), teacher_id)
     if error:
         return jsonify({'error': error, 'code': 400}), 400
+
+    conflict = _find_conflict(teacher_id, payload, exclude_id=schedule_id)
+    if conflict:
+        weekday_labels = ['', '周一', '周二', '周三', '周四', '周五', '周六', '周日']
+        return jsonify({
+            'error': (
+                f"时间冲突：与「{conflict['course_name']}」"
+                f"（{weekday_labels[int(conflict['weekday'])]} 第 "
+                f"{conflict['section_start']}-{conflict['section_end']} 节）重叠"
+            ),
+            'code': 409,
+        }), 409
 
     execute_update(
         """UPDATE ClassSchedules

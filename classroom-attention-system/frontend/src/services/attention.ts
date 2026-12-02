@@ -256,14 +256,20 @@ export async function getRealtimeAttentionTrend(
 
 export async function getHistoryReview(
   classroomId: number,
-  options?: { days?: number }
+  options?: { days?: number; limit?: number; onlyWithData?: boolean }
 ): Promise<{
     sessions: SessionData[]
     totalSessions: number
     overallStats: OverallStats
 }> {
-  const params = options?.days ? `?days=${options.days}` : '';
-  return api.get(`/attention/review/${classroomId}${params}`);
+  const params = new URLSearchParams();
+  if (options?.days) params.set('days', String(options.days));
+  if (options?.limit) params.set('limit', String(options.limit));
+  if (options?.onlyWithData !== undefined) {
+    params.set('onlyWithData', options.onlyWithData ? 'true' : 'false');
+  }
+  const query = params.toString();
+  return api.get(`/attention/review/${classroomId}${query ? `?${query}` : ''}`);
 }
 
 export interface AttentionAlert {
