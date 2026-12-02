@@ -129,6 +129,39 @@ export const grantMyConsent = () =>
 export const changeMyPassword = (oldPassword: string, newPassword: string) =>
   api.post<{ message: string }>('/student-portal/password', { oldPassword, newPassword });
 
+export interface WeeklyReportSummary {
+  weekStart: string;
+  weekEnd: string;
+  label: string;
+  focusMinutes: number;
+  avgScore: number | null;
+  interactions: number;
+  accuracy: number;
+  hasData: boolean;
+}
+
+export interface WeeklyReportDetail {
+  weekStart: string;
+  weekEnd: string;
+  label: string;
+  stats: {
+    focusMinutes: number;
+    avgScore: number | null;
+    interactions: number;
+    accuracy: number;
+  };
+  daily: { date: string; label: string; weekday: string; minutes: number; avgScore: number | null }[];
+  previous: { focusMinutes: number };
+  deltaMinutes: number;
+  suggestion: string;
+}
+
+export const getMyWeeklyReports = (weeks = 8) =>
+  api.get<WeeklyReportSummary[]>(`/student-portal/weekly-reports?weeks=${weeks}`);
+
+export const getMyWeeklyReportDetail = (weekStart: string) =>
+  api.get<WeeklyReportDetail>(`/student-portal/weekly-reports/${encodeURIComponent(weekStart)}`);
+
 export interface WeeklyShare {
   token: string;
   path: string;

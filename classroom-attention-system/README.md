@@ -272,6 +272,8 @@ python scripts/download_models.py --yolo11 # 可选：预下载 YOLO11n 到 mode
 - `GET /api/student-portal/sessions/:sessionId` - 单节课本人曲线、状态构成、班级均值与互动
 - `GET /api/student-portal/growth` - 近 N 周专注时长、互动与正确率趋势
 - `GET /api/student-portal/interactions` - 本人互动记录与累计互动分
+- `GET /api/student-portal/weekly-reports?weeks=8` - 最近 8 周周报摘要（专注分钟/平均分/互动/正确率）
+- `GET /api/student-portal/weekly-reports/:weekStart` - 某一周详情（7 天明细、环比与建议）
 - `POST /api/student-portal/weekly-card/share` - 创建 7 天有效的周报分享链接
 - `DELETE /api/student-portal/weekly-card/share/:token` - 停止分享
 - `GET /api/public/weekly-report/:token` - 公开只读周报（姓名脱敏、不含学号与明细，无需登录）
@@ -305,7 +307,7 @@ python scripts/download_models.py --yolo11 # 可选：预下载 YOLO11n 到 mode
 
 1. **今日** - 今日专注分钟、互动次数、连续记录天数；最近一节课的专注曲线、识别覆盖率与一条小建议；下一节课提醒
 2. **我的课堂** - 本人课堂记录列表，点开可看该节课的专注曲线、状态构成、班级均值对比与课堂互动
-3. **成长** - 近 12 周专注时长趋势、本周与上周对比、连续记录；可一键生成「我的课堂周报」图片（PNG，可保存分享）；也可生成 **7 天有效的分享链接**（含二维码、分享文案与访问次数，公开页仅展示脱敏后的聚合数据，可随时停止分享）
+3. **成长** - 近 12 周专注时长趋势、本周与上周对比、连续记录；可一键生成「我的课堂周报」图片（PNG，可保存分享）；也可生成 **7 天有效的分享链接**（含二维码、分享文案与访问次数，公开页仅展示脱敏后的聚合数据，可随时停止分享）；「历史周报」可回看最近 8 周并查看单周详情
 4. **互动** - 累计互动分、答题数、正确率与最近互动记录
 5. **我的** - 个人信息、数据与隐私说明（不存原图、同学不可见）、班级均值对比开关
 

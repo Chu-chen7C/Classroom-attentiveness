@@ -190,6 +190,28 @@ def weekly_card():
     )
 
 
+@student_portal_bp.route('/weekly-reports', methods=['GET'])
+@token_required
+def weekly_reports():
+    student, error = _require_student()
+    if error:
+        return error
+    weeks = request.args.get('weeks', 8, type=int)
+    return jsonify(portal.weekly_reports(student, weeks or 8))
+
+
+@student_portal_bp.route('/weekly-reports/<week_start>', methods=['GET'])
+@token_required
+def weekly_report_detail(week_start: str):
+    student, error = _require_student()
+    if error:
+        return error
+    detail = portal.weekly_report_detail(student, week_start)
+    if not detail:
+        return jsonify({'error': '周报不存在或日期格式错误', 'code': 404}), 404
+    return jsonify(detail)
+
+
 @student_portal_bp.route('/weekly-card/share', methods=['POST'])
 @token_required
 def create_weekly_share():

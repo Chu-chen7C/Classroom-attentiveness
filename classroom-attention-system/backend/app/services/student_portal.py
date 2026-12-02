@@ -292,6 +292,184 @@ def daily_focus(student: Dict[str, Any], days: int = 7) -> List[Dict[str, Any]]:
     return result
 
 
+def _week_start(day: date) -> date:
+    return day - timedelta(days=day.weekday())
+
+
+def weekly_reports(student: Dict[str, Any], weeks: int = 8) -> List[Dict[str, Any]]:
+    """最近 N 周的周报摘要（按周一分周）。"""
+    weeks = max(1, min(int(weeks), 26))
+    today = date.today()
+    current_monday = _week_start(today)
+    first_monday = current_monday - timedelta(days=7 * (weeks - 1))
+    start_local = datetime.combine(first_monday, time.min)
+    end_local = datetime.combine(current_monday + timedelta(days=7), time.min)
+    offset = _utc_offset()
+    student_id = int(student['id'])
+
+    daily_rows = execute_query(
+        """SELECT CAST(DATEADD(minute, 480, recorded_at) AS DATE) AS day,
+                  COUNT(DISTINCT DATEADD(minute, DATEDIFF(minute, 0, recorded_at), 0)) AS minutes,
+                  AVG(attention_score) AS avg_score
+           FROM BehaviorDetail
+           WHERE student_id = ? AND recorded_at >= ? AND recorded_at < ?
+           GROUP BY CAST(DATEADD(minute, 480, recorded_at) AS DATE)""",
+        (student_id, start_local - offset, end_local - offset),
+    ) or []
+    interaction_rows = execute_query(
+        """SELECT r.responded_at, r.is_correct
+           FROM InteractionResponses r
+           JOIN InteractionQuestions q ON q.id = r.question_id
+           WHERE r.student_id = ? AND q.question_type <> 'poll'
+             AND r.responded_at >= ? AND r.responded_at < ?""",
+        (student_id, start_local, end_local),
+    ) or []
+
+    buckets: Dict[date, Dict[str, float]] = {}
+    for row in daily_rows:
+        day = row['day']
+        if isinstance(day, datetime):
+            day = day.date()
+        key = _week_start(day)
+        bucket = buckets.setdefault(key, {'minutes': 0, 'score_sum': 0.0, 'score_weight': 0})
+        minutes = int(row['minutes'] or 0)
+        bucket['minutes'] += minutes
+        if row['avg_score'] is not None and minutes > 0:
+            bucket['score_sum'] += float(row['avg_score']) * minutes
+            bucket['score_weight'] += minutes
+    for row in interaction_rows:
+        responded = row['responded_at']
+        if not responded:
+            continue
+        key = _week_start(responded.date())
+        bucket = buckets.setdefault(key, {'minutes': 0, 'score_sum': 0.0, 'score_weight': 0})
+        bucket['interactions'] = bucket.get('interactions', 0) + 1
+        if row['is_correct']:
+            bucket['correct'] = bucket.get('correct', 0) + 1
+
+    result: List[Dict[str, Any]] = []
+    for index in range(weeks):
+        week_start = first_monday + timedelta(days=7 * index)
+        bucket = buckets.get(week_start, {})
+        minutes = int(bucket.get('minutes') or 0)
+        weight = int(bucket.get('score_weight') or 0)
+        avg_score = round(bucket['score_sum'] / weight, 2) if weight else None
+        interactions = int(bucket.get('interactions') or 0)
+        correct = int(bucket.get('correct') or 0)
+        result.append({
+            'weekStart': week_start.isoformat(),
+            'weekEnd': (week_start + timedelta(days=6)).isoformat(),
+            'label': '本周' if week_start == current_monday else f"{week_start.strftime('%m-%d')} 起",
+            'focusMinutes': minutes,
+            'avgScore': avg_score,
+            'interactions': interactions,
+            'accuracy': round(correct * 100.0 / interactions, 1) if interactions else 0.0,
+            'hasData': minutes > 0 or interactions > 0,
+        })
+    result.reverse()
+    return result
+
+
+def weekly_report_detail(student: Dict[str, Any], week_start_text: str) -> Optional[Dict[str, Any]]:
+    """某一周的周报详情（7 天明细 + 环比）。"""
+    try:
+        parsed = datetime.strptime(str(week_start_text)[:10], '%Y-%m-%d').date()
+    except ValueError:
+        return None
+    week_start = _week_start(parsed)
+    week_end = week_start + timedelta(days=7)
+    start_local = datetime.combine(week_start, time.min)
+    end_local = datetime.combine(week_end, time.min)
+    offset = _utc_offset()
+    student_id = int(student['id'])
+
+    rows = execute_query(
+        """SELECT CAST(DATEADD(minute, 480, recorded_at) AS DATE) AS day,
+                  COUNT(DISTINCT DATEADD(minute, DATEDIFF(minute, 0, recorded_at), 0)) AS minutes,
+                  AVG(attention_score) AS avg_score
+           FROM BehaviorDetail
+           WHERE student_id = ? AND recorded_at >= ? AND recorded_at < ?
+           GROUP BY CAST(DATEADD(minute, 480, recorded_at) AS DATE)""",
+        (student_id, start_local - offset, end_local - offset),
+    ) or []
+    day_map: Dict[date, Dict[str, Any]] = {}
+    for row in rows:
+        day = row['day']
+        if isinstance(day, datetime):
+            day = day.date()
+        day_map[day] = {
+            'minutes': int(row['minutes'] or 0),
+            'avgScore': round(float(row['avg_score']), 2) if row['avg_score'] is not None else None,
+        }
+
+    weekday_labels = ['一', '二', '三', '四', '五', '六', '日']
+    daily = []
+    for index in range(7):
+        day = week_start + timedelta(days=index)
+        entry = day_map.get(day, {})
+        daily.append({
+            'date': day.isoformat(),
+            'label': day.strftime('%m-%d'),
+            'weekday': weekday_labels[day.weekday()],
+            'minutes': int(entry.get('minutes') or 0),
+            'avgScore': entry.get('avgScore'),
+        })
+
+    interaction_row = execute_one(
+        """SELECT COUNT(*) AS answered,
+                  SUM(CASE WHEN r.is_correct = 1 THEN 1 ELSE 0 END) AS correct
+           FROM InteractionResponses r
+           JOIN InteractionQuestions q ON q.id = r.question_id
+           WHERE r.student_id = ? AND q.question_type <> 'poll'
+             AND r.responded_at >= ? AND r.responded_at < ?""",
+        (student_id, start_local, end_local),
+    ) or {}
+    answered = int(interaction_row.get('answered') or 0)
+    correct = int(interaction_row.get('correct') or 0)
+
+    total_minutes = sum(item['minutes'] for item in daily)
+    weighted = [item for item in daily if item['avgScore'] is not None and item['minutes'] > 0]
+    avg_score = (
+        round(sum(item['avgScore'] * item['minutes'] for item in weighted) /
+              sum(item['minutes'] for item in weighted), 2)
+        if weighted else None
+    )
+
+    previous_row = execute_one(
+        """SELECT COUNT(DISTINCT DATEADD(minute, DATEDIFF(minute, 0, recorded_at), 0)) AS minutes
+           FROM BehaviorDetail
+           WHERE student_id = ? AND recorded_at >= ? AND recorded_at < ?""",
+        (student_id, start_local - timedelta(days=7) - offset, start_local - offset),
+    ) or {}
+    previous_minutes = int(previous_row.get('minutes') or 0)
+    delta = total_minutes - previous_minutes
+
+    if total_minutes <= 0:
+        suggestion = '这一周没有识别到你的课堂数据。'
+    elif delta > 0:
+        suggestion = f'这一周比上一周多专注了 {delta} 分钟，保持这个节奏。'
+    elif delta < 0:
+        suggestion = f'这一周专注时长比上一周少了 {abs(delta)} 分钟，可以课前活动一下。'
+    else:
+        suggestion = '这一周与上一周专注时长基本持平。'
+
+    return {
+        'weekStart': week_start.isoformat(),
+        'weekEnd': (week_end - timedelta(days=1)).isoformat(),
+        'label': '本周' if week_start == _week_start(date.today()) else f"{week_start.strftime('%m-%d')} 起",
+        'stats': {
+            'focusMinutes': total_minutes,
+            'avgScore': avg_score,
+            'interactions': answered,
+            'accuracy': round(correct * 100.0 / answered, 1) if answered else 0.0,
+        },
+        'daily': daily,
+        'previous': {'focusMinutes': previous_minutes},
+        'deltaMinutes': delta,
+        'suggestion': suggestion,
+    }
+
+
 def weekly_growth(student: Dict[str, Any], weeks: int = 6) -> Dict[str, Any]:
     weeks = max(1, min(int(weeks), 12))
     offset = _utc_offset()

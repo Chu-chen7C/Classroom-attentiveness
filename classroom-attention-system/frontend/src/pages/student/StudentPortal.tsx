@@ -53,11 +53,15 @@ import {
   getMyOverview,
   getMySessionDetail,
   getMySessions,
+  getMyWeeklyReports,
+  getMyWeeklyReportDetail,
   grantMyConsent,
   createWeeklyShare,
   revokeWeeklyShare,
   getWeeklyShareStatus,
   type WeeklyShare,
+  type WeeklyReportSummary,
+  type WeeklyReportDetail,
   type StudentGrowth,
   type StudentInteractionSummary,
   type StudentOverview,
@@ -117,6 +121,11 @@ const StudentPortal = () => {
   const [shareLoading, setShareLoading] = useState(false);
   const [shareInfo, setShareInfo] = useState<WeeklyShare | null>(null);
   const [shareViews, setShareViews] = useState(0);
+  const [weeklyReports, setWeeklyReports] = useState<WeeklyReportSummary[] | null>(null);
+  const [weeklyLoading, setWeeklyLoading] = useState(false);
+  const [weeklyDetailOpen, setWeeklyDetailOpen] = useState(false);
+  const [weeklyDetailLoading, setWeeklyDetailLoading] = useState(false);
+  const [weeklyDetail, setWeeklyDetail] = useState<WeeklyReportDetail | null>(null);
   const shareUrl = shareInfo ? `${window.location.origin}${shareInfo.path}` : '';
   const [compareWithClass, setCompareWithClass] = useState(
     () => localStorage.getItem('studentCompareClass') !== 'off',
@@ -212,6 +221,31 @@ const StudentPortal = () => {
       message.error(err?.error || '操作失败');
     } finally {
       setConsentLoading(false);
+    }
+  };
+
+  const loadWeeklyReports = useCallback(async () => {
+    setWeeklyLoading(true);
+    try {
+      setWeeklyReports(await getMyWeeklyReports(8));
+    } catch (err: any) {
+      message.error(err?.error || '加载历史周报失败');
+    } finally {
+      setWeeklyLoading(false);
+    }
+  }, []);
+
+  const openWeeklyDetail = async (weekStart: string) => {
+    setWeeklyDetailOpen(true);
+    setWeeklyDetailLoading(true);
+    setWeeklyDetail(null);
+    try {
+      setWeeklyDetail(await getMyWeeklyReportDetail(weekStart));
+    } catch (err: any) {
+      message.error(err?.error || '加载周报详情失败');
+      setWeeklyDetailOpen(false);
+    } finally {
+      setWeeklyDetailLoading(false);
     }
   };
 
@@ -577,6 +611,54 @@ const StudentPortal = () => {
             message="怎么看这份成长数据"
             description="专注时长来自课堂采集，识别不到你的时段不会计入。看趋势比看单次分数更有意义。"
           />
+          <Card
+            title="历史周报"
+            extra={
+              <Button size="small" loading={weeklyLoading} onClick={() => void loadWeeklyReports()}>
+                刷新
+              </Button>
+            }
+          >
+            <Spin spinning={weeklyLoading}>
+              {(weeklyReports ?? []).length === 0 ? (
+                <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="还没有历史周报" />
+              ) : (
+                <List
+                  dataSource={weeklyReports ?? []}
+                  renderItem={(item) => (
+                    <List.Item
+                      actions={[
+                        <Button
+                          key="view"
+                          size="small"
+                          onClick={() => void openWeeklyDetail(item.weekStart)}
+                        >
+                          查看
+                        </Button>,
+                      ]}
+                    >
+                      <List.Item.Meta
+                        title={
+                          <Space>
+                            <Text strong>{item.label}</Text>
+                            <Tag color={item.focusMinutes > 0 ? 'green' : 'default'}>
+                              {item.focusMinutes} 分钟
+                            </Tag>
+                          </Space>
+                        }
+                        description={
+                          <Text type="secondary" style={{ fontSize: 12 }}>
+                            {item.weekStart} ~ {item.weekEnd} · 平均 {item.avgScore ?? '—'} 分 · 互动{' '}
+                            {item.interactions} 次
+                          </Text>
+                        }
+                      />
+                    </List.Item>
+                  )}
+                />
+              )}
+            </Spin>
+          </Card>
         </Space>
       )}
     </Spin>
@@ -713,6 +795,10 @@ const StudentPortal = () => {
   ) : (
     <Empty description="暂无个人信息" />
   );
+
+  useEffect(() => {
+    if (activeTab === 'growth' && weeklyReports === null) void loadWeeklyReports();
+  }, [activeTab, weeklyReports, loadWeeklyReports]);
 
   if (overviewLoading && !overview) {
     return <PageSkeleton rows={5} cards={2} />;
@@ -922,6 +1008,59 @@ const StudentPortal = () => {
             </Text>
           </Space>
         )}
+      </Modal>
+
+      <Modal
+        title={weeklyDetail ? `周报 · ${weeklyDetail.label}` : '周报详情'}
+        open={weeklyDetailOpen}
+        onCancel={() => setWeeklyDetailOpen(false)}
+        footer={null}
+        width={760}
+      >
+        <Spin spinning={weeklyDetailLoading}>
+          {weeklyDetail && (
+            <Space direction="vertical" size={14} style={{ width: '100%' }}>
+              <Row gutter={16}>
+                <Col xs={12} md={6}>
+                  <Statistic title="专注时长" value={weeklyDetail.stats.focusMinutes} suffix="分钟" />
+                </Col>
+                <Col xs={12} md={6}>
+                  <Statistic
+                    title="平均专注"
+                    value={weeklyDetail.stats.avgScore ?? '—'}
+                    precision={weeklyDetail.stats.avgScore != null ? 2 : undefined}
+                  />
+                </Col>
+                <Col xs={12} md={6}>
+                  <Statistic title="互动" value={weeklyDetail.stats.interactions} suffix="次" />
+                </Col>
+                <Col xs={12} md={6}>
+                  <Statistic title="正确率" value={weeklyDetail.stats.accuracy} suffix="%" />
+                </Col>
+              </Row>
+              {renderMiniChart(
+                weeklyDetail.daily.map((day) => ({
+                  label: day.label,
+                  score: day.avgScore,
+                  level:
+                    day.avgScore == null
+                      ? 'none'
+                      : day.avgScore >= highMin
+                        ? 'high'
+                        : day.avgScore >= mediumMin
+                          ? 'medium'
+                          : 'low',
+                })),
+                200,
+              )}
+              <Alert type="info" showIcon message="本周小结" description={weeklyDetail.suggestion} />
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                对比上一周：{weeklyDetail.deltaMinutes >= 0 ? '+' : ''}
+                {weeklyDetail.deltaMinutes} 分钟
+              </Text>
+            </Space>
+          )}
+        </Spin>
       </Modal>
     </div>
   );
