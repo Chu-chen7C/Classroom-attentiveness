@@ -386,6 +386,8 @@ const CameraMonitor = () => {
   const captureSizeRef = useRef<{ width: number; height: number }>({ width: 640, height: 480 });
   const localModeWarnedRef = useRef(false);
   const lastAnalyzeErrorToastRef = useRef(0);
+  const selectedClassIdRef = useRef(selectedClassId);
+  const prevRtspClassRef = useRef('');
   const lastNonemptyFacesAtRef = useRef(0);
   const mountGenerationRef = useRef(0);
   const isComponentActiveRef = useRef(true);
@@ -616,6 +618,10 @@ const CameraMonitor = () => {
   }, [isCameraReady]);
 
   useEffect(() => {
+    selectedClassIdRef.current = selectedClassId;
+  }, [selectedClassId]);
+
+  useEffect(() => {
     detectionIntervalRef.current = detectionInterval;
     if (isMonitoring && timerRef.current) {
       clearInterval(timerRef.current);
@@ -653,15 +659,35 @@ const CameraMonitor = () => {
         }
       }
       if (sourceModeRef.current === 'rtsp' && isMonitoringRef.current) {
+        const currentClass = selectedClassId || '';
+        const prevClass = prevRtspClassRef.current;
         try {
-          await updateRtsp({
-            classroomId: selectedClassId || null,
-            sessionId: attentionSessionIdRef.current,
-            persist: !!(autoRecord && selectedClassId),
-            monitorSessionId: monitorSessionRef.current,
-          });
+          if (prevClass !== currentClass) {
+            // 切换班级：停掉旧班级的 RTSP worker，再为当前班级重新拉流
+            if (prevClass) {
+              await stopRtsp(prevClass);
+            }
+            if (currentClass) {
+              await startRtsp({
+                classroomId: currentClass,
+                sessionId: attentionSessionIdRef.current,
+                persist: !!(autoRecord && currentClass),
+                monitorSessionId: monitorSessionRef.current,
+                rtspUrl: rtspUrlInput.trim() || undefined,
+              });
+              setRtspStreamSrc(getRtspStreamUrl(currentClass, Date.now()));
+            }
+            prevRtspClassRef.current = currentClass;
+          } else {
+            await updateRtsp({
+              classroomId: currentClass || null,
+              sessionId: attentionSessionIdRef.current,
+              persist: !!(autoRecord && currentClass),
+              monitorSessionId: monitorSessionRef.current,
+            });
+          }
         } catch (e) {
-          console.warn('[CameraMonitor] updateRtsp failed', e);
+          console.warn('[CameraMonitor] RTSP 同步失败', e);
         }
       }
     };
@@ -669,7 +695,7 @@ const CameraMonitor = () => {
     return () => {
       cancelled = true;
     };
-  }, [autoRecord, isMonitoring, selectedClassId, boundScheduleId, boundCourseDate]);
+  }, [autoRecord, isMonitoring, selectedClassId, boundScheduleId, boundCourseDate, rtspUrlInput]);
 
   // 从课表「开始上课」进入时，强制切换到对应班级（即使之前选过其他班）
   useEffect(() => {
@@ -686,7 +712,7 @@ const CameraMonitor = () => {
       setRtspStreamSrc('');
       return;
     }
-    setRtspStreamSrc(getRtspStreamUrl(Date.now()));
+    setRtspStreamSrc(getRtspStreamUrl(selectedClassId || undefined, Date.now()));
     // <img> 对 multipart 流的 onLoad 触发时机不定，3 秒兜底标记画面就绪
     const readyTimer = window.setTimeout(() => {
       if (!isMonitoringRef.current || sourceModeRef.current !== 'rtsp') return;
@@ -699,7 +725,7 @@ const CameraMonitor = () => {
       window.clearTimeout(readyTimer);
       setRtspStreamSrc('');
     };
-  }, [isMonitoring, sourceMode]);
+  }, [isMonitoring, sourceMode, selectedClassId]);
 
   useEffect(() => {
     if (!isMonitoring) return;
@@ -1757,7 +1783,7 @@ const CameraMonitor = () => {
       requestInFlightRef.current = true;
       requestStartedAtRef.current = now;
       try {
-        const result: MonitoringResult = await getRtspLatest();
+        const result: MonitoringResult = await getRtspLatest(selectedClassIdRef.current || undefined);
         if (!isMonitoringRef.current || sessionAtStart !== monitorSessionRef.current) return;
         const rtspState = String((result as any).rtspState || '');
         const rtspError = String((result as any).rtspError || '');
@@ -1805,7 +1831,7 @@ const CameraMonitor = () => {
         if (err?.code === 401 || (err?.code === 403 && /csrf/i.test(errMsg))) {
           message.error('登录已过期，请重新登录');
           setIsMonitoring(false);
-          void stopRtsp().catch(() => {});
+          void stopRtsp(selectedClassIdRef.current || undefined).catch(() => {});
         }
       } finally {
         requestInFlightRef.current = false;
@@ -2087,7 +2113,11 @@ const CameraMonitor = () => {
             monitorSessionId: monitorSessionRef.current + 1,
             rtspUrl: typedUrl || undefined,
           });
-          setRtspStreamSrc(getRtspStreamUrl(Date.now()));
+          setRtspStreamSrc(getRtspStreamUrl(classIdForStart || undefined, Date.now()));
+          prevRtspClassRef.current = classIdForStart || '';
+          if (classIdForStart && classIdForStart !== selectedClassIdRef.current) {
+            setSelectedClassId(classIdForStart);
+          }
           setRtspStateLabel('running');
           setBackendStatus('online');
           // Ready when first stream frame arrives (with 3s fallback in stream effect)
@@ -2177,14 +2207,16 @@ const CameraMonitor = () => {
       message.loading({ content: '正在重连 RTSP...', key: 'refresh' });
       setIsStartingCamera(true);
       try {
+        const classIdForRefresh = selectedClassId || classes[0]?.id || '';
         await startRtsp({
-          classroomId: selectedClassId || null,
+          classroomId: classIdForRefresh || null,
           sessionId: attentionSessionIdRef.current,
-          persist: !!(autoRecord && selectedClassId),
+          persist: !!(autoRecord && classIdForRefresh),
           monitorSessionId: monitorSessionRef.current,
           rtspUrl: rtspUrlInput.trim() || undefined,
         });
-        setRtspStreamSrc(getRtspStreamUrl(Date.now()));
+        setRtspStreamSrc(getRtspStreamUrl(classIdForRefresh || undefined, Date.now()));
+        prevRtspClassRef.current = classIdForRefresh || '';
         message.success({ content: 'RTSP 已重连', key: 'refresh' });
         setLastError('');
       } catch (err: any) {
@@ -2301,9 +2333,10 @@ const CameraMonitor = () => {
       }
 
       if (sourceModeRef.current === 'rtsp') {
-        void stopRtsp().catch((e) => {
+        void stopRtsp(selectedClassIdRef.current || undefined).catch((e) => {
           console.warn('[CameraMonitor] stopRtsp error:', e);
         });
+        prevRtspClassRef.current = '';
       }
       stopCamera();
       isCameraReadyRef.current = false;
@@ -2320,7 +2353,7 @@ const CameraMonitor = () => {
       console.warn('[CameraMonitor] stopMonitoring error:', err);
       setIsMonitoring(false);
       stopCamera();
-      void stopRtsp().catch(() => {});
+      void stopRtsp(selectedClassIdRef.current || undefined).catch(() => {});
     }
   };
 

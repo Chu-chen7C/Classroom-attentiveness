@@ -176,14 +176,14 @@ class RtspMonitorWorker:
             }
             self._thread = threading.Thread(
                 target=self._run_loop,
-                name='RtspMonitorWorker',
+                name=f'RtspMonitorWorker-{self._classroom_id}',
                 daemon=True,
             )
             self._thread.start()
             if self._analyze_thread is None or not self._analyze_thread.is_alive():
                 self._analyze_thread = threading.Thread(
                     target=self._analyze_worker,
-                    name='RtspMonitorAnalyze',
+                    name=f'RtspMonitorAnalyze-{self._classroom_id}',
                     daemon=True,
                 )
                 self._analyze_thread.start()
@@ -571,4 +571,216 @@ class RtspMonitorWorker:
         logger.info('RTSP 拉流线程已退出')
 
 
-rtsp_monitor_worker = RtspMonitorWorker()
+class RtspMonitorRegistry:
+    """按教室管理多路 RTSP worker：一个 classroom_id 对应一路流。
+
+    - 同一个教室重复 start 时复用同一 worker（内部会先停旧流再重连）
+    - 不传 classroom_id 的旧调用继续走 legacy worker（单路兼容）
+    - stop(None) 停止全部；stop(classroom_id) 只停指定教室
+    """
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._workers: Dict[int, RtspMonitorWorker] = {}
+        self._legacy: Optional[RtspMonitorWorker] = None
+
+    @staticmethod
+    def _classroom_key(classroom_id: Any) -> Optional[int]:
+        if classroom_id in (None, ''):
+            return None
+        return int(classroom_id)
+
+    def _idle_status(self, classroom_id: Optional[int]) -> Dict[str, Any]:
+        return {
+            'state': 'idle',
+            'error': '',
+            'configured': bool(Config.CAMERA_RTSP_URL),
+            'maskedUrl': mask_rtsp_url(Config.CAMERA_RTSP_URL or ''),
+            'classroomId': classroom_id,
+            'sessionId': None,
+            'persist': False,
+            'monitorSessionId': None,
+            'frameWidth': 0,
+            'frameHeight': 0,
+            'lastAnalyzeTs': 0,
+            'startedAt': 0,
+            'analyzeCount': 0,
+            'hasSnapshot': False,
+            'analyzeIntervalMs': int(Config.CAMERA_RTSP_ANALYZE_INTERVAL_MS),
+        }
+
+    def _get_worker(self, classroom_id: Optional[int], create: bool = False) -> Optional[RtspMonitorWorker]:
+        with self._lock:
+            if classroom_id is None:
+                worker = self._legacy
+                if worker is None and create:
+                    worker = RtspMonitorWorker()
+                    self._legacy = worker
+                return worker
+            worker = self._workers.get(int(classroom_id))
+            if worker is None and create:
+                worker = RtspMonitorWorker()
+                self._workers[int(classroom_id)] = worker
+            return worker
+
+    def start(
+        self,
+        rtsp_url: str,
+        classroom_id: Optional[int] = None,
+        session_id: Optional[str] = None,
+        persist: bool = False,
+        monitor_session_id: Optional[str] = None,
+        wait_first_frame_sec: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        key = self._classroom_key(classroom_id)
+        worker = self._get_worker(key, create=True)
+        try:
+            return worker.start(
+                rtsp_url=rtsp_url,
+                classroom_id=key,
+                session_id=session_id,
+                persist=persist,
+                monitor_session_id=monitor_session_id,
+                wait_first_frame_sec=wait_first_frame_sec,
+            )
+        except Exception:
+            # 启动失败时移除该教室 worker，避免残留半初始化实例
+            with self._lock:
+                if key is None:
+                    if self._legacy is worker:
+                        self._legacy = None
+                elif self._workers.get(key) is worker:
+                    self._workers.pop(key, None)
+            raise
+
+    def stop(self, classroom_id: Optional[int] = None, wait: bool = True) -> Dict[str, Any]:
+        key = self._classroom_key(classroom_id)
+        if key is not None:
+            with self._lock:
+                worker = self._workers.pop(key, None)
+            if worker is None:
+                return self._idle_status(key)
+            return worker.stop(wait=wait)
+
+        # 未指定教室：停止全部（兼容旧接口）
+        with self._lock:
+            workers = list(self._workers.values())
+            self._workers.clear()
+            legacy = self._legacy
+            self._legacy = None
+        statuses = []
+        if legacy is not None:
+            statuses.append(legacy.stop(wait=wait))
+        for worker in workers:
+            statuses.append(worker.stop(wait=wait))
+        return {'stopped': len(statuses), 'workers': statuses}
+
+    def update(self, classroom_id: Optional[int] = None, **kwargs: Any) -> Dict[str, Any]:
+        key = self._classroom_key(classroom_id)
+        worker = self._get_worker(key)
+        if worker is None:
+            return self._idle_status(key)
+        worker.update_runtime(**kwargs)
+        return worker.status()
+
+    def status(self, classroom_id: Optional[int] = None) -> Dict[str, Any]:
+        key = self._classroom_key(classroom_id)
+        if key is not None:
+            worker = self._get_worker(key)
+            return worker.status() if worker is not None else self._idle_status(key)
+
+        with self._lock:
+            workers = dict(self._workers)
+            legacy = self._legacy
+        if legacy is not None:
+            return legacy.status()
+        if not workers:
+            return self._idle_status(None)
+        entries = []
+        for cid, worker in sorted(workers.items()):
+            entry = worker.status()
+            entry['classroomId'] = cid
+            entries.append(entry)
+        return {
+            'multi': True,
+            'activeCount': sum(1 for entry in entries if entry.get('state') != 'idle'),
+            'workers': entries,
+        }
+
+    def latest(self, classroom_id: Optional[int] = None) -> Dict[str, Any]:
+        key = self._classroom_key(classroom_id)
+        if key is not None:
+            worker = self._get_worker(key)
+            if worker is None:
+                return {
+                    'rtspState': 'idle',
+                    'rtspError': '',
+                    'faces': [],
+                    'totalFaces': 0,
+                    'avgAttentionScore': 0,
+                    'highAttentionRate': 0,
+                    'mediumAttentionRate': 0,
+                    'lowAttentionRate': 0,
+                }
+            return worker.latest_result()
+
+        with self._lock:
+            workers = dict(self._workers)
+            legacy = self._legacy
+        if legacy is not None:
+            return legacy.latest_result()
+        if len(workers) == 1:
+            return next(iter(workers.values())).latest_result()
+        entries = []
+        for cid, worker in sorted(workers.items()):
+            entry = worker.latest_result()
+            entry['classroomId'] = cid
+            entries.append(entry)
+        return {'multi': True, 'workers': entries}
+
+    def snapshot(self, classroom_id: Optional[int] = None) -> Optional[bytes]:
+        key = self._classroom_key(classroom_id)
+        if key is not None:
+            worker = self._get_worker(key)
+            return worker.snapshot_jpeg() if worker is not None else None
+
+        with self._lock:
+            workers = list(self._workers.values())
+            legacy = self._legacy
+        if legacy is not None:
+            return legacy.snapshot_jpeg()
+        for worker in workers:
+            jpeg = worker.snapshot_jpeg()
+            if jpeg:
+                return jpeg
+        return None
+
+    def list_workers(self) -> list:
+        with self._lock:
+            workers = dict(self._workers)
+            legacy = self._legacy
+        entries = []
+        if legacy is not None:
+            st = legacy.status()
+            entries.append({
+                'classroomId': None,
+                'state': st.get('state'),
+                'maskedUrl': st.get('maskedUrl'),
+                'hasSnapshot': bool(st.get('hasSnapshot')),
+                'persist': bool(st.get('persist')),
+                'startedAt': st.get('startedAt'),
+            })
+        for cid, worker in sorted(workers.items()):
+            st = worker.status()
+            entries.append({
+                'classroomId': cid,
+                'state': st.get('state'),
+                'maskedUrl': st.get('maskedUrl'),
+                'hasSnapshot': bool(st.get('hasSnapshot')),
+                'persist': bool(st.get('persist')),
+                'startedAt': st.get('startedAt'),
+            })
+        return entries
+
+
+rtsp_monitor_registry = RtspMonitorRegistry()

@@ -1,4 +1,4 @@
-from flask import Blueprint, request, jsonify, Response
+﻿from flask import Blueprint, request, jsonify, Response, g
 from app.services.face_service import (
     detect_faces,
     extract_face_features,
@@ -17,10 +17,11 @@ from app.services.monitor.students_cache import (
     invalidate_students_cache,
 )
 from app.utils.auth import token_required, teacher_required
+from app.utils.access import can_access_classroom
 from app.config import Config
 import logging
 import time
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 logger = logging.getLogger('FaceService')
 
@@ -240,6 +241,27 @@ def _parse_bool(value, default=False) -> bool:
     return str(value).lower() in ('1', 'true', 'yes', 'on')
 
 
+def _rtsp_classroom_from(value: Any) -> Optional[int]:
+    if value in (None, ''):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ValueError('班级ID格式错误')
+
+
+def _rtsp_forbidden(classroom_id: Optional[int]):
+    """校验教师只能操作自己班级的摄像头；管理员放行。"""
+    if classroom_id is None:
+        return None
+    user = getattr(g, 'current_user', None) or {}
+    if user.get('role') == 'admin':
+        return None
+    if not can_access_classroom(int(classroom_id), user):
+        return jsonify({'error': '无权访问该班级摄像头', 'code': 403}), 403
+    return None
+
+
 @face_bp.route('/monitoring/rtsp/config', methods=['GET'])
 @token_required
 def monitoring_rtsp_config():
@@ -252,13 +274,14 @@ def monitoring_rtsp_config():
         'analyzeIntervalMs': int(Config.CAMERA_RTSP_ANALYZE_INTERVAL_MS),
         'previewJpegQuality': int(Config.CAMERA_RTSP_PREVIEW_JPEG_QUALITY),
         'reconnectSec': float(Config.CAMERA_RTSP_RECONNECT_SEC),
+        'multiClassroom': True,
     })
 
 
 @face_bp.route('/monitoring/rtsp/start', methods=['POST'])
 @token_required
 def monitoring_rtsp_start():
-    from app.services.rtsp_monitor_service import rtsp_monitor_worker
+    from app.services.rtsp_monitor_service import rtsp_monitor_registry
 
     data = request.get_json(silent=True) or {}
     override_url = (data.get('rtspUrl') or data.get('rtsp_url') or '').strip()
@@ -269,20 +292,23 @@ def monitoring_rtsp_start():
             'code': 400,
         }), 400
 
-    classroom_raw = data.get('classroomId') if 'classroomId' in data else data.get('classroom_id')
-    classroom_id = None
-    if classroom_raw not in (None, ''):
-        try:
-            classroom_id = int(classroom_raw)
-        except (TypeError, ValueError):
-            return jsonify({'error': '班级ID格式错误', 'code': 400}), 400
+    try:
+        classroom_id = _rtsp_classroom_from(
+            data.get('classroomId') if 'classroomId' in data else data.get('classroom_id')
+        )
+    except ValueError as e:
+        return jsonify({'error': str(e), 'code': 400}), 400
+
+    forbidden = _rtsp_forbidden(classroom_id)
+    if forbidden:
+        return forbidden
 
     session_id = data.get('sessionId') or data.get('session_id')
     persist = _parse_bool(data.get('persist'), False)
     monitor_session_id = data.get('monitorSessionId') or data.get('monitor_session_id')
 
     try:
-        status = rtsp_monitor_worker.start(
+        status = rtsp_monitor_registry.start(
             rtsp_url=rtsp_url,
             classroom_id=classroom_id,
             session_id=session_id,
@@ -303,19 +329,22 @@ def monitoring_rtsp_start():
 @face_bp.route('/monitoring/rtsp/update', methods=['POST'])
 @token_required
 def monitoring_rtsp_update():
-    from app.services.rtsp_monitor_service import rtsp_monitor_worker
+    from app.services.rtsp_monitor_service import rtsp_monitor_registry
 
     data = request.get_json(silent=True) or {}
-    classroom_raw = data.get('classroomId') if 'classroomId' in data else data.get('classroom_id')
-    classroom_id = None
-    if classroom_raw not in (None, ''):
-        try:
-            classroom_id = int(classroom_raw)
-        except (TypeError, ValueError):
-            return jsonify({'error': '班级ID格式错误', 'code': 400}), 400
+    try:
+        classroom_id = _rtsp_classroom_from(
+            data.get('classroomId') if 'classroomId' in data else data.get('classroom_id')
+        )
+    except ValueError as e:
+        return jsonify({'error': str(e), 'code': 400}), 400
+
+    forbidden = _rtsp_forbidden(classroom_id)
+    if forbidden:
+        return forbidden
 
     kwargs: Dict[str, Any] = {}
-    if classroom_raw is not None:
+    if classroom_id is not None:
         kwargs['classroom_id'] = classroom_id
     if 'sessionId' in data or 'session_id' in data:
         kwargs['session_id'] = data.get('sessionId') or data.get('session_id') or ''
@@ -324,41 +353,91 @@ def monitoring_rtsp_update():
     if 'monitorSessionId' in data or 'monitor_session_id' in data:
         kwargs['monitor_session_id'] = data.get('monitorSessionId') or data.get('monitor_session_id')
 
-    rtsp_monitor_worker.update_runtime(**kwargs)
-    return jsonify({'message': 'RTSP 运行参数已更新', 'status': rtsp_monitor_worker.status()})
+    status = rtsp_monitor_registry.update(classroom_id=classroom_id, **kwargs)
+    return jsonify({'message': 'RTSP 运行参数已更新', 'status': status})
 
 
 @face_bp.route('/monitoring/rtsp/stop', methods=['POST'])
 @token_required
 def monitoring_rtsp_stop():
-    from app.services.rtsp_monitor_service import rtsp_monitor_worker
+    from app.services.rtsp_monitor_service import rtsp_monitor_registry
 
-    status = rtsp_monitor_worker.stop(wait=True)
+    data = request.get_json(silent=True) or {}
+    try:
+        classroom_id = _rtsp_classroom_from(
+            data.get('classroomId') if 'classroomId' in data else data.get('classroom_id')
+        )
+    except ValueError as e:
+        return jsonify({'error': str(e), 'code': 400}), 400
+
+    forbidden = _rtsp_forbidden(classroom_id)
+    if forbidden:
+        return forbidden
+
+    status = rtsp_monitor_registry.stop(classroom_id=classroom_id, wait=True)
     return jsonify({'message': 'RTSP 监控已停止', 'status': status})
 
 
 @face_bp.route('/monitoring/rtsp/status', methods=['GET'])
 @token_required
 def monitoring_rtsp_status():
-    from app.services.rtsp_monitor_service import rtsp_monitor_worker
+    from app.services.rtsp_monitor_service import rtsp_monitor_registry
 
-    return jsonify(rtsp_monitor_worker.status())
+    try:
+        classroom_id = _rtsp_classroom_from(request.args.get('classroomId'))
+    except ValueError as e:
+        return jsonify({'error': str(e), 'code': 400}), 400
+    forbidden = _rtsp_forbidden(classroom_id)
+    if forbidden:
+        return forbidden
+    return jsonify(rtsp_monitor_registry.status(classroom_id))
 
 
 @face_bp.route('/monitoring/rtsp/latest', methods=['GET'])
 @token_required
 def monitoring_rtsp_latest():
-    from app.services.rtsp_monitor_service import rtsp_monitor_worker
+    from app.services.rtsp_monitor_service import rtsp_monitor_registry
 
-    return jsonify(rtsp_monitor_worker.latest_result())
+    try:
+        classroom_id = _rtsp_classroom_from(request.args.get('classroomId'))
+    except ValueError as e:
+        return jsonify({'error': str(e), 'code': 400}), 400
+    forbidden = _rtsp_forbidden(classroom_id)
+    if forbidden:
+        return forbidden
+    return jsonify(rtsp_monitor_registry.latest(classroom_id))
+
+
+@face_bp.route('/monitoring/rtsp/workers', methods=['GET'])
+@token_required
+def monitoring_rtsp_workers():
+    """当前在拉的 RTSP 流列表；教师只看自己班级。"""
+    from app.services.rtsp_monitor_service import rtsp_monitor_registry
+
+    user = getattr(g, 'current_user', None) or {}
+    entries = rtsp_monitor_registry.list_workers()
+    if user.get('role') != 'admin':
+        entries = [
+            entry for entry in entries
+            if entry.get('classroomId') is not None
+            and can_access_classroom(entry.get('classroomId'), user)
+        ]
+    return jsonify({'workers': entries, 'count': len(entries)})
 
 
 @face_bp.route('/monitoring/rtsp/snapshot', methods=['GET'])
 @token_required
 def monitoring_rtsp_snapshot():
-    from app.services.rtsp_monitor_service import rtsp_monitor_worker
+    from app.services.rtsp_monitor_service import rtsp_monitor_registry
 
-    jpeg = rtsp_monitor_worker.snapshot_jpeg()
+    try:
+        classroom_id = _rtsp_classroom_from(request.args.get('classroomId'))
+    except ValueError as e:
+        return jsonify({'error': str(e), 'code': 400}), 400
+    forbidden = _rtsp_forbidden(classroom_id)
+    if forbidden:
+        return forbidden
+    jpeg = rtsp_monitor_registry.snapshot(classroom_id)
     if not jpeg:
         return jsonify({'error': '暂无预览帧', 'code': 404}), 404
     return Response(jpeg, mimetype='image/jpeg', headers={
@@ -370,16 +449,20 @@ def monitoring_rtsp_snapshot():
 @face_bp.route('/monitoring/rtsp/stream', methods=['GET'])
 @token_required
 def monitoring_rtsp_stream():
-    """MJPEG 流直通：把拉流线程的最新快照以 multipart/x-mixed-replace 持续推给浏览器。
+    """MJPEG 流直通：把指定教室拉流线程的最新快照持续推给浏览器。"""
+    from app.services.rtsp_monitor_service import rtsp_monitor_registry
 
-    浏览器 <img> 原生支持该格式，一次连接持续收帧，免去快照轮询的逐帧建连开销，
-    预览帧率从 ~3fps 提升到 ~8fps（受快照更新间隔限制）。
-    """
-    from app.services.rtsp_monitor_service import rtsp_monitor_worker
+    try:
+        classroom_id = _rtsp_classroom_from(request.args.get('classroomId'))
+    except ValueError as e:
+        return jsonify({'error': str(e), 'code': 400}), 400
+    forbidden = _rtsp_forbidden(classroom_id)
+    if forbidden:
+        return forbidden
 
     def generate():
         while True:
-            jpeg = rtsp_monitor_worker.snapshot_jpeg()
+            jpeg = rtsp_monitor_registry.snapshot(classroom_id)
             if jpeg:
                 yield (
                     b'--frame\r\n'
@@ -387,7 +470,10 @@ def monitoring_rtsp_stream():
                     b'Content-Length: ' + str(len(jpeg)).encode('ascii') + b'\r\n\r\n'
                     + jpeg + b'\r\n'
                 )
-            # 推送上限约 20fps，实际帧率受快照更新间隔（~16fps）约束
+            else:
+                status = rtsp_monitor_registry.status(classroom_id)
+                if status.get('state') == 'idle':
+                    break
             time.sleep(0.05)
 
     return Response(generate(), content_type='multipart/x-mixed-replace; boundary=frame', headers={

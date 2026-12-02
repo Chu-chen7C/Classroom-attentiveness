@@ -8,6 +8,7 @@ export interface RtspConfig {
   analyzeIntervalMs: number;
   previewJpegQuality?: number;
   reconnectSec?: number;
+  multiClassroom?: boolean;
 }
 
 export interface RtspStatus {
@@ -28,6 +29,15 @@ export interface RtspStatus {
   analyzeIntervalMs?: number;
 }
 
+export interface RtspWorkerInfo {
+  classroomId: number | null;
+  state: RtspMonitorState;
+  maskedUrl?: string;
+  hasSnapshot?: boolean;
+  persist?: boolean;
+  startedAt?: number;
+}
+
 export interface RtspStartPayload {
   classroomId?: number | string | null;
   sessionId?: string | null;
@@ -36,23 +46,25 @@ export interface RtspStartPayload {
   rtspUrl?: string;
 }
 
-function snapshotBaseUrl(): string {
-  return apiUrl('/face/monitoring/rtsp/snapshot');
+type ClassroomKey = number | string | null | undefined;
+
+function rtspUrl(path: string, classroomId?: ClassroomKey, cacheBust?: number): string {
+  const params = new URLSearchParams();
+  if (classroomId !== undefined && classroomId !== null && classroomId !== '') {
+    params.set('classroomId', String(classroomId));
+  }
+  if (cacheBust !== undefined) params.set('t', String(cacheBust));
+  const qs = params.toString();
+  return `${apiUrl(path)}${qs ? `?${qs}` : ''}`;
 }
 
-export function getRtspSnapshotUrl(cacheBust?: number): string {
-  const t = cacheBust ?? Date.now();
-  return `${snapshotBaseUrl()}?t=${t}`;
-}
-
-function streamBaseUrl(): string {
-  return apiUrl('/face/monitoring/rtsp/stream');
+export function getRtspSnapshotUrl(classroomId?: ClassroomKey, cacheBust?: number): string {
+  return rtspUrl('/face/monitoring/rtsp/snapshot', classroomId, cacheBust ?? Date.now());
 }
 
 /** MJPEG 流直通地址：<img> 一次连接持续收帧，替代快照轮询 */
-export function getRtspStreamUrl(cacheBust?: number): string {
-  const t = cacheBust ?? Date.now();
-  return `${streamBaseUrl()}?t=${t}`;
+export function getRtspStreamUrl(classroomId?: ClassroomKey, cacheBust?: number): string {
+  return rtspUrl('/face/monitoring/rtsp/stream', classroomId, cacheBust ?? Date.now());
 }
 
 export async function getRtspConfig(): Promise<RtspConfig> {
@@ -63,18 +75,22 @@ export async function startRtsp(payload: RtspStartPayload): Promise<{ message: s
   return api.post('/face/monitoring/rtsp/start', payload, { timeoutMs: 45000 });
 }
 
-export async function stopRtsp(): Promise<{ message: string; status: RtspStatus }> {
-  return api.post('/face/monitoring/rtsp/stop', {});
+export async function stopRtsp(classroomId?: ClassroomKey): Promise<{ message: string; status: RtspStatus }> {
+  return api.post('/face/monitoring/rtsp/stop', { classroomId: classroomId ?? null });
 }
 
 export async function updateRtsp(payload: RtspStartPayload): Promise<{ message: string; status: RtspStatus }> {
   return api.post('/face/monitoring/rtsp/update', payload);
 }
 
-export async function getRtspStatus(): Promise<RtspStatus> {
-  return api.get<RtspStatus>('/face/monitoring/rtsp/status');
+export async function getRtspStatus(classroomId?: ClassroomKey): Promise<RtspStatus> {
+  return api.get<RtspStatus>(rtspUrl('/face/monitoring/rtsp/status', classroomId));
 }
 
-export async function getRtspLatest<T = any>(): Promise<T> {
-  return api.get<T>('/face/monitoring/rtsp/latest');
+export async function getRtspLatest<T = any>(classroomId?: ClassroomKey): Promise<T> {
+  return api.get<T>(rtspUrl('/face/monitoring/rtsp/latest', classroomId));
+}
+
+export async function getRtspWorkers(): Promise<{ workers: RtspWorkerInfo[]; count: number }> {
+  return api.get('/face/monitoring/rtsp/workers');
 }

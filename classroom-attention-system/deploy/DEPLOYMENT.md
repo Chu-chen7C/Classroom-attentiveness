@@ -55,7 +55,7 @@ RTSP 摄像头在教室局域网内，**云服务器默认访问不到**。根�
 
 | 限制 | 说明 | 处理 |
 |---|---|---|
-| **RTSP 单路** | 当前后端一个进程只有一个 RTSP worker，同一时间只能拉一路流 | 多教室同时 RTSP 需按教室拆分 worker（需开发）或每教室一套后端 |
+| **多教室 RTSP** | 每个教室一路流，后端按 `classroomId` 维护独立 worker，可同时拉多路 | 受 CPU 与推理锁限制；8C16G 建议同时分析 1~2 路，更多教室加 CPU/GPU |
 | **必须 HTTPS** | 浏览器摄像头只在 `https://` 或 `localhost` 下可用 | 域名 + 证书 |
 | **大陆域名需备案** | 使用大陆服务器 + 域名必须 ICP 备案 | 提前 7~20 天办理；或用香港/海外服务器 |
 | **SQL Server Express 10GB 上限** | 每 1.5 秒/人一条记录，增长快 | 试点可用 Express；长期换 Standard 或定期归档 |
@@ -300,15 +300,12 @@ cd C:\classroom-attention-system\deploy
 
 1. 在云端与学校之间建立 VPN（WireGuard 推荐，或云企业网）
 2. 确认云端能访问 `rtsp://192.168.x.x:554/...`
-3. 在 `.env` 配置单路地址：
+3. `.env` 中的 `CAMERA_RTSP_URL` 是默认地址；不同教室可在前端启动时传各自的 `rtspUrl`，也可以统一在 `.env` 配置
+4. 重启后端服务；前端「摄像头监控 → RTSP 模式」选择对应班级启动
 
-```ini
-CAMERA_RTSP_URL=rtsp://user:password@192.168.1.64:554/h264/ch1/main/av_stream
-```
-
-4. 重启后端服务；前端「摄像头监控 → RTSP 模式」启动
-
-> 如果每间教室摄像头地址不同，前端启动时可传 `rtspUrl`；但当前后端同一时间只支持一路 RTSP，多教室同时 RTSP 需要改造。
+> 多教室可同时拉流：后端按 `classroomId` 维护独立 worker。
+> 每路 MJPEG 预览会占用 1 个 WSGI 线程，`WAITRESS_THREADS` 建议 ≥ 教室数 × 2 + 4（例如 4 个教室用 16）。
+> 查看当前在拉的流：`GET /api/face/monitoring/rtsp/workers`（教师仅返回自己班级）。
 
 ### 13.3 方案 C（校内全栈 + frp）
 
@@ -344,14 +341,15 @@ remote_port = 5000
 | 模式 | 并发 | 说明 |
 |---|---|---|
 | 老师电脑摄像头 | 支持多教室同时 | 每个老师独立上传，服务器按请求推理；CPU 足够即可 |
-| RTSP 摄像头 | **当前仅单路** | 一个后端进程只有一个 RTSP worker |
+| RTSP 摄像头 | 支持多教室同时 | 每个 `classroomId` 独立 worker/线程与独立流；MJPEG 每路占 1 个 WSGI 线程 |
 
-如果需要「每个教室一路 RTSP 同时监控」，有两个选择：
+注意：
 
-1. **按教室拆分 worker**（推荐，需要开发）：为每个 `classroomId` 维护独立 RTSP 线程/流，API 增加按教室的 start/stop/status
-2. **每教室独立后端**：每台教室机器跑一套后端 + 数据库，云端只做入口（复杂、数据分散）
-
-> 告诉我需要几路 RTSP 同时在线，我可以做第 1 种改造。
+1. 每个教室在启动 RTSP 时传自己的 `classroomId`（前端已自动携带），后端按教室隔离状态、预览、入库
+2. 推理仍由全局 `monitor_analyze_lock` 串行化：多路同时分析时，帧会按可用算力排队/跳帧，不会互相破坏数据
+3. `WAITRESS_THREADS` 要 ≥ 教室数 × 2 + 4；4 个教室建议 16
+4. 8C16G 同时分析 1~2 路较稳；路数更多时提高 CPU 或加 GPU
+5. 查看在拉流列表：`GET /api/face/monitoring/rtsp/workers`
 
 ---
 
