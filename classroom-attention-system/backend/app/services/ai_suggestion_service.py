@@ -101,6 +101,7 @@ def gather_detection_context(classroom_id: int) -> Dict[str, Any]:
 
     return {
         'classroomId': classroom_id,
+        'windowSeconds': 3,
         'windowMinutes': window,
         'summary': summary,
         'lowAttentionStudents': low_students[:15],

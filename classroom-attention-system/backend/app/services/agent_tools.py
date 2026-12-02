@@ -179,6 +179,7 @@ def _tool_classroom_overview(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[
             'classroomId': int(classroom['id']),
             'name': classroom['name'],
         },
+        'windowSeconds': 3,
         'windowMinutes': minutes,
         'summary': summary_stats,
         'lowAttentionStudents': low_students,
@@ -186,16 +187,19 @@ def _tool_classroom_overview(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[
     }
     online_count = summary_stats.get('onlineCount', 0)
     if online_count == 0:
-        summary = f"最近 {minutes} 分钟没有在线采样，无法判断当前课堂专注状态"
+        summary = (
+            '当前 3 秒窗口没有在线采样，无法判断当前课堂专注状态'
+            '（可能尚未开始监控，或数据已超过 6 秒未更新）'
+        )
     else:
         summary = (
-            f"最近 {minutes} 分钟在线 {online_count} 人，平均专注度 "
+            f"当前 3 秒窗口在线 {online_count} 人，平均专注度 "
             f"{summary_stats.get('avgScore', 0)} 分，低专注占比 "
             f"{summary_stats.get('lowRate', 0)}%"
         )
     evidence = [
-        f'时间窗口：最近 {minutes} 分钟',
-        f'数据源：BehaviorDetail（UTC）与 AttentionData（本地时间）合并最新记录',
+        '时间口径：最近 3 秒窗口平均分（每 3 秒刷新一个状态）',
+        f'数据源：BehaviorDetail 最近 {minutes} 分钟内最新锚点',
         f'样本量：在线 {online_count} / 录入 {len(rows)} 人',
         f"分档阈值：高 ≥ {Config.HIGH_ATTENTION_MIN}，中 ≥ {Config.MEDIUM_ATTENTION_MIN}",
     ]

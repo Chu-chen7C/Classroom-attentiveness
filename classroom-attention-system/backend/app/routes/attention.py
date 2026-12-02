@@ -296,75 +296,103 @@ def _expression_display(expr: str) -> str:
 
 
 def _fetch_realtime_roster_snapshot(classroom_id: int, window_minutes: int, anchor_time=None):
+    """实时名单快照：统一按「最近 3 秒窗口平均分」聚合（与实时页面一致）。
+
+    - anchor_time 为空：以该班最近 window_minutes 内的最新记录为锚点，并按
+      REALTIME_STALE_SECONDS 判断是否仍在线（超过则全班未检测）。
+    - anchor_time 非空：以其作为窗口结束（本地时间，回看场景），不做新鲜度判断。
+    返回兼容旧字段的行：attention_score 为窗口平均分，recorded_at 为窗口内最后一条，
+    另附 sample_count。
     """
-    以「已录入人脸」学生为基准，合并 BehaviorDetail（UTC）与 AttentionData（本地时间）最新记录。
-    BehaviorDetail.recorded_at 使用 SYSUTCDATETIME，必须用 SYSUTCDATETIME 做时间窗比较。
-    anchor_time 非空时以该时间（本地时间）作为「现在」，用于历史回看场景。
-    """
-    if anchor_time is None:
-        bd_now, ad_now = 'SYSUTCDATETIME()', 'GETDATE()'
-        params = (classroom_id, classroom_id, window_minutes, classroom_id, window_minutes)
+    window_seconds = max(
+        1, int(round(float(getattr(Config, 'ATTENTION_CLS_FUSION_WINDOW_SEC', 3.0))))
+    )
+    utc_offset = datetime.now() - datetime.utcnow()
+    stale_seconds = int(round(float(getattr(Config, 'REALTIME_STALE_SECONDS', 6))))
+    if anchor_time is not None:
+        anchor_utc = anchor_time - utc_offset
+        fresh_seconds = 86400 * 3650  # 回看场景不按新鲜度下线
     else:
-        utc_offset = datetime.now() - datetime.utcnow()
-        bd_now, ad_now = '?', '?'
-        params = (
-            classroom_id, classroom_id, window_minutes, anchor_time - utc_offset,
-            classroom_id, window_minutes, anchor_time,
-        )
+        anchor_utc = None
+        fresh_seconds = stale_seconds
+    high_min = float(getattr(Config, 'HIGH_ATTENTION_MIN', 6.5))
+    medium_min = float(getattr(Config, 'MEDIUM_ATTENTION_MIN', 3.5))
+
     return execute_query(
-        """WITH enrolled AS (
-               SELECT s.id, s.student_number, s.real_name
-               FROM Students s
-               WHERE s.classroom_id = ? AND s.face_registered = 1
+        """WITH anchor AS (
+               SELECT CASE WHEN CAST(? AS datetime2) IS NOT NULL
+                           THEN CAST(? AS datetime2)
+                           ELSE (
+                               SELECT MAX(bd.recorded_at)
+                               FROM BehaviorDetail bd
+                               WHERE bd.classroom_id = ?
+                                 AND bd.student_id IS NOT NULL
+                                 AND bd.recorded_at > DATEADD(minute, -?, SYSUTCDATETIME())
+                           )
+                      END AS anchor_at
            ),
-           latest_bd AS (
-               SELECT bd.student_id,
-                      bd.attention_score,
-                      bd.attention_level,
-                      bd.expression_type,
-                      bd.posture_type,
-                      bd.state_type,
-                      bd.confidence,
-                      bd.recorded_at,
-                      ROW_NUMBER() OVER (
-                          PARTITION BY bd.student_id ORDER BY bd.recorded_at DESC
-                      ) AS rn
+           active AS (
+               SELECT CASE WHEN a.anchor_at IS NOT NULL
+                            AND DATEDIFF(second, a.anchor_at, SYSUTCDATETIME()) <= ?
+                           THEN 1 ELSE 0 END AS is_active
+               FROM anchor a
+           ),
+           win AS (
+               SELECT bd.id, bd.student_id, bd.attention_score, bd.recorded_at,
+                      bd.expression_type, bd.posture_type, bd.state_type, bd.confidence
                FROM BehaviorDetail bd
-               WHERE bd.classroom_id = ?
+               CROSS JOIN anchor a
+               CROSS JOIN active act
+               WHERE act.is_active = 1
+                 AND a.anchor_at IS NOT NULL
+                 AND bd.classroom_id = ?
                  AND bd.student_id IS NOT NULL
-                 AND bd.recorded_at > DATEADD(minute, -?, %s)
+                 AND bd.recorded_at > DATEADD(second, -?, a.anchor_at)
+                 AND bd.recorded_at <= DATEADD(millisecond, 1, a.anchor_at)
            ),
-           latest_ad AS (
-               SELECT ad.student_id,
-                      ad.attention_score,
-                      ad.attention_level,
-                      ad.expression_type,
-                      ad.posture_type,
-                      ad.confidence,
-                      ad.timestamp AS recorded_at,
+           agg AS (
+               SELECT student_id,
+                      AVG(CAST(attention_score AS FLOAT)) AS avg_score,
+                      COUNT(*) AS sample_count,
+                      MAX(recorded_at) AS recorded_at
+               FROM win
+               GROUP BY student_id
+           ),
+           latest AS (
+               SELECT student_id, expression_type, posture_type, state_type, confidence,
                       ROW_NUMBER() OVER (
-                          PARTITION BY ad.student_id ORDER BY ad.timestamp DESC
+                          PARTITION BY student_id
+                          ORDER BY recorded_at DESC, id DESC
                       ) AS rn
-               FROM AttentionData ad
-               WHERE ad.classroom_id = ?
-                 AND ad.student_id IS NOT NULL
-                 AND ad.timestamp > DATEADD(minute, -?, %s)
+               FROM win
            )
-           SELECT e.id AS student_pk,
-                  e.student_number,
-                  e.real_name,
-                  COALESCE(b.attention_score, a.attention_score) AS attention_score,
-                  COALESCE(b.attention_level, a.attention_level) AS attention_level,
-                  COALESCE(b.expression_type, a.expression_type) AS expression_type,
-                  COALESCE(b.posture_type, a.posture_type) AS posture_type,
-                  COALESCE(b.state_type, 'looking_forward') AS state_type,
-                  COALESCE(b.confidence, a.confidence) AS confidence,
-                  COALESCE(b.recorded_at, a.recorded_at) AS recorded_at
-           FROM enrolled e
-           LEFT JOIN latest_bd b ON b.student_id = e.id AND b.rn = 1
-           LEFT JOIN latest_ad a ON a.student_id = e.id AND a.rn = 1
-           ORDER BY e.student_number""" % (bd_now, ad_now),
-        params,
+           SELECT s.id AS student_pk,
+                  s.student_number,
+                  s.real_name,
+                  agg.avg_score AS attention_score,
+                  CASE WHEN agg.avg_score IS NULL THEN NULL
+                       WHEN agg.avg_score >= ? THEN 'high'
+                       WHEN agg.avg_score >= ? THEN 'medium'
+                       ELSE 'low' END AS attention_level,
+                  latest.expression_type,
+                  latest.posture_type,
+                  COALESCE(latest.state_type, 'looking_forward') AS state_type,
+                  latest.confidence,
+                  agg.recorded_at,
+                  COALESCE(agg.sample_count, 0) AS sample_count
+           FROM Students s
+           LEFT JOIN agg ON agg.student_id = s.id
+           LEFT JOIN latest ON latest.student_id = s.id AND latest.rn = 1
+           WHERE s.classroom_id = ? AND s.face_registered = 1
+           ORDER BY s.student_number""",
+        (
+            anchor_utc, anchor_utc,
+            classroom_id, max(1, int(window_minutes)),
+            fresh_seconds,
+            classroom_id, window_seconds,
+            high_min, medium_min,
+            classroom_id,
+        ),
     )
 
 
