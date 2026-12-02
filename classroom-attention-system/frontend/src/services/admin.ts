@@ -73,3 +73,14 @@ export const createAdminClassroom = (data: {
   courseType?: string;
   description?: string;
 }) => api.post<{ message: string; classroomId: string }>('/admin/classrooms', data);
+
+export interface ImpersonationResult {
+  message: string;
+  user: { id: string; username: string; realName: string; role: string };
+}
+
+export const impersonateTeacher = (id: string) =>
+  api.post<ImpersonationResult>(`/admin/teachers/${id}/impersonate`);
+
+export const exitImpersonation = () =>
+  api.post<ImpersonationResult>('/admin/exit-impersonation');

@@ -24,6 +24,7 @@ import {
   getAdminClassrooms,
   getAdminStats,
   getAdminTeachers,
+  impersonateTeacher,
   resetAdminTeacherPassword,
   setAdminTeacherStatus,
   updateAdminTeacher,
@@ -164,6 +165,17 @@ const AdminTeachers = () => {
     }
   };
 
+  const handleViewAsTeacher = async (teacher: AdminTeacher) => {
+    localStorage.setItem('adminViewTeacher', teacher.name);
+    try {
+      await impersonateTeacher(teacher.id);
+      window.location.assign('/dashboard');
+    } catch (err: any) {
+      localStorage.removeItem('adminViewTeacher');
+      message.error(err?.error || '切换教师视图失败');
+    }
+  };
+
   const classroomOptions = useMemo(
     () => classrooms.map((item) => ({
       value: item.id,
@@ -199,6 +211,9 @@ const AdminTeachers = () => {
       width: 320,
       render: (_: unknown, record: AdminTeacher) => (
         <Space wrap size={6}>
+          <Button size="small" type="primary" ghost onClick={() => void handleViewAsTeacher(record)}>
+            查看数据
+          </Button>
           <Button size="small" onClick={() => openEdit(record)}>编辑</Button>
           <Button size="small" onClick={() => {
             setAssignTarget(record);

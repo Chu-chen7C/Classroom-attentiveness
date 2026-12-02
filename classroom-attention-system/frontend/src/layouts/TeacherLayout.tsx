@@ -1,4 +1,4 @@
-import { Layout, Menu, Avatar, Dropdown, Space, Typography, Modal, Input, Button, message, Tooltip } from 'antd';
+import { Layout, Menu, Avatar, Dropdown, Space, Typography, Modal, Input, Button, message, Tooltip, Tag } from 'antd';
 import {
   DashboardOutlined,
   TeamOutlined,
@@ -24,6 +24,7 @@ import type { User } from '../types';
 import Particles from '../components/Particles';
 import PageSkeleton from '../components/PageSkeleton';
 import { changePassword } from '../services/auth';
+import { exitImpersonation } from '../services/admin';
 
 const CameraMonitor = lazy(() => import('../pages/teacher/CameraMonitor'));
 
@@ -46,6 +47,7 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
   const [pwdOld, setPwdOld] = useState('');
   const [pwdNew, setPwdNew] = useState('');
   const [pwdLoading, setPwdLoading] = useState(false);
+  const [adminViewName] = useState(() => localStorage.getItem('adminViewTeacher') || '');
   useEffect(() => {
     if (isMonitorRoute) setMonitorMounted(true);
   }, [isMonitorRoute]);
@@ -183,6 +185,17 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
     } finally {
       setPwdLoading(false);
     }
+  };
+
+  const handleExitAdminView = async () => {
+    try {
+      await exitImpersonation();
+    } catch (err: any) {
+      message.error(err?.error || '返回管理员失败，请重新登录管理员账号');
+      return;
+    }
+    localStorage.removeItem('adminViewTeacher');
+    window.location.assign('/admin');
   };
 
   return (
@@ -420,6 +433,14 @@ const TeacherLayout = ({ user, onLogout }: TeacherLayoutProps) => {
 
           {/* 右侧操作区 */}
           <Space size={20}>
+            {adminViewName && (
+              <Space size={8}>
+                <Tag color="gold">教师视图：{adminViewName}</Tag>
+                <Button size="small" onClick={() => void handleExitAdminView()}>
+                  返回管理员
+                </Button>
+              </Space>
+            )}
             {/* 通知 */}
             <Tooltip title="查看实时警报">
               <div

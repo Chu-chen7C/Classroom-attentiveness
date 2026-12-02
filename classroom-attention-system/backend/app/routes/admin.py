@@ -3,11 +3,29 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from flask import Blueprint, g, jsonify, request
 
+from app.config import Config
 from app.database import execute_insert, execute_one, execute_query, execute_update
 from app.services.audit import log_action
-from app.utils.auth import admin_required, hash_password
+from app.utils.auth import (
+    admin_required,
+    csrf_check,
+    decode_token,
+    generate_token,
+    hash_password,
+)
 
 admin_bp = Blueprint('admin', __name__)
+
+
+def _cookie_options() -> Dict[str, Any]:
+    return {
+        'httponly': True,
+        'secure': bool(getattr(Config, 'COOKIE_SECURE', False)),
+        'samesite': getattr(Config, 'COOKIE_SAMESITE', 'Lax') or 'Lax',
+        'domain': getattr(Config, 'COOKIE_DOMAIN', None) or None,
+        'path': getattr(Config, 'COOKIE_PATH', '/') or '/',
+        'max_age': int(getattr(Config, 'JWT_EXPIRATION_HOURS', 24)) * 3600,
+    }
 
 
 def _serialize_teacher(row: Dict[str, Any], classrooms: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -366,3 +384,68 @@ def stats():
         'classrooms': int(classrooms.get('c') or 0),
         'students': int(students.get('c') or 0),
     })
+
+
+@admin_bp.route('/teachers/<int:teacher_id>/impersonate', methods=['POST'])
+@admin_required
+def impersonate_teacher(teacher_id: int):
+    """管理员以教师身份进入教师视图（签发教师令牌，管理员令牌另存）。"""
+    teacher = execute_one(
+        """SELECT id, username, real_name FROM Users
+           WHERE id = ? AND role = 'teacher' AND is_active = 1""",
+        (teacher_id,),
+    )
+    if not teacher:
+        return jsonify({'error': '教师不存在或已停用', 'code': 404}), 404
+
+    token = generate_token(int(teacher['id']), teacher['username'], 'teacher')
+    response = jsonify({
+        'message': '已切换到教师视图',
+        'user': {
+            'id': str(teacher['id']),
+            'username': teacher['username'],
+            'realName': teacher['real_name'],
+            'role': 'teacher',
+        },
+    })
+    response.set_cookie('access_token', token, **_cookie_options())
+    log_action(
+        'admin.teacher.impersonate',
+        teacher_id=int(g.current_user['user_id']),
+        actor_role='admin',
+        target_type='teacher',
+        target_id=teacher_id,
+    )
+    return response
+
+
+@admin_bp.route('/exit-impersonation', methods=['POST'])
+def exit_impersonation():
+    """从教师视图返回管理员会话。"""
+    token = request.cookies.get('admin_access_token')
+    if not token:
+        return jsonify({'error': '未找到管理员会话，请重新登录管理员账号', 'code': 401}), 401
+    decoded = decode_token(token)
+    if 'error' in decoded or decoded.get('role') != 'admin':
+        return jsonify({'error': '管理员会话已失效，请重新登录', 'code': 401}), 401
+    if not csrf_check():
+        return jsonify({'error': 'CSRF token missing or invalid', 'code': 403}), 403
+
+    admin = execute_one(
+        'SELECT id, username, real_name FROM Users WHERE id = ?',
+        (int(decoded['user_id']),),
+    )
+    if not admin:
+        return jsonify({'error': '管理员账号不存在', 'code': 404}), 404
+
+    response = jsonify({
+        'message': '已返回管理员视图',
+        'user': {
+            'id': str(admin['id']),
+            'username': admin['username'],
+            'realName': admin['real_name'],
+            'role': 'admin',
+        },
+    })
+    response.set_cookie('access_token', token, **_cookie_options())
+    return response

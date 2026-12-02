@@ -1,4 +1,4 @@
-from flask import Blueprint, request, jsonify, make_response, g
+﻿from flask import Blueprint, request, jsonify, make_response, g
 from app.database import execute_query, execute_one, execute_insert, execute_update
 from app.utils.auth import hash_password, verify_password, generate_token, token_required, issue_csrf_token
 from app.utils.login_guard import check_login_allowed, clear_login_failures, record_login_failure
@@ -120,6 +120,18 @@ def login():
         path=cookie_path,
         max_age=max_age,
     )
+    # 管理员额外保存一份管理员令牌，用于从「教师视图」返回管理后台
+    if user['role'] == 'admin':
+        resp.set_cookie(
+            'admin_access_token',
+            token,
+            httponly=True,
+            secure=secure,
+            samesite=same_site,
+            domain=cookie_domain,
+            path=cookie_path,
+            max_age=max_age,
+        )
     return resp
 
 
