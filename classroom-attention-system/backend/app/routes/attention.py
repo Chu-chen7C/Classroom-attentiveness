@@ -368,6 +368,116 @@ def _fetch_realtime_roster_snapshot(classroom_id: int, window_minutes: int, anch
     )
 
 
+def _fetch_realtime_window_snapshot(
+    classroom_id: int,
+    window_seconds: int = 3,
+    lookback_minutes: int = 30,
+    stale_seconds: float = 6.0,
+):
+    """按「最近 window_seconds 秒」聚合每位学生的平均专注分。
+
+    返回 (rows, meta)：
+      rows 每行含 student_pk / student_number / real_name / avg_score /
+      sample_count / last_at / expression_type / posture_type / state_type / confidence
+      meta = {active, anchorAt, windowStart, windowSeconds, staleSeconds}
+
+    窗口以该班最新一条记录为锚点（吸收推理与入库延迟），但若锚点距当前超过
+    stale_seconds，则判定全班未检测，避免展示过期分数。
+    """
+    anchor_row = execute_one(
+        """SELECT MAX(recorded_at) AS anchor_at
+           FROM BehaviorDetail
+           WHERE classroom_id = ? AND student_id IS NOT NULL
+             AND recorded_at > DATEADD(minute, -?, SYSUTCDATETIME())""",
+        (classroom_id, max(1, int(lookback_minutes))),
+    )
+    anchor_at = anchor_row.get('anchor_at') if anchor_row else None
+
+    active = False
+    if anchor_at is not None:
+        try:
+            active = (datetime.utcnow() - anchor_at).total_seconds() <= float(stale_seconds)
+        except TypeError:
+            active = False
+
+    if not active or anchor_at is None:
+        rows = execute_query(
+            """SELECT s.id AS student_pk, s.student_number, s.real_name,
+                      NULL AS avg_score, NULL AS sample_count, NULL AS last_at,
+                      NULL AS expression_type, NULL AS posture_type,
+                      NULL AS state_type, NULL AS confidence
+               FROM Students s
+               WHERE s.classroom_id = ? AND s.face_registered = 1
+               ORDER BY s.student_number""",
+            (classroom_id,),
+        ) or []
+        return rows, {
+            'active': False,
+            'anchorAt': anchor_at,
+            'windowStart': None,
+            'windowSeconds': int(window_seconds),
+            'staleSeconds': float(stale_seconds),
+        }
+
+    window_start = anchor_at - timedelta(seconds=max(1, int(window_seconds)))
+    rows = execute_query(
+        """WITH anchor AS (
+               SELECT MAX(recorded_at) AS anchor_at
+               FROM BehaviorDetail
+               WHERE classroom_id = ? AND student_id IS NOT NULL
+                 AND recorded_at > DATEADD(minute, -?, SYSUTCDATETIME())
+           ),
+           win AS (
+               SELECT bd.id, bd.student_id, bd.attention_score, bd.recorded_at,
+                      bd.expression_type, bd.posture_type, bd.state_type, bd.confidence
+               FROM BehaviorDetail bd
+               CROSS JOIN anchor a
+               WHERE a.anchor_at IS NOT NULL
+                 AND bd.classroom_id = ?
+                 AND bd.student_id IS NOT NULL
+                 AND bd.recorded_at > DATEADD(second, -?, a.anchor_at)
+                 AND bd.recorded_at <= a.anchor_at
+           ),
+           agg AS (
+               SELECT student_id,
+                      AVG(CAST(attention_score AS FLOAT)) AS avg_score,
+                      COUNT(*) AS sample_count,
+                      MAX(recorded_at) AS last_at
+               FROM win
+               GROUP BY student_id
+           ),
+           latest AS (
+               SELECT student_id, expression_type, posture_type, state_type, confidence,
+                      ROW_NUMBER() OVER (
+                          PARTITION BY student_id
+                          ORDER BY recorded_at DESC, id DESC
+                      ) AS rn
+               FROM win
+           )
+           SELECT s.id AS student_pk, s.student_number, s.real_name,
+                  agg.avg_score, agg.sample_count, agg.last_at,
+                  latest.expression_type, latest.posture_type,
+                  latest.state_type, latest.confidence
+           FROM Students s
+           LEFT JOIN agg ON agg.student_id = s.id
+           LEFT JOIN latest ON latest.student_id = s.id AND latest.rn = 1
+           WHERE s.classroom_id = ? AND s.face_registered = 1
+           ORDER BY s.student_number""",
+        (
+            classroom_id, max(1, int(lookback_minutes)),
+            classroom_id, max(1, min(int(window_seconds), 10)),
+            classroom_id,
+        ),
+    ) or []
+    return rows, {
+        'active': True,
+        'anchorAt': anchor_at,
+        'windowStart': window_start,
+        'windowSeconds': int(window_seconds),
+        'staleSeconds': float(stale_seconds),
+    }
+
+
 def _fetch_classroom_attention_trend(classroom_id: int, minutes: int):
     """按本地分钟聚合 BehaviorDetail，用于近 N 分钟课堂平均专注度曲线。"""
     return execute_query(
@@ -493,41 +603,62 @@ def get_attention_alerts():
 @attention_bp.route('/realtime/<int:classroom_id>', methods=['GET'])
 @token_required
 def get_realtime_data(classroom_id):
-    window_min = int(request.args.get('minutes', getattr(Config, 'REALTIME_DATA_WINDOW_MINUTES', 10)))
-    window_min = max(1, min(window_min, 60))
+    """实时状态：最近 3 秒窗口平均分，每次返回一个状态（前端每 3 秒刷新）。"""
+    try:
+        window_seconds = int(request.args.get('windowSeconds', 3))
+    except (TypeError, ValueError):
+        window_seconds = 3
+    window_seconds = max(1, min(window_seconds, 10))
 
-    rows = _fetch_realtime_roster_snapshot(classroom_id, window_min)
+    lookback_min = int(request.args.get('minutes', getattr(Config, 'REALTIME_DATA_WINDOW_MINUTES', 30)))
+    lookback_min = max(1, min(lookback_min, 60))
+    stale_seconds = float(getattr(Config, 'REALTIME_STALE_SECONDS', 6))
+
+    rows, meta = _fetch_realtime_window_snapshot(
+        classroom_id,
+        window_seconds=window_seconds,
+        lookback_minutes=lookback_min,
+        stale_seconds=stale_seconds,
+    )
+
+    from app.services.attention_scoring import finalize_attention
+
     result = []
     for r in rows or []:
-        online = r.get('recorded_at') is not None
+        sample_count = int(r.get('sample_count') or 0)
+        online = bool(meta.get('active')) and sample_count > 0 and r.get('avg_score') is not None
         if online:
-            from app.services.attention_scoring import finalize_attention
-
-            score, level = finalize_attention(float(r['attention_score'] or 0))
+            score, level = finalize_attention(float(r['avg_score']))
         else:
-            level = 'offline'
-            score = 0.0
+            score, level = 0.0, 'offline'
         result.append({
             'id': str(r.get('student_pk', '')),
             'studentId': r['student_number'],
             'studentName': r['real_name'],
-            'expression': _expression_display(r.get('expression_type')),
-            'posture': r.get('posture_type') or 'sitting_upright',
-            'stateType': r.get('state_type') or ('looking_forward' if online else 'offline'),
+            'expression': _expression_display(r.get('expression_type')) if online else '—',
+            'posture': (r.get('posture_type') or 'sitting_upright') if online else '—',
+            'stateType': (r.get('state_type') or 'looking_forward') if online else 'offline',
             'score': score,
             'level': level,
-            'confidence': float(r['confidence']) if r.get('confidence') is not None else 0,
-            'timestamp': format_datetime(r['recorded_at']) if online else None,
+            'confidence': float(r['confidence']) if online and r.get('confidence') is not None else 0,
+            'sampleCount': sample_count,
+            'timestamp': format_datetime(r['last_at']) if online and r.get('last_at') else None,
             'online': online,
         })
 
     summary = _build_realtime_summary(result, len(result))
+    window_end = meta.get('anchorAt')
 
     return jsonify({
         'records': result,
         'summary': summary,
-        'windowMinutes': window_min,
-        'dataSource': 'BehaviorDetail',
+        'windowSeconds': window_seconds,
+        'staleSeconds': stale_seconds,
+        'windowActive': bool(meta.get('active')),
+        'windowStart': format_datetime(meta['windowStart']) if meta.get('windowStart') else None,
+        'windowEnd': format_datetime(window_end) if window_end else None,
+        'windowMinutes': lookback_min,
+        'dataSource': 'BehaviorDetail-3s-average',
     })
 
 

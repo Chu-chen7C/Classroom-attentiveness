@@ -1,4 +1,4 @@
-﻿import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import {
   Row,
   Col,
@@ -78,11 +78,12 @@ const RealtimeMonitor = () => {
   useEffect(() => {
     if (!selectedClassroomId) return;
 
+    // 每 3 秒取一次「最近 3 秒窗口平均分」，即一次刷新对应一个状态
     const timer = setInterval(() => {
       if (document.hidden) return;
       setCurrentTime(new Date());
       void updateRealtimeData(selectedClassroomId);
-    }, 5000);
+    }, 3000);
 
     void updateRealtimeData(selectedClassroomId);
     void updateTrend(selectedClassroomId);
@@ -90,7 +91,7 @@ const RealtimeMonitor = () => {
     return () => clearInterval(timer);
   }, [selectedClassroomId]);
 
-  // 趋势按 30 秒刷新即可（与 5 秒的实时列表解耦，减少请求量）
+  // 趋势按 30 秒刷新即可（与 3 秒的实时列表解耦，减少请求量）
   useEffect(() => {
     if (!selectedClassroomId) return;
     const timer = window.setInterval(() => {
@@ -148,7 +149,7 @@ const RealtimeMonitor = () => {
   const updateRealtimeData = async (classroomId: string) => {
     const requestId = ++requestSeqRef.current;
     try {
-      const data = await getRealtimeAttention(Number(classroomId));
+      const data = await getRealtimeAttention(Number(classroomId), 3);
       // 丢弃过期响应：切换班级后旧请求的返回不得覆盖新班级数据
       if (requestId !== requestSeqRef.current) return;
       setSummary(data.summary ?? null);
@@ -348,6 +349,9 @@ const RealtimeMonitor = () => {
             <span style={{ fontWeight: 600 }}>实时监控中</span>
             <span style={{ color: '#666' }}>
               当前时间：{currentTime.toLocaleTimeString('zh-CN')}
+            </span>
+            <span style={{ color: '#94a3b8', fontSize: 12 }}>
+              3 秒窗口平均 · 每 3 秒刷新
             </span>
           </Space>
         }

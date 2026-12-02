@@ -141,9 +141,10 @@ class Config:
     # 明确低头时专注度分数上限（与展示一致）
     ATTENTION_SCORE_CAP_HEAD_DOWN = float(os.getenv('ATTENTION_SCORE_CAP_HEAD_DOWN', '6.4'))
 
-    # 实时监控数据页：拉取最近 N 分钟内每位已录入学生的最新一条记录
+    # 实时监控数据页：在最近 N 分钟内找该班最新数据，再按 3 秒窗口聚合平均分
     REALTIME_DATA_WINDOW_MINUTES = int(os.getenv('REALTIME_DATA_WINDOW_MINUTES', '30'))
-
+    # 超过该秒数没有新数据则判定全班「未检测」，避免展示过期状态
+    REALTIME_STALE_SECONDS = float(os.getenv('REALTIME_STALE_SECONDS', '6'))
     # 智谱 GLM 大模型 — 实时监控互动建议
     AI_SUGGESTION_ENABLED = os.getenv('AI_SUGGESTION_ENABLED', 'true').lower() in ('1', 'true', 'yes')
     AI_SUGGESTION_INTERVAL_MINUTES = int(os.getenv('AI_SUGGESTION_INTERVAL_MINUTES', '10'))

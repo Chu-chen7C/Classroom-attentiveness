@@ -169,6 +169,7 @@ export interface RealtimeAttentionRecord {
   confidence: number
   timestamp: string | null
   online?: boolean
+  sampleCount?: number
 }
 
 export interface RealtimeAttentionSummary {
@@ -231,13 +232,18 @@ export function attentionScoreStrokeColor(score: number): string {
   return '#f5222d';
 }
 
-export async function getRealtimeAttention(classroomId: number): Promise<{
+export async function getRealtimeAttention(classroomId: number, windowSeconds = 3): Promise<{
   records: RealtimeAttentionRecord[]
   summary: RealtimeAttentionSummary
+  windowSeconds?: number
+  staleSeconds?: number
+  windowActive?: boolean
+  windowStart?: string | null
+  windowEnd?: string | null
   windowMinutes?: number
   dataSource?: string
 }> {
-  return api.get(`/attention/realtime/${classroomId}?minutes=30`);
+  return api.get(`/attention/realtime/${classroomId}?windowSeconds=${windowSeconds}`);
 }
 
 export interface RealtimeTrendPoint {
