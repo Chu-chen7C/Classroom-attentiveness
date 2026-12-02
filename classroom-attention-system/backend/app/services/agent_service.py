@@ -92,6 +92,9 @@ def _system_prompt(classroom_id: Optional[int]) -> str:
         '不要逐个往返查询；拿到足够数据后立即作答，不做多余查询。\n'
         '11. 最终回答只呈现面向教师的结论、数据依据与建议，'
         '不提及、不描述工具调用过程（如“我先查询了…”）；无需工具即可回答的问题直接作答。\n'
+        '12. 数据可信度：在给出课程或班级结论前，若样本量少、或工具提示识别覆盖率低，'
+        '先调用 course_quality 或 data_availability，并在回答中明确说明数据限制。\n'
+        '13. 不要自行编造或书写页面链接；系统会根据工具结果自动附上「相关页面」。\n'
     )
 
 
@@ -169,6 +172,16 @@ def _audit_tool(
     })
 
 
+def _collect_references(result: Dict[str, Any], references: List[Dict[str, str]]) -> None:
+    """收集工具返回的页面链接，供前端渲染「相关页面」按钮。"""
+    for link in result.get('links') or []:
+        if not isinstance(link, dict) or not link.get('path'):
+            continue
+        item = {'label': str(link.get('label') or '相关页面'), 'path': str(link['path'])}
+        if item not in references:
+            references.append(item)
+
+
 def _build_messages(
     question: str,
     classroom_id: Optional[int],
@@ -190,6 +203,7 @@ def _clean_question(question: Any) -> str:
 def _fallback_answer(question: str, teacher_id: int, classroom_id: Optional[int]) -> Dict[str, Any]:
     """LLM 不可用时的规则兜底：直接调用只读工具给出事实摘要。"""
     steps: List[Dict[str, Any]] = []
+    references: List[Dict[str, str]] = []
     if classroom_id:
         result = execute_tool('classroom_overview', {'classroom_id': classroom_id, 'minutes': 10},
                               {'teacher_id': teacher_id})
@@ -259,6 +273,7 @@ def run_agent(
     started = time.time()
     messages = _build_messages(question, classroom_id, history)
     steps: List[Dict[str, Any]] = []
+    references: List[Dict[str, str]] = []
     model = getattr(Config, 'AGENT_MODEL', 'glm-4.5-flash')
     timeout = int(getattr(Config, 'AGENT_TIMEOUT_SEC', 90))
 
@@ -278,6 +293,7 @@ def run_agent(
                 return {
                     'answer': answer,
                     'steps': steps,
+                    'references': references,
                     'source': 'agent',
                     'model': model,
                     'elapsedMs': int((time.time() - started) * 1000),
@@ -295,6 +311,7 @@ def run_agent(
                 tool_started = time.time()
                 result = execute_tool(name, arguments, {'teacher_id': teacher_id})
                 duration_ms = int((time.time() - tool_started) * 1000)
+                _collect_references(result, references)
                 _audit_tool(teacher_id, question, step, name, arguments, result, duration_ms)
                 steps.append({
                     'step': step,
@@ -322,6 +339,7 @@ def run_agent(
         return {
             'answer': _sanitize_answer(message.get('content') or ''),
             'steps': steps,
+            'references': references,
             'source': 'agent',
             'model': model,
             'warning': f'已达到最大工具步数 {_max_steps()}',
@@ -369,12 +387,13 @@ def stream_agent(
         fallback = _fallback_answer(question, teacher_id, classroom_id)
         yield {'type': 'delta', 'content': fallback['answer']}
         yield {'type': 'done', 'source': fallback['source'], 'steps': fallback['steps'],
-               'warning': '未开启 AGENT_ENABLED 或未配置 GLM_API_KEY'}
+               'references': [], 'warning': '未开启 AGENT_ENABLED 或未配置 GLM_API_KEY'}
         return
 
     started = time.time()
     messages = _build_messages(question, classroom_id, history)
     steps: List[Dict[str, Any]] = []
+    references: List[Dict[str, str]] = []
     model = getattr(Config, 'AGENT_MODEL', 'glm-4.5-flash')
     timeout = int(getattr(Config, 'AGENT_TIMEOUT_SEC', 90))
 
@@ -431,6 +450,7 @@ def stream_agent(
                 tool_started = time.time()
                 result = execute_tool(name, arguments, {'teacher_id': teacher_id})
                 duration_ms = int((time.time() - tool_started) * 1000)
+                _collect_references(result, references)
                 _audit_tool(teacher_id, question, step, name, arguments, result, duration_ms)
                 step_info = {
                     'step': step,
@@ -467,6 +487,7 @@ def stream_agent(
             'source': 'agent',
             'model': model,
             'steps': steps,
+            'references': references,
             'answer': _sanitize_answer(''.join(final_parts)),
             'warning': f'已达到最大工具步数 {_max_steps()}',
             'elapsedMs': int((time.time() - started) * 1000),
@@ -480,6 +501,7 @@ def stream_agent(
             'type': 'done',
             'source': fallback['source'],
             'steps': steps + fallback.get('steps', []),
+            'references': references,
             'warning': fallback.get('warning'),
             'answer': fallback['answer'],
             'elapsedMs': int((time.time() - started) * 1000),

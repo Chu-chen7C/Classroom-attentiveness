@@ -2,6 +2,7 @@
  * AI 助教页面：多步工具调用 + SSE 流式回答 + 证据链展示。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
   Alert,
   Avatar,
@@ -48,6 +49,13 @@ const TOOL_LABELS: Record<string, string> = {
   attention_trends: '专注趋势',
   search_strategies: '策略检索',
   create_intervention: '创建干预建议',
+  course_insights: '课程对比',
+  student_weekly: '学生周表现',
+  schedule_overview: '课表查询',
+  student_interactions: '互动表现',
+  data_availability: '数据范围',
+  course_quality: '数据质量',
+  course_report: '课程报告',
 };
 
 const QUICK_PROMPTS = [
@@ -66,6 +74,7 @@ interface ChatMessage {
   warning?: string
   error?: string
   source?: string
+  references?: { label: string; path: string }[]
 }
 
 let messageSeq = 0;
@@ -93,6 +102,7 @@ const AgentAssistant = () => {
   const [classroomId, setClassroomId] = useState<number | null>(null);
   const [agentInfo, setAgentInfo] = useState<AgentToolsResponse | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const navigate = useNavigate();
   const [input, setInput] = useState('');
   const [streaming, setStreaming] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -195,6 +205,7 @@ const AgentAssistant = () => {
               stage: undefined,
               warning: event.warning,
               source: event.source,
+              references: event.references || [],
               content: event.answer || m.content || '（模型未返回文本内容，请重试）',
             }));
           } else if (event.type === 'error') {
@@ -403,6 +414,26 @@ const AgentAssistant = () => {
                               style={{ marginTop: 10 }}
                               message={msg.warning}
                             />
+                          ) : null}
+                          {!isUser && msg.references && msg.references.length > 0 ? (
+                            <div style={{ marginTop: 10 }}>
+                              <Text type="secondary" style={{ fontSize: 12 }}>
+                                相关页面
+                              </Text>
+                              <div style={{ marginTop: 4 }}>
+                                <Space wrap size={8}>
+                                  {msg.references.map((ref) => (
+                                    <Button
+                                      key={ref.path}
+                                      size="small"
+                                      onClick={() => navigate(ref.path)}
+                                    >
+                                      {ref.label}
+                                    </Button>
+                                  ))}
+                                </Space>
+                              </div>
+                            </div>
                           ) : null}
                         </div>
                         {!isUser && msg.source ? (

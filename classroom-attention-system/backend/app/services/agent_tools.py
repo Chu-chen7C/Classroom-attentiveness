@@ -58,13 +58,19 @@ def _realtime_anchor(classroom_id: int) -> Optional[datetime]:
     return last_ts if isinstance(last_ts, datetime) else reference_now()
 
 
-def _ok(summary: str, data: Dict[str, Any], evidence: List[str]) -> Dict[str, Any]:
-    """构造成功结果，统一证据链结构。"""
+def _ok(
+    summary: str,
+    data: Dict[str, Any],
+    evidence: List[str],
+    links: Optional[List[Dict[str, str]]] = None,
+) -> Dict[str, Any]:
+    """构造成功结果，统一证据链结构。links 用于前端渲染可跳转页面。"""
     return {
         'ok': True,
         'summary': summary,
         'data': data,
         'evidence': evidence,
+        'links': links or [],
         'generatedAt': _now(),
     }
 
@@ -908,6 +914,7 @@ def _tool_student_weekly(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[str,
             f'统计窗口：{start_local.strftime("%Y-%m-%d %H:%M")} 至 {now.strftime("%Y-%m-%d %H:%M")}',
             '专注数据来自 BehaviorDetail，互动数据来自课堂互动；未识别时段不计入',
         ],
+        links=[{'label': '班级管理', 'path': '/classes'}],
     )
 
 
@@ -938,7 +945,8 @@ def _tool_schedule_overview(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[s
     } for row in rows]
     summary = f"{classroom['name']} 共有 {len(courses)} 门课" if courses else f"{classroom['name']} 还没有课表"
     return _ok(summary, {'classroom': classroom['name'], 'courses': courses},
-               [f'数据源 ClassSchedules，classroom_id={int(classroom["id"])}'])
+               [f'数据源 ClassSchedules，classroom_id={int(classroom["id"])}'],
+               links=[{'label': '我的课表', 'path': '/schedule'}])
 
 
 def _tool_student_interactions(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[str, Any]:
@@ -1016,6 +1024,7 @@ def _tool_student_interactions(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dic
             } for row in recent],
         },
         [f'数据源 InteractionResponses，统计窗口近 {days} 天，已排除投票题'],
+        links=[{'label': '班级管理', 'path': '/classes'}],
     )
 
 
@@ -1055,6 +1064,7 @@ def _tool_data_availability(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[s
             'sessions': int(session_row.get('sessions') or 0),
         },
         ['数据源 BehaviorDetail（UTC 换算为本地日期）与 ClassSessions'],
+        links=[{'label': '历史复盘', 'path': '/history'}],
     )
 
 
@@ -1187,6 +1197,10 @@ def _tool_course_quality(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[str,
             'notes': notes,
         },
         [f'数据源 BehaviorDetail，窗口 {start_local:%H:%M}-{end_local:%H:%M}（本地时间）'],
+        links=[{
+            'label': '查看课程数据',
+            'path': f"/schedule/{int(schedule['id'])}/data?date={day.isoformat()}",
+        }],
     )
 
 
@@ -1260,10 +1274,15 @@ def _tool_course_report(ctx: Dict[str, Any], args: Dict[str, Any]) -> Dict[str, 
             'interactions': int(interaction_row.get('answered') or 0),
         },
         [f'数据源 BehaviorDetail，窗口 {start_local:%H:%M}-{end_local:%H:%M}（本地时间）'],
+        links=[{
+            'label': '查看课程数据',
+            'path': f"/schedule/{int(schedule['id'])}/data?date={day.isoformat()}",
+        }],
     )
 
 
-TOOL_SCHEMAS: List[Dict[str, Any]] = [    {
+TOOL_SCHEMAS: List[Dict[str, Any]] = [
+    {
         'type': 'function',
         'function': {
             'name': 'list_classrooms',

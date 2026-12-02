@@ -41,6 +41,7 @@ export type AgentEvent =
       warning?: string
       answer?: string
       elapsedMs?: number
+      references?: { label: string; path: string }[]
     }
   | { type: 'error'; message: string };
 
